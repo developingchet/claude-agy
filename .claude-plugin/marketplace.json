@@ -1,0 +1,13 @@
+{
+  "name": "claude-agy",
+  "owner": {
+    "name": "developingchet"
+  },
+  "description": "Fail-closed delegation to Google Antigravity CLI and dry-run-first Claude Code config migration.",
+  "plugins": [
+    {
+      "name": "agy",
+      "source": "./"
+    }
+  ]
+}

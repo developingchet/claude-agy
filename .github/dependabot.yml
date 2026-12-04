@@ -1,0 +1,8 @@
+version: 2
+updates:
+  # GitHub Actions are pinned to commit SHAs in the workflow; Dependabot opens
+  # the pull request that moves the pin and the trailing version comment.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly

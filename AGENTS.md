@@ -1,0 +1,81 @@
+# AGENTS.md
+
+Repository-scoped engineering guide for coding agents and contributors working on `claude-agy` (the `agy` Claude Code plugin).
+
+## Repository Layout
+
+- `package.json` & `.gitattributes` — npm shortcut scripts (`check`, `test`) with no dependencies, and LF normalization for every text file.
+- `demos/` — six 23-second narrated demos (`worker-fix.gif`, `review-to-fix.gif`, `cancellation.gif`, `budget-guard.gif`, `migration.gif`, `first-five-minutes.gif`), their storyboards and fixtures; `live-review.md`, `live-review.gif` and `live-review.cast` keep the raw native review and document live coverage.
+- `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` & `.claude-plugin/icon.png` — Claude Code plugin manifest (`name`, `displayName`, `version`, `repository`, `homepage`, `network.hosts`, `icon`, `types`, `userConfig`), marketplace entry, and plugin icon.
+- `types/index.d.ts` — TypeScript module augmentation declaring the `PluginState['agy']['runs']` schema for `claude plugin validate --strict`.
+- `hooks/hooks.json` & `hooks/register.mjs` — Zero-Haiku Claude Code Mod registering dynamic `agy:general`, `agy:worker`, `agy:reviewer`, and `agy:researcher` subagents plus instant slash commands (`/agy-status`, `/agy-doctor`, `/agy-models`, `/agy-quota`, `/agy-runs`, `/agy-agents`, `/agy-conversations`).
+- `scripts/agy.mjs` — Fail-closed wrapper around the official Antigravity CLI (`agy`) supporting `run`, `models`, `agents`, `conversations`, `quota`, `runs`, `doctor`, `kill-pid`, and `kill-pids`.
+- `scripts/lib/` — Pure Node.js helper modules (`acp.mjs`, `journal.mjs`, `models.mjs`, `permissions.mjs`, `review.mjs`, `schema-validate.mjs`, `util.mjs`).
+- `scripts/migrate.mjs` — Standalone, dry-run-first, reversible migration utility from Claude Code assets to Antigravity (`agy`). Kept decoupled from `scripts/agy.mjs`.
+- `scripts/validate-manifest.mjs` — Offline structural validation of `plugin.json`, `hooks/hooks.json`, skill frontmatter, and relative `references/` links. It is a fast offline subset, not a replacement for `claude plugin validate --strict`.
+- `scripts/check-syntax.mjs` — Discovers every `**/*.mjs` under the plugin root and runs `node --check` once per file; the CLI only parses the first filename otherwise.
+- `scripts/check-docs.mjs` — Offline documentation check: required community files, relative Markdown links, issue-form structure, and version agreement between `plugin.json` and `package.json`.
+- `skills/delegate/` — `/agy:delegate` skill (`SKILL.md` + `references/cli-and-docs.md`).
+- `skills/migrate/` — `/agy:migrate` skill (`SKILL.md` + `references/mappings.md`).
+- `tests/` — Offline test suite (`agy.test.mjs`, `migrate.test.mjs`, `mod.test.mjs`, `fake-agy.mjs`) and opt-in live drift suite (`live-drift.test.mjs`).
+
+## Offline Verification Commands
+
+Run syntax checks and the full offline test suite without requiring live `agy` credentials or paid quota:
+
+```bash
+node scripts/check-syntax.mjs
+node scripts/validate-manifest.mjs
+node scripts/check-docs.mjs
+node --test --test-concurrency=1 tests/agy.test.mjs tests/migrate.test.mjs tests/mod.test.mjs
+```
+
+`--test-concurrency=1` keeps the Windows process-tree tests deterministic; they share the host with the CLI suites otherwise.
+
+The tests set `CLAUDE_AGY_TEST_ISOLATED=1` so the wrapper never reads the host's real Claude or Antigravity settings. `AGY_BIN` only selects the binary under test and must not change settings, cache, or audit behaviour.
+
+`claude plugin validate --strict .` is the authoritative manifest check when the Claude Code CLI is available; `scripts/validate-manifest.mjs` and `scripts/check-docs.mjs` cover common structural and documentation failures offline, but not the validator's mod-code rules.
+
+Live drift checks against a real authenticated `agy` binary are strictly opt-in in `tests/live-drift.test.mjs` (`AGY_LIVE=1` for zero-quota probes, `AGY_LIVE=1 AGY_LIVE_TURNS=1` for three single-turn checks that spend quota) and must never run in CI.
+
+## Engineering Constraints
+
+- **Zero runtime dependencies:** Use only Node.js `>=22` standard library ESM modules (`node:*`). Do not introduce `package.json` runtime dependencies or external binaries beyond `agy` and `git`.
+- **Claude Code Mod VM rules (`hooks/register.mjs`):** Must stay pure Mod-VM JavaScript with zero `node:*` imports, zero `Buffer`/`setTimeout`/`import()`, literal `atom` and `$.env` keys, and `$` passed only to top-level `function` declarations.
+- **Cross-platform safety (Linux, WSL, Windows):**
+  - Always invoke subprocesses with `shell: false` and explicit argument arrays.
+  - Refuse `.cmd` / `.bat` wrappers for `agy` on Windows; prefer native Linux `agy` inside WSL over Windows interop `agy.exe`.
+  - Never call `os.symlink` in migration code (Windows privilege restrictions); use `@` imports for local instructions and POSIX forward slashes in `skills.json`.
+  - Use atomic temp-file-plus-rename writes with Windows `EPERM`/`EBUSY`/`EACCES` retry backoff for state and cache files.
+  - Validate paths against UNC/NT-device prefixes, Windows reserved DOS device names, broad directories (root, home, home ancestors), and symlinks escaping containment.
+
+## Security Invariants (Non-Negotiable)
+
+1. **Fail-closed Auto mode:** Never pass `--dangerously-skip-permissions`, `--yolo`, arbitrary `--settings`, or non-`auto` `--mode` overrides. Reject them with exit code `1` (`USAGE_ERROR`). If `agy` reports non-`auto` mode or attempts default-mode fallback before step 1, terminate the process tree and exit `17` (`AUTO_UNAVAILABLE`).
+2. **Never touch credentials:** Never read, copy, log, or transmit `~/.gemini` OAuth tokens or `~/.claude` credential files (`.credentials.json`, `credentials.json`, `auth.json`). Scrub ambient API-key env vars (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, etc.) before spawning `agy`.
+3. **Safe migration defaults:** `scripts/migrate.mjs` must remain dry-run by default, require a matching SHA-256 `plan_id` for `--apply`, keep hooks strictly disabled in `hooks.proposed.json`, never auto-apply or widen `permissions`, and enforce the self-delegation denylist. Allow rules found only in repository settings stay review-only (`project_allow_review_only`) and are never merged into the user-wide AGY settings file; restore plans bind destination roots, modes, and both hashes and re-check them before writing. Live `skills.json`/`agents.json` pointers stay behind `--experimental-json-registry`; the default copies files into documented AGY directories (`~/.gemini/config/plugins/claude-user/skills/`, `plugins/claude-<slug>/skills/`, and `claude-user/agents/`).
+4. **Honest boundaries:** Do not claim native CLI modes are full OS containment sandboxes or make unverified SLA/isolation promises.
+5. **ACP is Auto-only:** `--transport acp` must refuse `--read-only`, `--isolated`, `--diff` and permission sync because ACP cannot apply `--settings`; the refusal runs after `userConfig`/settings merge so a configured `default_transport: "acp"` cannot carry those modes in. Mod read-only roles always pass `--transport stream-json`. Client-side permission prompts are rejected, never auto-approved.
+6. **Bounded inputs:** Reject unsupported `--json-schema` constructs (`$ref`, `if`/`then`, `not`, `patternProperties`, `uniqueItems`, tuple `items`, ...) before dispatch. Resolve migration destinations through real parent directories and re-check containment at apply time; native-import plans bind every staged file, including denylisted directories, by hash.
+7. **Permission translation cannot widen:** A translated prefix allow (`Bash(npm test:*)`, `Bash(git push *)`) must not match shell chaining (`;`, `&&`, `|`, command substitution), shell interpreters, or wildcard interpreter forms (`bash*`, `cmd*`), and settings-relative paths must not resolve outside their settings directory.
+
+## Agent Skills Specification Rules
+
+Both skills follow <https://agentskills.io/specification> with one Claude Code extension for migration.
+
+- `skills-ref validate skills/delegate` passes unchanged.
+- `skills-ref validate skills/migrate` reports exactly one deviation: `disable-model-invocation`, which the specification does not allow. The field is required to keep migration user-invoked; removing it would let the model run a mutating migration on its own, so the extension stays and `scripts/check-docs.mjs` enforces that it is present on `migrate` and absent from `delegate`. Report any other validation error as a defect.
+
+- Frontmatter uses the six portable keys `name`, `description`, `license`, `compatibility`, `metadata`, and `allowed-tools`. The single Claude Code extension is required on `migrate` only: `disable-model-invocation: true` keeps migration user-invoked.
+- `name` matches the parent directory name (`delegate`, `migrate`).
+- Descriptions are third-person and identify natural-language triggers. Delegation is available to Claude, including explicit requests for a Gemini model. Migration requires direct user invocation.
+- `allowed-tools`, when a skill needs to restrict tools, uses a space-separated string.
+- Bodies use concise imperative directives for Claude and progressive disclosure via relative links to `references/`.
+
+## PR Checklist
+
+- [ ] Syntax checks and offline `node --test --test-concurrency=1 tests/agy.test.mjs tests/migrate.test.mjs tests/mod.test.mjs` pass.
+- [ ] Changes tested or verified against Linux/WSL/Windows path and process-handling rules.
+- [ ] Security invariants preserved (no permission bypasses, no credential reads, fail-closed Auto).
+- [ ] `README.md`, `SKILL.md`, and `references/` updated for any user-visible flag, exit code, or config change.
+- [ ] No personal paths, secrets, `.env` files, or local `CLAUDE.md` files staged.

@@ -1,0 +1,88 @@
+---
+name: delegate
+description: "Routes AGY, Antigravity, and Gemini delegation requests from users or Claude agents. Handles requests such as 'have agy/gemini neon review our work as a subagent', general-purpose or mixed tasks, second opinions, implementation, documentation research, and read-only AGY diagnostics (models, quota, agents, conversations, runs, doctor). Also supports explicit /agy:delegate invocation."
+license: MIT
+compatibility: "Requires Node.js >=22, authenticated agy (>=1.3.5 Linux/macOS/WSL; >=1.4.4 Win11 24H2+), and Claude Code."
+metadata:
+  version: "0.0.1"
+  spec: "https://agentskills.io/specification"
+---
+
+# Delegate to Antigravity CLI (`agy`)
+
+Use when the current task calls for AGY or Gemini delegation or diagnostics. A natural-language request from the user or a coordinating Claude agent is sufficient.
+
+Read [references/cli-and-docs.md](references/cli-and-docs.md) for all 25+ flags, the 13-code exit table, envelope schema, Mod internals, ACP details, and official doc links.
+
+Official docs: [Antigravity](https://antigravity.google/docs), [Claude Code plugins](https://code.claude.com/docs/en/plugins/overview), and the [Agent Skills specification](https://agentskills.io/specification).
+
+## 1. Choose Entrypoint
+
+- For a subagent request, call Claude's `Agent` tool with `subagent_type: "agy:general"` for open-ended or mixed tasks, `"agy:reviewer"` for read-only reviews and codebase questions, `"agy:worker"` for edits, or `"agy:researcher"` for web research. Turn “our work” into concrete scope such as the uncommitted diff, relevant paths, or a commit range. Include the expected result. Put a named AGY model on the **first line of the Agent prompt**, for example `AGY model: neon` followed by a newline and the task. Leave the Agent tool's Claude model field unset. Omit the header to use configured defaults.
+- If the current agent cannot spawn the requested role, tell the coordinating agent which role and model to launch. When a native subagent is optional, the wrapper can perform the task directly with equivalent mode and `--model` flags. If the user sets a limit on delegations, count Agent calls, including retries and verification, against that limit. When the host says a report was delivered, read the agent message before dispatching again. If the report is missing, tell the user.
+- For diagnostics, call the wrapper's `doctor` (use `--support` for a shareable report), `models`, `quota`, `agents`, `runs`, or `conversations list` entry point directly. Reserve conversation cleanup, compaction and termination for a user request. Direct the user to `/agy:migrate` for migration, restore and uninstall.
+
+- **Mod (`hooks/register.mjs`):** Zero-token subagents (`agy:general` and `agy:worker` Auto, `agy:reviewer` `--read-only`, `agy:researcher` `--read-only --allow-url`; read-only roles pin `--transport stream-json`) and 7 commands (`/agy-status [cleanup]`, `/agy-doctor`, `/agy-models [--refresh]`, `/agy-quota`, `/agy-runs`, `/agy-agents`, `/agy-conversations`). The Mod hands the actual AGY response or error back to the parent. If the requested model is exhausted, report it and ask before switching models.
+- **CLI (`scripts/agy.mjs`):** `run`, `models [--refresh]`, `agents`, `conversations <list|compact|clean>`, `quota`, `runs [--cwd <dir>] [--status <S>] [--limit N]`, `doctor`, `kill-pid`/`kill-pids`; `--help`/`-h`, `--version`/`-v`, `--pretty`, `--compact`.
+
+## 2. Key `run` Flags
+
+- **Modes:** `--read-only`, `--allow-url` (needs `--read-only`), `--diff [base]` (implies `--read-only`), `--isolated` (implies `--read-only`; rejects `--add-dir` & `--diff`; strips instructions & `.git`).
+- **Options:** `--cwd`, `--add-dir`, `--model`, `--effort <low|medium|high|xhigh|max>`, `--agent`, `--sync-claude-permissions <off|deny-ask|all>`, `--json-schema`, `--redact`/`--no-redact`, `--nonce-fence`, `--timeout`, `--stall-timeout`.
+- **Transport & resume:** `--transport <stream-json|acp>` (`acp` is Auto-only; refuses `--read-only`, `--isolated`, `--diff`, and permission sync). Reserve `--resume <id>`/`--resume-last` for timeouts or coupled state.
+- **Native turn budget:** The optional `userConfig.native_turn_limit` caps provider turns per Claude session. Each new or resumed `(agentId, turnId)` counts once; replayed steps and concurrent reservation retries do not double-count. A cap response reports local `used/limit` and `provider: not_launched`; this local budget is independent of provider quota.
+- **Background:** Use the Agent tool's background option for native subagents. For direct CLI jobs, use the shell tool's background option. Never pass `--background` to the wrapper.
+
+## 3. Write a Prompt File for Direct CLI Runs
+
+Never pass `--prompt` from Claude Code shells. `Write` UTF-8 to a resolved absolute path (never `$TEMP` or `$XDG_RUNTIME_DIR`):
+- **Windows:** `C:\Users\<user>\AppData\Local\Temp\agy-task-<id>.md`
+- **Linux / WSL / macOS:** `/run/user/<uid>/agy-task-<id>.md` or `/tmp/agy-task-<id>.md`
+
+Use four sections and delete after `agy.mjs` exits:
+
+```markdown
+## Task
+<Self-contained objective>
+
+## Workspace / Target Files
+- Repository root: <abs-path>
+- Focus paths: <explicit repo-relative or absolute paths>
+
+## Constraints
+- <Scope, read-only vs edit rules, tests>
+- File creation: pass repo-relative (`./src/foo.ts`) or absolute paths; never bare names (`agy` may write to `~/.gemini/antigravity-cli/scratch/`).
+
+## Expected Output
+- <Summary, edits, or JSON shape>
+```
+
+## 4. Invoke & Platform Checks
+
+```text
+node "${CLAUDE_PLUGIN_ROOT}/scripts/agy.mjs" run --prompt-file "<abs-prompt-path>" --cwd "<repo-root>" [flags...]
+node "${CLAUDE_PLUGIN_ROOT}/scripts/agy.mjs" doctor
+node "${CLAUDE_PLUGIN_ROOT}/scripts/agy.mjs" quota
+```
+
+Linux needs unprivileged userns for Auto; WSL needs WSL2 and native Linux `agy` (not `agy.exe`); Windows needs `agy >=1.4.4`, Win11 24H2+ (`>=26100`), and refuses `.cmd`/`.bat`.
+
+## 5. Critical Exit Actions
+
+Parse stdout JSON (`ok`, `status`, `exit_code`, `response`, `structured_output`, `conversation_id`, `changed_files`, `warnings`):
+
+- **`0` (`SUCCESS`):** Return output and verify `changed_files`.
+- **`10` (`QUOTA_EXHAUSTED`):** Stop without retrying; report exhaustion.
+- **`11` (`AUTH_REQUIRED`):** Ask user to run `agy login` interactively (include `auth_url`).
+- **`12` (`TIMEOUT`):** Keep partial `response` / `conversation_id`; offer `--resume <id>` or larger `--timeout`.
+- **`15` (`PERMISSION_DENIED`):** Report `denied_actions`; never bypass—narrow scope or policy.
+- **`17` (`AUTO_UNAVAILABLE`):** Fail closed; suggest `--read-only` or OS/WSL2/`agy` upgrade.
+- **`130` (`CANCELED`):** Report cancellation cleanly.
+
+See [references/cli-and-docs.md](references/cli-and-docs.md) for `1`, `2`, `3`, `13`, `14`, `16`.
+
+## 6. Verify & Security
+
+- Check `changed_files` (`added`, `modified`, `deleted`, `head_changed`, `unexpected_in_readonly`), inspect edits, and run tests. Alert if `unexpected_in_readonly` is `true`.
+- Check quota beforehand via zero-quota `quota` (or `/agy-quota`).
+- Never pass `--dangerously-skip-permissions`, `--yolo`, `--settings`, or non-`auto` `--mode`, nor read `~/.gemini` OAuth or `~/.claude` credentials. Run untrusted repos in a VM/container.

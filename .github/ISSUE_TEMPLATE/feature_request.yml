@@ -1,0 +1,58 @@
+name: Feature request
+description: Propose a general-purpose improvement or enhancement to claude-agy
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Note: `claude-agy` is intentionally zero-dependency and fail-closed. Requests to add permission-bypass options (`--dangerously-skip-permissions`, `--yolo`) or credential copying are out of scope.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Feature area
+      options:
+        - scripts/agy.mjs (delegation, review, diagnostics)
+        - hooks/register.mjs (Mod subagents and /agy-* commands)
+        - scripts/lib/*.mjs (ACP, diff review, permissions, schema validation, journal)
+        - scripts/migrate.mjs (migration, status, restore & rollback)
+        - Skills & references
+        - Plugin userConfig
+        - Testing & CI
+        - Documentation
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What workflow gap or limitation are you running into?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the desired CLI flag, behavior, JSON field, or documentation change.
+    validations:
+      required: true
+
+  - type: textarea
+    id: platform_security
+    attributes:
+      label: Cross-platform & security considerations
+      description: Note any Linux, WSL, Windows, or fail-closed security implications.
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds or alternative designs you evaluated.
+    validations:
+      required: false

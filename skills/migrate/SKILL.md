@@ -1,0 +1,71 @@
+---
+name: migrate
+disable-model-invocation: true
+description: "This skill should be used when the user explicitly asks to migrate Claude Code skills, commands, rules, CLAUDE.md instructions, custom agents, MCP servers, permissions, or plugins to Antigravity (agy), run /agy:migrate, inspect status, or restore/roll back a migration. Invoke only on explicit user request."
+license: MIT
+compatibility: "Requires Node.js >=22, authenticated agy (>=1.3.5 Linux/macOS/WSL; >=1.4.4 Win11 24H2+), and Claude Code."
+metadata:
+  version: "0.0.1"
+  spec: "https://agentskills.io/specification"
+  invocation: "explicit-only"
+---
+
+# Migrate Claude Code Assets to Antigravity (`agy`)
+
+Plan and apply a dry-run-first, reversible migration from Claude Code to Antigravity (`agy`) via `scripts/migrate.mjs`. Invoke only on explicit user request.
+
+Read [references/mappings.md](references/mappings.md) for the 12-category table, permission translator, `manifest.json` details, and official doc links.
+
+Official docs: [Antigravity](https://antigravity.google/docs), [Claude Code plugins](https://code.claude.com/docs/en/plugins/overview), and the [Agent Skills specification](https://agentskills.io/specification).
+
+## Read-Only Status
+
+Inspect `manifest.json` and available backup IDs without writing files:
+
+```text
+node "${CLAUDE_PLUGIN_ROOT}/scripts/migrate.mjs" --status [--json | --human]
+```
+
+## Mandatory 2-Turn Protocol
+
+**Never run `--apply` in the same turn as a dry-run.** Split planning and execution across two turns (for migration, `--uninstall`, and `--restore <backup-id>`).
+
+### Turn 1 — Dry-Run Plan (Read-Only)
+
+1. Parse flags (default copies skills/agents to `~/.gemini/config/plugins/` (`claude-user/skills/`, `plugins/claude-<slug>/skills/`, `claude-user/agents/`), while rules/`CLAUDE.md`/`AGENTS.md` use `@[...]` pointers; `--use-native-import` opts into the official `agy plugin import claude` flow):
+   - `--experimental-json-registry` — Opt into live `skills.json` / `agents.json` pointers.
+   - `--only <list>` — Filter: `skills,commands,rules,instructions,mcp,plugins,agents,hooks,memory,permissions,settings` (`instructions` aliases `claude_md`).
+   - `--include-repos` / `--project <dir>` — Include repo `CLAUDE.md`, `.claude/rules`, `.claude/commands`, `.mcp.json`, permissions, and `.claude/agents` (if enabled). `--project <dir>` **implies `--include-repos`**.
+   - `--include-agents` / `--agents-mode <convert|link>` — Opt into agents; `--agents-mode` **implies `--include-agents`** (`link` needs `--experimental-json-registry` or downgrades to `convert`).
+   - `--include-user-memory` — Home auto-memory only (24 KB chunks; repo memory never copied to git repos).
+   - `--apply-permissions <off|deny-ask|all>` — `off` (default, review-only), `deny-ask` (tightening-only), `all` (user-scoped allow plus ask/deny; refuses broad wildcards). Repository-only allow rules stay in `project_allow_review_only` and are never merged user-wide.
+   - `--uninstall` / `--restore <backup-id>` — Preview rollback or backup restore.
+   - `--exclude <name>`, `--json`, `--human` (TTY: human unless `--json`; non-TTY: JSON unless `--human`).
+2. Run dry-run (**omit `--apply`**) and present `parity_matrix`, `planned_changes`, `compatibility_warnings`, `you_check`, `stays_behind`, `skipped_denied`, and 8-hex **`plan_id`**:
+   ```text
+   node "${CLAUDE_PLUGIN_ROOT}/scripts/migrate.mjs" [flags...]
+   ```
+3. **Stop and end the turn.** Ask the user to confirm `plan_id`.
+
+### Turn 2 — Apply After Confirmation
+
+Proceed only after confirmation in a subsequent turn:
+
+1. Run `--apply --plan-id <8-hex>` with the **exact same** Turn 1 flags:
+   ```text
+   node "${CLAUDE_PLUGIN_ROOT}/scripts/migrate.mjs" --apply --plan-id <8-hex> [same Turn 1 flags]
+   ```
+2. On `plan_id` mismatch (`exit 1`), show refreshed dry-run and new `plan_id`, then wait.
+3. On partial failure (`exit 1`, `apply_state: "partial"`), report `applied_changes` and `backup_dir`, offering `--restore <backup-id>` or a fresh dry-run—never retry the same plan.
+4. Report results by mode:
+   - **Migration (`--apply`):** `applied_changes`, `manifest_path`, `backup_dir`, `you_check`, and `--uninstall` preview.
+   - **Rollback (`--uninstall --apply`):** `applied_changes`, `restored_files`, `manual_restores` (user-edited files, quarantined hooks), `removed_dirs`, and `backup_dir`.
+   - **Restore (`--restore <backup-id> --apply`):** `applied_changes` and `backup_of_restore` (the safety snapshot taken before overwriting). Apply refuses files or backups that changed after the plan was built.
+
+## Porting & Safety Boundaries
+
+`scripts/migrate.mjs` is deterministic; inspect `unconvertible` permissions, disabled `hooks.proposed.json`, or lossy agent fields only if asked.
+
+- **Untouched:** `.credentials.json`, `credentials.json`, `auth.json`, and session `.jsonl` files.
+- **Denylist & hooks:** Excludes `claude-agy`, `agy`, `antigravity`, `delegate`, `migrate`; hooks stay `"enabled": false` in `hooks.proposed.json`.
+- **Containment & scoping:** Resolves via real parents (zero `os.symlink`), skips escaping symlinks/junctions, keeps project MCP in `<repo>/.agents/mcp_config.json`, and skips project/local plugins globally.

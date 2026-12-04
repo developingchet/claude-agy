@@ -1,0 +1,11 @@
+# Normalize text to LF so shell scripts, tests, and fixtures behave the same on
+# every platform; keep binary assets untouched.
+* text=auto eol=lf
+
+*.png binary
+*.gif binary
+*.jpg binary
+*.ico binary
+*.webm binary
+*.mp4 binary
+*.zip binary

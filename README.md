@@ -1,0 +1,251 @@
+# `claude-agy` (`agy` Plugin for Claude Code)
+
+[![CI](https://github.com/developingchet/claude-agy/actions/workflows/ci.yml/badge.svg)](https://github.com/developingchet/claude-agy/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg)](https://nodejs.org/)
+
+Fail-closed, zero-dependency Claude Code plugin for delegating scoped engineering tasks and second-opinion reviews to Google's official Antigravity CLI (`agy`) in native Auto or read-only mode, plus dry-run-first config migration across Linux, macOS, WSL, and Windows.
+
+This project is not affiliated with or endorsed by Google or Anthropic. It does not bundle or redistribute `agy`; it drives an existing installation, and every `run` consumes the user's own Antigravity quota.
+
+![AGY reviewer finds the coupon bug, then AGY worker fixes it and proves the fix with a regression test](demos/review-to-fix.gif)
+
+A read-only AGY reviewer finds the pricing bug, returns a regression test, and an AGY worker fixes it in a worktree. The six short demos are narrated from real console excerpts; the [demo index](demos/README.md) links worker fix, review to fix, cancellation, budget guard, migration, and first five minutes. The [uncut live review](demos/live-review.md) has the original cast and reproduction steps.
+
+## Quick Start
+
+1. Install Node.js 22 or later and the official Antigravity CLI. Open a terminal, run `agy --version`, then sign in with `agy login`. [Google’s CLI installation guide](https://antigravity.google/docs/cli/tutorial/)
+2. Install from the GitHub marketplace with `/plugin install agy --marketplace developingchet/claude-agy` in Claude Code. To install from a local checkout, run `claude plugin install agy --marketplace "$PWD"` from its root in Bash, or `claude plugin install agy --marketplace $PWD.Path` in PowerShell.
+3. Open a new session in the project you want reviewed. **All plugin settings are optional.** You can leave them unset for your first review.
+4. Run `/agy-doctor` for a zero-quota environment check. If the Mod commands are unavailable, type `/agy:delegate Run AGY doctor and explain the result.` This uses the installed skill and needs no checkout. Exit 17 indicates that Auto mode is unavailable; a read-only review may still work.
+5. Ask for a review the way the recording does:
+
+   ```text
+   Have AGY review the current changes as a read-only subagent and report the most important bug with its file and line.
+   ```
+
+   Claude selects `agy:reviewer`, lists it beside the main agent, and returns its finding. Asking that same reviewer a follow-up resumes its AGY conversation. If native agents are unavailable on your host, use the skill instead: `/agy:delegate --read-only Review the current changes and report the most important bug with its file and line.`
+
+Use `claude plugin configure agy@claude-agy` when you want to set a default model or change another option. [Plugin configuration](#plugin-configuration-userconfig)
+
+To try a checkout for one session, pass its path to Claude Code.
+
+```bash
+git clone https://github.com/developingchet/claude-agy
+claude --plugin-dir ./claude-agy
+node ./claude-agy/scripts/agy.mjs doctor
+```
+
+**PowerShell (Windows):**
+
+```powershell
+git clone https://github.com/developingchet/claude-agy
+claude --plugin-dir .\claude-agy
+node .\claude-agy\scripts\agy.mjs doctor
+```
+
+**Naming convention (`/agy:<skill>` vs `/agy-<command>`):**
+- **Plugin skills** use the colon namespace: `/agy:delegate` and `/agy:migrate`.
+- **Mod instant commands** (`hooks/register.mjs`) register as hyphenated top-level commands: `/agy-status`, `/agy-doctor`, `/agy-models`, `/agy-quota`, `/agy-runs`, `/agy-agents`, and `/agy-conversations`.
+
+**Observable `doctor` success criterion:** Exits `0` with a single JSON object containing `"ok": true`, `"status": "SUCCESS"`, `"auto_support": { "supported": true }`, `"help_flags": { "ok": true, "missing": [] }`, `"config_check": { "ok": true }`, and `"models_check": { "ok": true }`, alongside `plugin_version`, `node_version`, `wsl_version`, and `git_check`. `auto_support.supported` covers the OS, CLI version, and WSL checks only; account-level Auto is confirmed by `config_check.auto_available: true`. When `/config` reports Auto unavailable, `doctor` exits `17` (`AUTO_UNAVAILABLE`) instead of reporting success; when it cannot confirm availability, `auto_available` is `null` and `doctor` warns rather than claiming entitlement.
+
+### Delegate from Claude Code
+
+In Claude Code with the Mod enabled, ask **“Have AGY/Gemini Neon review our work as a subagent.”** Claude can select the read-only `agy:reviewer` and request the Neon model family for that task. For mixed work, try **“Have AGY investigate the failing checkout test, fix the cause, and verify the change as a subagent.”** Claude can select `agy:general`, which runs in Auto mode and can edit the workspace. This workflow was verified live on Windows with the plugin’s `default_transport` set to `acp`. Use `agy:worker` for a specific implementation task or `agy:researcher` for read-only web research. A coordinating Claude agent can request these roles when its Agent tool and nesting permissions allow it. If you want to select the reviewer yourself, use the agent picker or mention `@agent-agy:reviewer`.
+
+Ordinary AGY delegation and diagnostics are available to Claude. Type `/agy:migrate` yourself for migration, restore or uninstall. Claude Code enforces user-only invocation for that skill, and applying a migration still requires a confirmed plan ID.
+
+From a terminal, a read-only check needs no prompt file:
+
+```bash
+node ./scripts/agy.mjs run --read-only --prompt "Summarize the repository structure in 3 bullets."
+```
+
+Inside Claude Code, use the skill instead of shell-inlining prompts:
+
+```text
+/agy:delegate --read-only Summarize the repository structure and flag any missing tests.
+```
+
+> [!NOTE]
+> Each dispatched AGY turn can consume quota from your signed-in account. To allow a single native AGY turn in a Claude session, set `native_turn_limit` to `1` under `claude plugin configure agy@claude-agy` and start a new session. A follow-up or retry uses another turn. The cap applies to the native Agent tool path. A skill or script that calls the CLI wrapper directly has a separate quota cost. Use `node ./scripts/agy.mjs quota` (or `/agy-quota`) beforehand for zero-quota `/usage`, `/credits`, and `/quota` checks. Quota is reported per model group (Gemini and Claude/GPT separately); exit `10` (`QUOTA_EXHAUSTED`) means every reported bucket is drained, so a `0` exit can still coexist with one exhausted group. In Claude Code shells, pass `--prompt-file` rather than `--prompt` to avoid shell quoting hazards.
+
+## Which Entrypoint Should I Use?
+
+| Entrypoint | Surface | Best For | Claude Tokens / Cost |
+| --- | --- | --- | --- |
+| **Mod subagents** (`agy:general`, `agy:worker`, `agy:reviewer`, `agy:researcher`) | Claude Code Mods (`v2.1.299+`) | Zero-Claude-token delegation with live UI badges, worktrees, and `SendMessage` continuation (`reviewer`/`researcher` pin `stream-json`) | `0` Claude subagent tokens (`usage` = `0`); spends AGY quota |
+| **Mod instant commands** (`/agy-status [cleanup]`, `/agy-doctor`, `/agy-models [--refresh]`, `/agy-quota`, `/agy-runs`, `/agy-agents`, `/agy-conversations <list\|compact\|clean>`) | Claude Code Mods (`v2.1.299+`) | Instant diagnostics, live Mod run tracking/cleanup, model/agent lists, journal, and conversation maintenance | `0` Claude tokens; `0` AGY quota for `doctor`/`quota`/`status`/`runs`/`agents` |
+| **`/agy:delegate` skill** | Any Claude Code session | Reliable structured delegation, `--diff`, `--isolated`, `--json-schema`, and returning full responses cleanly (works without Mods and on hosts without native agents) | Normal Claude turn + AGY quota |
+| **`/agy:migrate` skill** | Any Claude Code session | Two-turn dry-run-first migration of skills, commands, rules, `CLAUDE.md`, agents, MCP, and permissions, plus status, restore, and uninstall | Normal Claude turn (`scripts/migrate.mjs` itself is deterministic) |
+| **Direct CLI** (`scripts/agy.mjs`, `scripts/migrate.mjs`) | Terminal / scripts / CI | Automation, scripted `--diff`/`--json-schema` checks, direct `doctor`/`quota`/`runs`, and standalone migration | `0` Claude tokens |
+
+Native reviewers deliver findings and provider errors to the parent through `SubagentHandback`. If your host reports a missing handback, inspect `/agy-runs` before retrying. A completed subprocess may already have spent quota. Use the skill `/agy:delegate --read-only …` when starting a review on a host without native agents.
+
+## Prerequisites
+
+- **Node.js `>=22`** (standard library ESM only; zero npm dependencies)
+- **Official Antigravity CLI (`agy`)**, authenticated interactively via `agy login`:
+  - **Linux / macOS / WSL2:** `agy >=1.3.5` (WSL1 is unsupported for Auto mode)
+  - **Windows:** `agy >=1.4.4` on Windows 11 24H2+ (OS build `>=26100` with the August 2026 cumulative update for native Auto mode)
+- **Claude Code CLI** (`>=2.1.275` for plugin installation and `userConfig`; `v2.1.299+` non-`--safe-mode` with `$.process` for the Zero-Haiku Mod)
+- **Git** (optional; required for `--diff` and workspace `changed_files` verification—checked by `doctor` under `git_check`)
+
+Version thresholds in this documentation reflect `agy 1.5.24` and were rechecked against `agy 1.5.25` on Windows 11 on 2026-12-05, plus the upstream behavior documented at that date. Re-run `doctor` and the upstream release notes after a major `agy` upgrade; this project does not control `agy` releases or model entitlement.
+
+## Known Limits
+
+- **Auto mode is conditional.** `agy` decides availability by OS build, CLI version, account tier, and WSL version; the wrapper fails closed with exit `17` rather than falling back to another mode. Use `--read-only` where Auto is unavailable.
+- **Not a sandbox.** Native Auto mode can read outside the workspace and perform VCS/additive writes. Reviews should use `--read-only` or `--isolated`; untrusted repositories belong in a VM or container.
+- **ACP is Auto-only.** `--read-only`, `--isolated`, `--diff`, and permission sync are refused with `--transport acp`. ACP also does not accept the session `--settings` policy, and migrated user-level `permissions.deny`/`ask` rules are not yet proven to block commands under ACP. Use stream-json for runs that depend on migrated permission enforcement.
+- **Migration is intentionally conservative, but MCP configs travel.** Credential files and session transcripts are never read or copied; hooks stay disabled; permissions are review-only by default; repository-only allow rules are not merged user-wide. MCP server definitions, including any `env` values and HTTP headers written in `.mcp.json`, are copied because they are part of the server config — review them before applying and keep secrets in environment variables where possible.
+- **Live coverage.** On Windows, the native reviewer and worker returned findings and edits, cancellation stopped a live child process, the local turn budget blocked a second dispatch, and a full user migration completed into a real AGY profile. Native researcher handbacks, stream-json permission enforcement, and end-to-end Linux/macOS/WSL2 runs still need live verification. [Results and outstanding tests](demos/live-review.md#live-coverage)
+- **Headless Auto can report a false fallback.** On `agy 1.5.23`, `--mode auto` can print `--mode auto is not available for this account; continuing in the default mode` before sign-in completes, even when Auto works interactively and appears in `/config` (upstream issue #1787). The wrapper treats that warning as fatal (exit `17`) rather than continuing in the default mode; the live test confirmed no writes occurred. Passing `agentMode: "auto"` through session settings applies Auto after sign-in, but the upstream route can fail silently when signed out and its applied mode cannot be proven from stream output, so the plugin does not use it yet. A separate direct ACP Auto run completed and wrote the requested contents in a disposable project. For reviews, use `--read-only` on stream-json.
+- **Quota can arrive as assistant text.** On ACP, an exhausted account returned `Individual quota reached … Resets in …` as an ordinary message with `SUCCESS` status. The wrapper now maps short quota-shaped responses to exit `10` (`QUOTA_EXHAUSTED`) instead of reporting them as a successful answer.
+
+## Common Workflows
+
+- **Scoped feature work (native Auto mode):**
+  ```text
+  /agy:delegate Implement input validation in src/parser.ts and add unit tests.
+  ```
+  Enforces `--mode auto`, snapshots git status before/after, and reports `changed_files` so Claude verifies every edit. Use `--agent <name>` for a native `agy` agent or `--sync-claude-permissions <off|deny-ask|all>` to sync translated Claude permissions into AGY's session-only `--settings` (broad wildcards blocked; `--read-only` never widened).
+- **Second-opinion diff review (`--diff`):**
+  ```bash
+  node ./scripts/agy.mjs run --diff main --cwd "$PWD"
+  ```
+  Implies `--read-only`, attaches a bounded diff against `main` (or the working tree), records `provenance.diff_summary`, and reviews for bugs and regressions.
+- **Read-only research (`--read-only --allow-url`):**
+  ```text
+  /agy:delegate --read-only --allow-url Compare the ACP options documented at https://antigravity.google/docs/cli/acp
+  ```
+  Keeps writes and commands gated while allowing the `read_url(*)` permission. Available tools depend on the AGY session. A live web search completed, while an exact-page request on the same model produced no fetched content.
+- **Stripped-context review (`--isolated`):**
+  ```bash
+  node ./scripts/agy.mjs run --isolated --prompt-file /tmp/review.md --cwd "$PWD"
+  ```
+  Implies `--read-only` (cannot combine with `--add-dir` or `--diff`), ignores project `.claude/settings*.json`, strips `.git`, `.claude`, `.gemini`, `.agents`, `AGENTS.md`, `CLAUDE.md`, and similar instruction files in a temporary copy, and deletes it on exit.
+- **Agent Client Protocol (`--transport acp`):**
+  ```bash
+  node ./scripts/agy.mjs run --transport acp --prompt-file /tmp/task.md --cwd "$PWD"
+  ```
+  Runs `agy acp` (JSON-RPC 2.0 stdio via `scripts/lib/acp.mjs`) with progress tracking and local post-response `--json-schema` validation. **ACP is Auto-only:** `--read-only`, `--isolated`, `--diff`, and `--sync-claude-permissions` are refused (including when set via `userConfig.default_transport`), `agy:reviewer`/`agy:researcher` pin `stream-json`, and client-side permission prompts are rejected rather than auto-approved.
+- **Diagnostics, models, agents, conversations, and runs:**
+  ```bash
+  node ./scripts/agy.mjs models --refresh
+  node ./scripts/agy.mjs agents
+  node ./scripts/agy.mjs conversations list   # list | compact | clean
+  node ./scripts/agy.mjs runs --cwd "$PWD" --status SUCCESS --limit 10
+  node ./scripts/agy.mjs --version            # or <subcommand> --help [--json] [--pretty|--compact]
+  ```
+- **Dry-run-first migration (`scripts/migrate.mjs` / `/agy:migrate`):**
+  By default, copies skills and converted agents into documented AGY directories (`~/.gemini/config/plugins/claude-user/skills/`, `plugins/claude-<slug>/skills/`, `claude-user/agents/`), while rules, `CLAUDE.md`, and `AGENTS.md` always use `@[...]` pointers. `--use-native-import` stages plugins through the official `agy plugin import claude`; `--experimental-json-registry` opts into live `skills.json`/`agents.json` pointers. `--only` limits the plan to named groups, `--status` inspects the manifest and backups, and `--restore` restores a backup dry-run-first.
+  ```bash
+  # Inspect current manifest & available backups (read-only)
+  node ./scripts/migrate.mjs --status
+
+  # Turn 1: dry-run plan (--project implies --include-repos; --agents-mode implies --include-agents)
+  node ./scripts/migrate.mjs --project "$PWD" --agents-mode convert --only skills,rules,agents
+
+  # Turn 2: apply after reviewing planned_changes, compatibility_warnings, and plan_id
+  node ./scripts/migrate.mjs --apply --plan-id <8-hex-id> --project "$PWD" --agents-mode convert --only skills,rules,agents
+
+  # Opt in to live skills.json / agents.json pointers
+  node ./scripts/migrate.mjs --experimental-json-registry --agents-mode link
+
+  # Restore a backup snapshot or run surgical rollback (add --apply --plan-id <id> to execute)
+  node ./scripts/migrate.mjs --restore <backup-id>
+  node ./scripts/migrate.mjs --uninstall
+  ```
+  TTY output defaults to human-readable (`--json` forces JSON); non-TTY defaults to JSON (`--human` forces human-readable).
+
+## Plugin Configuration (`userConfig`)
+
+Configure defaults during plugin setup or in Claude Code settings via `.claude-plugin/plugin.json` (`11` options):
+`default_model`, `default_effort`, `default_transport` (`stream-json` default; `acp` is Auto-only and incompatible with read-only or permission sync), `timeout`, `stall_timeout` (`number`, default `900`), `digest_warn_chars` (`number`, default `12000`), `default_redact`, `default_journal`, `default_agent`, `native_turn_limit` (`number`, default `0`, disabled; valid range `0..10000`), and `sync_claude_permissions` (`"off" | "deny-ask" | "all"`, default `"off"`). `native_turn_limit` is a local per-Claude-session reservation budget: each new or resumed `(agentId, turnId)` provider turn counts once, including concurrent dispatches; replayed steps do not. When capped, the parent receives the exact local `used/limit` reservation and an explicit `provider: not_launched` status. Provider quota is independent and remains unknown until `/agy-quota`. Permission bypasses are never configurable.
+
+Run `claude plugin configure agy@claude-agy` to list these options, and add `--values-stdin` with a JSON object to save values; the same values are accepted through `CLAUDE_PLUGIN_OPTION_*` variables.
+
+**Precedence (highest to lowest):** Explicit CLI flags -> `CLAUDE_PLUGIN_OPTION_*` env vars -> Project `.claude/settings*.json` (`pluginConfigs["agy@..."].options`) -> User `~/.claude/settings.json` `pluginConfigs` -> Built-in defaults.
+
+## Exit Codes & Troubleshooting
+
+| Exit | Status | Cause & Resolution |
+| --- | --- | --- |
+| `0` | `SUCCESS` | Completed; inspect `changed_files` and run project tests. |
+| `1` | `USAGE_ERROR` | Rejected flag/config, bad `--json-schema`, active conversation lock, or unsafe path. Fix input and retry. |
+| `2` | `AGY_FAILED` | Generic failure, `HOST_SANDBOX_DENIED`, `SCHEMA_VALIDATION_FAILED`, or `EXTERNAL_KILL_OR_OOM` (137). Run `doctor`. |
+| `3` | `EMPTY_RESPONSE` | `agy` exited `0` without output. Narrow scope and retry once. |
+| `10` | `QUOTA_EXHAUSTED` | Antigravity quota or spend cap exhausted for the requested model group, including quota text returned as an assistant message. Stop retrying; check `quota` and switch models if another group has capacity. |
+| `11` | `AUTH_REQUIRED` | Session unauthenticated. Run `agy login` interactively (follow any returned `auth_url`). |
+| `12` | `TIMEOUT` | Hit `--timeout`, `--stall-timeout`, or `print_timeout`. Resume with `--resume <id>` or raise timeout. |
+| `13` | `AGY_MISSING` | Binary missing, `.cmd`/`.bat` shim on Windows, or Windows `agy.exe` interop in WSL. Install native binary. |
+| `14` | `MODEL_UNAVAILABLE` | Model unavailable for account. Check `available_models` or `models --refresh`. |
+| `15` | `PERMISSION_DENIED` | Action blocked (`denied_actions` or headless soft denial). Narrow scope or review policy. |
+| `16` | `CLI_FLAG_ERROR` | Unsupported flag or missing `--settings` capability for `--read-only`/permission sync. Run `doctor`. |
+| `17` | `AUTO_UNAVAILABLE` | Auto unsupported on OS/WSL1/CLI/account or fallback detected before step 1. Use `--read-only` or upgrade. |
+| `130` | `CANCELED` | Terminated via `SIGINT`/`SIGTERM` or `--cancel-file` (or Mod `turn.complete`/`session.end`). |
+
+## Platform & Security Boundaries
+
+- **Plugin trust:** The Mod (`hooks/register.mjs`) runs in your Claude Code session with your permissions: it reads settings, spawns `node` and `agy`, and writes local state under the cache directory. It opens no sockets of its own, but the spawned `agy` process makes authenticated Google requests. Read the module before installing, and disable the plugin if you do not want that behaviour.
+- **Fail-closed Auto mode:** Refuses `--dangerously-skip-permissions`, `--yolo`, `--settings`, and non-`auto` `--mode`. Terminates the process tree with exit `17` if `agy` falls back from Auto mode before step 1.
+- **Not a full OS sandbox:** When the account and platform make Auto mode available, native `agy` can read outside the workspace and perform VCS/additive writes. Use `--read-only` or `--isolated` for reviews, and run untrusted repositories inside an external VM or container.
+- **ACP & Schema boundaries:** `--transport acp` is strictly Auto-only (client permission prompts are rejected). `--json-schema` validates bounded schemas locally and rejects `$ref`, `if`/`then`, `not`, `patternProperties`, `uniqueItems`, and tuple `items` pre-dispatch.
+- **Migration safety:** Dry-run by default with SHA-256 `plan_id` confirmation; `hooks.proposed.json` stays `"enabled": false`; real-parent containment skips escaping symlinks/junctions; project MCP stays in `<repo>/.agents/mcp_config.json`; project/local plugins are never promoted globally; repository-only `allow` rules stay review-only instead of merging user-wide; restore plans bind each file's hashes, owning root, and mode and re-check them before writing.
+- **Windows:** Native Auto requires `agy >=1.4.4` on Windows 11 24H2+ (build `>=26100` + August 2026 UBR; `doctor` inspects OS build via `os.release()`). `.cmd`/`.bat` shims are refused; `agy v1.5.8+` uses exact full-line or `regex:` matching for `command()` rules.
+- **Linux & WSL:** Native Auto requires unprivileged user namespaces (supported on WSL2 unless restricted; **not supported on WSL1**). Inside WSL, install native Linux `agy` and prefer Linux-native paths (`~/...`) over `/mnt/*`.
+- **What leaves your machine:** The plugin starts your authenticated AGY CLI. The task prompt and any diff supplied with `--diff` become input to AGY. Read-only mode restricts actions but still lets AGY read project context.
+- **What stays in the local journal:** By default the plugin records the workspace path, run and conversation IDs, model, status, timing, and a short error when present. Use `--no-journal` for a run or turn off `default_journal` in plugin settings. For a public issue, use `/agy-doctor --support` to generate a report without local paths.
+- **Credentials & redaction:** Never reads `~/.gemini` OAuth tokens or `~/.claude` credentials; scrubs ambient API-key env vars (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, etc.) before spawning `agy`. Pass `--redact` for best-effort output scrubbing and `--nonce-fence` for response delimiter fencing.
+
+## Update, Uninstall & Cache Cleanup
+
+- **Update:** `claude plugin update agy@claude-agy` (restart Claude Code to apply), or `git pull` in a cloned plugin folder.
+- **Uninstall:** `claude plugin uninstall agy@claude-agy`, or stop passing `--plugin-dir`. If you ran `/agy:migrate`, preview and apply rollback first:
+  ```bash
+  node ./scripts/migrate.mjs --uninstall
+  ```
+- **Persistent data cleanup:**
+  - Plugin cache (models, `auto-probe.json`, `cli-capabilities.json`, journal, conversation locks):
+    - **PowerShell:** `Remove-Item -Recurse -Force "$env:LOCALAPPDATA\claude-agy"`
+    - **Bash:** `rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/claude-agy"`
+  - Migration state (`manifest.json` and rollback backups), after any required rollback is complete:
+    - **PowerShell:** `Remove-Item -Recurse -Force "$env:USERPROFILE\.gemini\.claude-agy-migrate"`
+    - **Bash:** `rm -rf "$HOME/.gemini/.claude-agy-migrate"`
+
+## Testing
+
+```bash
+# Offline syntax, manifest, docs, and test suite (zero network, zero quota; runs in CI)
+node scripts/check-syntax.mjs
+node scripts/validate-manifest.mjs
+node scripts/check-docs.mjs
+node --test --test-concurrency=1 tests/agy.test.mjs tests/migrate.test.mjs tests/mod.test.mjs
+
+# Equivalent npm shortcuts (no dependencies are installed)
+npm run check
+npm test
+```
+
+Official skill validation: `skills-ref validate skills/delegate` passes. `skills-ref validate skills/migrate` reports only `disable-model-invocation`, the Claude Code extension that keeps migration user-invoked; the repository check enforces that intentional split rather than dropping the guard.
+
+Opt-in live drift checks (`tests/live-drift.test.mjs`, requires authenticated `agy`, never run in CI):
+- Zero-quota probes: `AGY_LIVE=1 node --test tests/live-drift.test.mjs` (PowerShell: `$env:AGY_LIVE='1'; node --test tests/live-drift.test.mjs; Remove-Item Env:AGY_LIVE`)
+- Three quota-consuming turns (one each for read-only, Auto and ACP): `AGY_LIVE=1 AGY_LIVE_TURNS=1 node --test tests/live-drift.test.mjs`
+- One quota-consuming permission probe against an existing deny rule: set `AGY_LIVE=1 AGY_LIVE_PERM=1 AGY_LIVE_PERM_COMMAND="echo AGY-PERM-MARKER"` and optionally `AGY_LIVE_PERM_TRANSPORT=acp` (default) or `stream-json`. The command must match a rule already in `~/.gemini/antigravity-cli/settings.json`; the test appends `> probe-output.txt` and fails if that file is created.
+
+## Documentation & Community
+
+- [CHANGELOG.md](CHANGELOG.md) — Public release notes
+- [AGENTS.md](AGENTS.md) — Coding-agent and contributor architecture guide
+- [skills/delegate/SKILL.md](skills/delegate/SKILL.md) & [skills/delegate/references/cli-and-docs.md](skills/delegate/references/cli-and-docs.md) — `/agy:delegate` reference & 1st-party doc index
+- [skills/migrate/SKILL.md](skills/migrate/SKILL.md) & [skills/migrate/references/mappings.md](skills/migrate/references/mappings.md) — `/agy:migrate` asset mappings & rollback details
+- [Live review and follow-up](demos/live-review.md) — Sanitized replay and a reproducible one-file example
+- [Demo index](demos/README.md) — Six short recordings with fixtures and storyboards
+- [SECURITY.md](SECURITY.md) — Security policy and private vulnerability reporting
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Development workflow and PR standards
+- [SUPPORT.md](SUPPORT.md) — Where to ask questions or file issues
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — Community conduct standards
+- [LICENSE](LICENSE) — MIT License

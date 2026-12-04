@@ -1,0 +1,373 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { normPath } from './util.mjs';
+
+const MAX_RUN_ENTRIES = 200;
+const RUN_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
+const LOCK_STALE_MS = 24 * 60 * 60 * 1000;
+const ORPHAN_LOCK_DIR_GRACE_MS = 5000;
+const RETRYABLE_WIN_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+const SLEEP_ARRAY = typeof SharedArrayBuffer === 'function'
+  ? new Int32Array(new SharedArrayBuffer(4))
+  : null;
+
+function syncSleep(ms) {
+  if (ms <= 0) return;
+  if (SLEEP_ARRAY) {
+    try {
+      Atomics.wait(SLEEP_ARRAY, 0, 0, ms);
+      return;
+    } catch {}
+  }
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    // busy fallback when SharedArrayBuffer is unavailable
+  }
+}
+
+export function atomicWriteFile(filePath, content, opts = {}) {
+  const absPath = path.resolve(filePath);
+  const dir = path.dirname(absPath);
+  const encoding = opts.encoding ?? 'utf8';
+  const mode = opts.mode;
+
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(absPath)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`,
+  );
+
+  const writeOpts = { encoding };
+  if (process.platform !== 'win32' && mode !== undefined) {
+    writeOpts.mode = mode;
+  }
+
+  try {
+    fs.writeFileSync(tmpPath, content, writeOpts);
+    if (process.platform !== 'win32' && mode !== undefined) {
+      try { fs.chmodSync(tmpPath, mode); } catch {}
+    }
+
+    const maxAttempts = 6;
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, absPath);
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (!RETRYABLE_WIN_CODES.has(err?.code) || attempt === maxAttempts) {
+          throw err;
+        }
+        syncSleep(15 * attempt);
+      }
+    }
+    if (lastErr) throw lastErr;
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+}
+
+function normalizeCwd(p, platform = process.platform) {
+  if (typeof p !== 'string' || !p.trim()) return '';
+  try { return normPath(fs.realpathSync.native(p), platform); }
+  catch { return normPath(p, platform); }
+}
+
+function parseEntryTimestamp(entry) {
+  const raw = entry?.updated_at ?? entry?.updatedAt ?? entry?.started_at ?? entry?.startedAt ?? entry?.timestamp;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'string' && raw.trim()) {
+    const ms = Date.parse(raw);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return null;
+}
+
+function readRunsFile(runsFile) {
+  let raw;
+  try {
+    raw = fs.readFileSync(runsFile, 'utf8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') return [];
+    return [];
+  }
+  const stripped = raw.replace(/^\uFEFF/, '');
+  const entries = [];
+  for (const line of stripped.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        entries.push(parsed);
+      }
+    } catch {
+      // Skip corrupt JSONL lines gracefully
+    }
+  }
+  return entries;
+}
+
+function pruneAndCapRuns(entries, now = Date.now()) {
+  const cutoff = now - RUN_RETENTION_MS;
+  const kept = entries.filter((entry) => {
+    const ts = parseEntryTimestamp(entry);
+    return ts === null || ts >= cutoff;
+  });
+  if (kept.length > MAX_RUN_ENTRIES) {
+    return kept.slice(kept.length - MAX_RUN_ENTRIES);
+  }
+  return kept;
+}
+
+function writeRunsFile(runsFile, entries) {
+  const pruned = pruneAndCapRuns(entries);
+  const body = pruned.length > 0
+    ? `${pruned.map((e) => JSON.stringify(e)).join('\n')}\n`
+    : '';
+  atomicWriteFile(runsFile, body, { mode: 0o600 });
+}
+
+// Read-modify-write against runs.jsonl would lose entries when two delegations
+// finish together, so writers serialize on a sibling lock file.
+function withRunsLock(runsFile, fn) {
+  const lockPath = `${runsFile}.lock`;
+  try {
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  } catch {}
+  const deadline = Date.now() + 2000;
+  let fd = null;
+  while (Date.now() < deadline) {
+    try {
+      fd = fs.openSync(lockPath, 'wx');
+      try { fs.writeFileSync(fd, String(process.pid), 'utf8'); } catch {}
+      break;
+    } catch (err) {
+      // EPERM/EACCES on Windows can be a delete-pending lock; retry until the
+      // deadline instead of writing without the lock.
+      if (err?.code !== 'EEXIST' && err?.code !== 'EPERM' && err?.code !== 'EACCES') throw err;
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > 10000 && !isPidAlive(Number(fs.readFileSync(lockPath, 'utf8')))) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        // The lock vanished or cannot be statted; back off before retrying.
+      }
+      syncSleep(25);
+    }
+  }
+  if (fd === null) throw new Error('Timed out waiting for the run journal lock');
+  try {
+    return fn();
+  } finally {
+    try { fs.closeSync(fd); } catch {}
+    try { fs.unlinkSync(lockPath); } catch {}
+  }
+}
+
+export function appendRunEntry(cacheDir, entry) {
+  const runsFile = path.join(cacheDir, 'runs.jsonl');
+  return withRunsLock(runsFile, () => {
+    const entries = readRunsFile(runsFile);
+    const record = {
+      started_at: new Date().toISOString(),
+      ...entry,
+      ...(entry.cwd ? { cwd: normalizeCwd(entry.cwd) } : {}),
+    };
+    entries.push(record);
+    writeRunsFile(runsFile, entries);
+    return record;
+  });
+}
+
+export function updateRunEntry(cacheDir, runId, patch) {
+  if (!runId) return null;
+  const runsFile = path.join(cacheDir, 'runs.jsonl');
+  return withRunsLock(runsFile, () => {
+    const entries = readRunsFile(runsFile);
+    let idx = -1;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const e = entries[i];
+      if (e.run_id === runId || e.runId === runId || e.id === runId) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx === -1) return null;
+    const updated = {
+      ...entries[idx],
+      ...patch,
+      updated_at: patch?.updated_at ?? new Date().toISOString(),
+    };
+    entries[idx] = updated;
+    writeRunsFile(runsFile, entries);
+    return updated;
+  });
+}
+
+export function listRuns(cacheDir, { cwd, limit = 20, status = null } = {}) {
+  const runsFile = path.join(cacheDir, 'runs.jsonl');
+  const entries = readRunsFile(runsFile);
+  const targetCwd = cwd ? normalizeCwd(cwd) : null;
+  const targetStatus = typeof status === 'string' && status.trim() ? status.trim().toUpperCase() : null;
+  const filtered = entries.filter((e) => {
+    if (targetCwd && (typeof e.cwd !== 'string' || normalizeCwd(e.cwd) !== targetCwd)) return false;
+    if (targetStatus && String(e.status || '').trim().toUpperCase() !== targetStatus) return false;
+    return true;
+  });
+
+  const newestFirst = [...filtered].reverse();
+  if (Number.isFinite(limit) && limit >= 0) {
+    return newestFirst.slice(0, limit);
+  }
+  return newestFirst;
+}
+
+export function findLastRun(cacheDir, cwd) {
+  const runs = listRuns(cacheDir, { cwd, limit: Infinity });
+  for (const entry of runs) {
+    const cid = entry.conversation_id ?? entry.conversationId;
+    if (typeof cid === 'string' && cid.trim().length > 0) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function readOwnerFile(ownerFile) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function isLockStale(lockDir, owner) {
+  const now = Date.now();
+  if (!owner) {
+    try {
+      const st = fs.statSync(lockDir);
+      return (now - st.mtimeMs) >= ORPHAN_LOCK_DIR_GRACE_MS;
+    } catch {
+      return true;
+    }
+  }
+  const startedMs = typeof owner.startedAt === 'string' ? Date.parse(owner.startedAt) : Number(owner.startedAt);
+  if (Number.isFinite(startedMs) && (now - startedMs) >= LOCK_STALE_MS) {
+    return true;
+  }
+  if (!isPidAlive(Number(owner.pid))) {
+    return true;
+  }
+  return false;
+}
+
+export function acquireConversationLock(cacheDir, conversationId) {
+  const lockHash = crypto.createHash('sha256').update(String(conversationId)).digest('hex');
+  const locksRoot = path.join(cacheDir, 'locks');
+  const lockDir = path.join(locksRoot, lockHash);
+  const ownerFile = path.join(lockDir, 'owner.json');
+
+  fs.mkdirSync(locksRoot, { recursive: true });
+
+  const makeGrant = (token) => {
+    let released = false;
+    return {
+      acquired: true,
+      release() {
+        if (released) return;
+        released = true;
+        try {
+          const cur = readOwnerFile(ownerFile);
+          if (cur && cur.token && cur.token !== token) return;
+          fs.rmSync(lockDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+        } catch {}
+      },
+    };
+  };
+
+  const tryCreate = () => {
+    fs.mkdirSync(lockDir);
+    const token = crypto.randomUUID();
+    const payload = {
+      pid: process.pid,
+      conversationId: String(conversationId),
+      startedAt: new Date().toISOString(),
+      token,
+    };
+    try {
+      atomicWriteFile(ownerFile, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+    } catch (err) {
+      try { fs.rmSync(lockDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
+      throw err;
+    }
+    return makeGrant(token);
+  };
+
+  try {
+    return tryCreate();
+  } catch (err) {
+    if (err?.code !== 'EEXIST') throw err;
+  }
+
+  let owner = readOwnerFile(ownerFile);
+  if (!owner) {
+    syncSleep(25);
+    owner = readOwnerFile(ownerFile);
+  }
+
+  if (isLockStale(lockDir, owner)) {
+    const curOwner = readOwnerFile(ownerFile);
+    const stillStale = !curOwner
+      || (owner && curOwner.token === owner.token)
+      || isLockStale(lockDir, curOwner);
+    if (stillStale) {
+      const staleDir = `${lockDir}.stale.${crypto.randomUUID()}`;
+      let renamed = false;
+      try {
+        fs.renameSync(lockDir, staleDir);
+        renamed = true;
+      } catch (renameErr) {
+        // ENOENT means another contender already reaped or released lockDir.
+        if (renameErr?.code !== 'ENOENT') {
+          syncSleep(25);
+        }
+      }
+      if (renamed) {
+        try {
+          fs.rmSync(staleDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+        } catch {}
+      }
+    }
+    try {
+      return tryCreate();
+    } catch (retryErr) {
+      if (retryErr?.code !== 'EEXIST') throw retryErr;
+      owner = readOwnerFile(ownerFile);
+    }
+  }
+
+  return {
+    acquired: false,
+    ownerPid: Number.isInteger(Number(owner?.pid)) ? Number(owner.pid) : null,
+    startedAt: typeof owner?.startedAt === 'string' ? owner.startedAt : null,
+  };
+}

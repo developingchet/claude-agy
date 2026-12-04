@@ -1,0 +1,93 @@
+name: Bug report
+description: Report a reproducible bug in scripts/agy.mjs, scripts/migrate.mjs, or plugin skills
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security vulnerabilities:** Do **not** open a public issue. Use GitHub Private Vulnerability Reporting on the **Security -> Advisories** tab instead (see `SECURITY.md`).
+
+        **Scrub logs before posting:** Remove tokens, API keys, private keys, personal paths, or proprietary repository code.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      options:
+        - scripts/agy.mjs (run / models / agents / conversations / quota / runs / doctor / kill-pid)
+        - hooks/register.mjs (Mod subagents and /agy-* commands)
+        - scripts/lib/*.mjs (ACP, diff review, permissions, schema validation, journal)
+        - scripts/migrate.mjs (migration / status / restore / rollback)
+        - skills/delegate or skills/migrate
+        - .claude-plugin/plugin.json or userConfig
+        - Documentation
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating system / environment
+      options:
+        - Windows 11 (native PowerShell)
+        - Windows 11 (Git Bash)
+        - WSL2 (Ubuntu / Linux distro)
+        - WSL1
+        - Linux (native)
+        - macOS
+    validations:
+      required: true
+
+  - type: textarea
+    id: versions
+    attributes:
+      label: Environment versions
+      description: Provide versions for Node.js, agy, Claude Code, and OS build / WSL kernel.
+      placeholder: |
+        - OS / build (e.g., Windows 11 24H2 build 26100 / Ubuntu 24.04 on WSL2):
+        - Node.js (`node --version`):
+        - Antigravity CLI (`agy --version`):
+        - Claude Code (`claude --version`):
+        - claude-agy version / commit:
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal commands, flags, and workspace setup needed to reproduce the issue.
+      placeholder: |
+        1. Run `node ./scripts/agy.mjs ...`
+        2. Observe exit code and JSON envelope
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected vs. actual behavior
+      description: Describe what you expected to happen and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Shareable environment report
+      description: Paste /agy-doctor --support, or run node ./scripts/agy.mjs doctor --support from a clone. Include the failing command with any private arguments removed.
+      render: json
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: safety_checklist
+    attributes:
+      label: Confirmation
+      options:
+        - label: I confirmed this is not a security vulnerability (security issues belong in GitHub Private Vulnerability Reporting).
+          required: true
+        - label: I scrubbed tokens, secrets, personal paths, and private data from all pasted output.
+          required: true

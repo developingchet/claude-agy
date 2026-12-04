@@ -1,0 +1,104 @@
+{
+  "name": "agy",
+  "displayName": "Antigravity (AGY)",
+  "version": "0.0.1",
+  "description": "Delegate scoped Claude Code tasks to Google's official Antigravity CLI (agy) in fail-closed Auto or read-only mode, and migrate compatible configs safely.",
+  "author": {
+    "name": "developingchet"
+  },
+  "repository": "https://github.com/developingchet/claude-agy",
+  "homepage": "https://github.com/developingchet/claude-agy",
+  "network": {
+    "hosts": []
+  },
+  "license": "MIT",
+  "icon": "./.claude-plugin/icon.png",
+  "types": "./types/index.d.ts",
+  "keywords": [
+    "claude-code",
+    "antigravity",
+    "agy",
+    "delegation",
+    "auto-mode",
+    "acp",
+    "windows",
+    "wsl"
+  ],
+  "userConfig": {
+    "default_model": {
+      "type": "string",
+      "title": "Default AGY model",
+      "description": "Default AGY model slug, display name, or family alias when --model is omitted. Run `/agy-models` to list available models (e.g., `neon`, `hydrogen`, or a full display name). Leave empty for AGY's default.",
+      "default": ""
+    },
+    "default_effort": {
+      "type": "string",
+      "title": "Default reasoning effort",
+      "description": "Default reasoning effort when --effort is omitted: low, medium, high, xhigh, or max (model-dependent). Leave empty for AGY defaults.",
+      "default": ""
+    },
+    "default_transport": {
+      "type": "string",
+      "title": "Default transport",
+      "description": "Default AGY transport when --transport is omitted: stream-json (default) or acp. Warning: acp is Auto-only and incompatible with --read-only, --diff, --isolated, and sync_claude_permissions.",
+      "options": [
+        "stream-json",
+        "acp"
+      ],
+      "default": "stream-json"
+    },
+    "timeout": {
+      "type": "string",
+      "title": "Default turn timeout",
+      "description": "Optional hard turn ceiling when --timeout is omitted (e.g., 10m, 30m, 900s; max 86400s). Leave empty for turns guarded only by stall_timeout.",
+      "default": ""
+    },
+    "stall_timeout": {
+      "type": "number",
+      "title": "Default stall watchdog (seconds)",
+      "description": "Stop an unresponsive turn after this many seconds without progress when --stall-timeout is omitted (default 900, 0 to disable, max 86400).",
+      "default": 900
+    },
+    "digest_warn_chars": {
+      "type": "number",
+      "title": "Digest size warning threshold (chars)",
+      "description": "Warn when a response exceeds this character count (default 12000, 0 to disable).",
+      "default": 12000
+    },
+    "default_redact": {
+      "type": "boolean",
+      "title": "Redact common secrets by default",
+      "description": "Redact common secrets (AWS, GitHub, GCP, Bearer JWTs, PEM blocks) from responses by default.",
+      "default": false
+    },
+    "default_journal": {
+      "type": "boolean",
+      "title": "Record run journal by default",
+      "description": "Record bounded run journal entries (14d / 200 cap) for --resume-last and crash recovery.",
+      "default": true
+    },
+    "default_agent": {
+      "type": "string",
+      "title": "Default AGY agent",
+      "description": "Default native AGY agent name (from `/agy-agents`) when --agent is omitted. Leave empty for AGY's default agent.",
+      "default": ""
+    },
+    "native_turn_limit": {
+      "type": "number",
+      "title": "Native provider-turn budget",
+      "description": "Optional maximum number of native AGY provider turns per Claude session (0-10000). Counts each new or resumed logical turn once; 0 disables the local cap (provider quota is separate).",
+      "default": 0
+    },
+    "sync_claude_permissions": {
+      "type": "string",
+      "title": "Sync Claude Code permissions live",
+      "description": "Sync Claude Code permission rules into AGY's session-only --settings: off (default), deny-ask (tightening-only), or all (adds scoped allow rules; never widens --read-only).",
+      "options": [
+        "off",
+        "deny-ask",
+        "all"
+      ],
+      "default": "off"
+    }
+  }
+}
