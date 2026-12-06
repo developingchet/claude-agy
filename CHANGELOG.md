@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `/agy-pane off` closes the `AGY run` pane and keeps later runs in the session from reopening it; `/agy-pane` opens it again.
+
 ## 0.0.4
 
 - A live `AGY run` pane opens on the first native subagent dispatch and lists up to three runs, active ones first, with each run's model, status, active tool and last 12 steps. It updates from the same progress stream that feeds the subagent badge. `/agy-pane` opens it on terminals narrower than the 144 columns Claude Code needs to place a pane on its own.

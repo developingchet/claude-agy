@@ -1,5 +1,6 @@
 const RUNS_STATE = { plugin: 'agy', key: 'runs' };
 const NATIVE_BUDGET_STATE = { plugin: 'agy', key: 'native_dispatch_budget' };
+const PANE_HIDDEN_STATE = { plugin: 'agy', key: 'pane_hidden' };
 const PANE_ID = 'agy-run-transcript';
 const PANE_TITLE = 'AGY run';
 const PANE_TRANSCRIPT_LINES = 12;
@@ -98,7 +99,7 @@ const COMMAND_HELP = {
   'agy-agents': 'Usage: /agy-agents - list native AGY agents.',
   'agy-conversations': 'Usage: /agy-conversations <list|compact|clean> [args] - manage AGY conversations.',
   'agy-status': 'Usage: /agy-status [cleanup] - show tracked Mod runs; cleanup aborts active runs.',
-  'agy-pane': 'Usage: /agy-pane - open the live AGY run pane.',
+  'agy-pane': 'Usage: /agy-pane [off] - open the live AGY run pane; off closes it and keeps it closed for later runs in this session.',
 };
 
 const OWNER_ORIGINS = new Set(['composer', 'bridge', 'sdk']);
@@ -808,7 +809,8 @@ async function registerAgyCapabilities($) {
   try {
     await $.command.register({
       name: 'agy-pane',
-      description: 'Open the live AGY run pane',
+      description: 'Open or close the live AGY run pane',
+      argumentHint: '[off]',
     });
   } catch {}
 }
@@ -817,6 +819,7 @@ async function registerAgyCapabilities($) {
 // person asks for with /agy-pane is placed at any width. Returns whether the
 // pane is open, so a failed open is retried on the next run.
 async function ensureRunPane($) {
+  if (await isPaneHidden($)) return true;
   let panes = [];
   try {
     panes = await $.ui.panes();
@@ -834,7 +837,36 @@ async function ensureRunPane($) {
   }
 }
 
-async function handleAgyPaneCommand($) {
+async function isPaneHidden($) {
+  try {
+    const { value } = await $.state.get(PANE_HIDDEN_STATE);
+    return value === true;
+  } catch {
+    return false;
+  }
+}
+
+async function setPaneHidden($, hidden) {
+  try {
+    await $.state.set(PANE_HIDDEN_STATE, hidden);
+  } catch {}
+}
+
+async function handleAgyPaneCommand($, rawArgs) {
+  const action = String(rawArgs || '').trim().toLowerCase();
+  if (action === 'off' || action === 'close') {
+    await setPaneHidden($, true);
+    try {
+      await $.ui.close({ id: PANE_ID });
+    } catch (err) {
+      return { text: `AGY run pane could not close: ${err?.message || String(err)}` };
+    }
+    return { text: 'AGY run pane closed. Later runs in this session leave it closed; /agy-pane opens it again.' };
+  }
+  if (action !== '' && action !== 'on' && action !== 'open') {
+    return { text: COMMAND_HELP['agy-pane'] };
+  }
+  await setPaneHidden($, false);
   try {
     const opened = await $.ui.open({ id: PANE_ID, title: PANE_TITLE });
     if (opened && opened.isPlaced === false) {
@@ -1080,7 +1112,7 @@ async function runInstantCommand($, commandName, rawArgs, origin) {
     return handleAgyStatusCommand($, rawArgs);
   }
   if (commandName === 'agy-pane') {
-    return handleAgyPaneCommand($);
+    return handleAgyPaneCommand($, rawArgs);
   }
 
   const subcmd = COMMAND_TO_SUBCOMMAND[commandName];

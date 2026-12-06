@@ -45,6 +45,7 @@ declare module 'claude-code' {
   interface PluginState {
     agy: {
       runs: AgyRunsState;
+      pane_hidden?: boolean;
       native_dispatch_budget?: {
         limit: number;
         keys: string[];

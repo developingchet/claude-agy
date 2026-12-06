@@ -104,6 +104,7 @@ function createModHarness({
   const processSpawns = [];
   const paneOpens = [];
   const uiLogs = [];
+  const paneCloses = [];
   let paneOpenResult = { isPlaced: true };
 
   const stateStore = new Map();
@@ -207,6 +208,9 @@ function createModHarness({
       async open(request) {
         paneOpens.push(request);
         return paneOpenResult;
+      },
+      async close(request) {
+        paneCloses.push(request);
       },
       async panes() {
         const ids = [...new Set(paneOpens.map((p) => p.id))];
@@ -367,6 +371,7 @@ function createModHarness({
     processSpawns,
     paneOpens,
     uiLogs,
+    paneCloses,
     setPaneOpenResult(result) { paneOpenResult = result; },
     setCwd(nextCwd) { currentCwd = nextCwd; },
     dispatch,
@@ -596,6 +601,17 @@ test('Mod 3. Registers the four AGY roles (model: inherit, omitClaudeMd: true) a
     const narrowOut = await h.dispatch('command.run', { command: 'agy-pane', args: '', origin, presentation }, async () => ({ text: 'core' }));
     assert.match(narrowOut.text, /not drawn: terminal is 100 columns/);
     h.setPaneOpenResult({ isPlaced: true });
+
+    const offOut = await h.dispatch('command.run', { command: 'agy-pane', args: 'off', origin, presentation }, async () => ({ text: 'core' }));
+    assert.match(offOut.text, /AGY run pane closed/);
+    assert.deepEqual(h.paneCloses, [{ id: 'agy-run-transcript' }]);
+    assert.equal((await h.$.state.get({ plugin: 'agy', key: 'pane_hidden' })).value, true);
+    const badArg = await h.dispatch('command.run', { command: 'agy-pane', args: 'sideways', origin, presentation }, async () => ({ text: 'core' }));
+    assert.match(badArg.text, /Usage: \/agy-pane \[off\]/);
+    assert.equal(h.paneCloses.length, 1);
+    const reopenOut = await h.dispatch('command.run', { command: 'agy-pane', args: '', origin, presentation }, async () => ({ text: 'core' }));
+    assert.match(reopenOut.text, /AGY run pane opened/);
+    assert.equal((await h.$.state.get({ plugin: 'agy', key: 'pane_hidden' })).value, false);
 
     // Active runs keep start order while they stream; a fourth run is counted, not dropped silently.
     const t0 = Date.now();
