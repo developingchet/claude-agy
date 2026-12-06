@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.2
+
+- Auto runs withhold the task until the stream's `init` event confirms the session started. A fallback warning or a non-`auto` init stops the tree before a prompt is sent; an explicit fallback warning or mode change after work has started also stops it. The exit-17 envelope reports `prompt_dispatched` and `actions_before_kill`. On Windows the root tree is terminated immediately before process discovery.
+- A model that names its effort, such as `gemini-4-hydrogen-low`, overrides the configured default effort, including when a native agent prompt selects it; only an explicit `--effort` that contradicts the model is rejected.
+
 ## 0.0.1
 
 First release of the `agy` plugin for Claude Code. It delegates work to the official Antigravity CLI using your signed-in account and quota. Requires Node.js 22 or later and has no npm runtime dependencies.
@@ -9,7 +14,7 @@ First release of the `agy` plugin for Claude Code. It delegates work to the offi
 - Ask Claude to use `agy:general` for open-ended or multi-step work, `agy:reviewer` for a read-only review, `agy:researcher` for read-only web research, or `agy:worker` for implementation. Name an AGY model or family in the request. Each role appears as a native Claude subagent, reports progress, returns its result or provider error, and can resume the AGY conversation on follow-up.
 - Use `/agy:delegate` or the CLI directly for read-only reviews, bounded Git diffs, stripped workspace copies, and schema-validated answers. Runs report the model, conversation ID, status, and detected file changes. Failed diff collection stops dispatch.
 - The default stream transport supports read-only permissions. ACP supports Auto mode and rejects combinations whose permissions it cannot enforce. Auto stops when AGY reports a fallback to another mode.
-- Configure default model, effort, transport, timeouts, redaction, journaling, and permission translation. A model that names its effort, such as `gemini-4-hydrogen-low`, overrides the configured default effort, including when a native agent prompt selects it; only an explicit `--effort` that contradicts the model is rejected. Set an optional native AGY turn budget per Claude session to limit retries and follow-ups. Settings that bypass permission checks are rejected.
+- Configure default model, effort, transport, timeouts, redaction, journaling, and permission translation. Set an optional native AGY turn budget per Claude session to limit retries and follow-ups. Settings that bypass permission checks are rejected.
 
 ### Diagnostics and recovery
 

@@ -1371,6 +1371,40 @@ test('16f. init event reporting mode: "default" triggers AUTO_UNAVAILABLE (exit 
   });
 });
 
+test('16f2. Auto fallback before init never receives the task, even when a tool event follows', async () => {
+  await withTempDir(async (dir) => {
+    const promptPath = writePromptFile(dir, 'Do not run this task.');
+    const record = path.join(dir, 'fallback-record.json');
+    const res = await runWrapperAsync(['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff'], {
+      env: { FAKE_AGY_SCENARIO: 'auto_fallback_then_tool', FAKE_AGY_RECORD_FILE: record },
+    });
+    assert.equal(res.code, EXIT.AUTO_UNAVAILABLE);
+    assert.equal(res.json?.status, 'AUTO_UNAVAILABLE');
+    assert.equal(res.json?.prompt_dispatched, false, 'the task must not be sent before Auto is confirmed');
+    assert.deepEqual(res.json?.actions_before_kill, { prompt_dispatched: false, tool_events: 0 });
+    assert.ok(res.durationMs < 8000, `Expected prompt kill (<8s), took ${res.durationMs}ms`);
+    const recorded = JSON.parse(fs.readFileSync(record, 'utf8'));
+    assert.equal(recorded.promptReceived, false);
+    assert.equal(recorded.promptLength, 0);
+  });
+});
+
+test('16f3. A fallback or mode change after the prompt still kills and reports prior tool events', async () => {
+  await withTempDir(async (dir) => {
+    const promptPath = writePromptFile(dir, 'Run a task that changes mode mid-stream.');
+    for (const scenario of ['auto_fallback_after_prompt', 'mode_change_after_prompt']) {
+      const res = await runWrapperAsync(['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff'], {
+        env: { FAKE_AGY_SCENARIO: scenario },
+      });
+      assert.equal(res.code, EXIT.AUTO_UNAVAILABLE, `${scenario} must fail closed`);
+      assert.equal(res.json?.status, 'AUTO_UNAVAILABLE');
+      assert.equal(res.json?.prompt_dispatched, true, `${scenario} had already dispatched the task`);
+      assert.deepEqual(res.json?.actions_before_kill, { prompt_dispatched: true, tool_events: 1 }, `${scenario} must report the tool event`);
+      assert.ok(res.durationMs < 8000, `${scenario} took ${res.durationMs}ms`);
+    }
+  });
+});
+
 test('16g. Malformed CLI args (--model --read-only, empty --stall-timeout/--json-schema, extra args to models/doctor) exit 1', async () => {
   await withTempDir(async (dir) => {
     const promptPath = writePromptFile(dir, 'Bad CLI args.');

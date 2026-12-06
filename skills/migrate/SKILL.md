@@ -5,7 +5,7 @@ description: "This skill should be used when the user explicitly asks to migrate
 license: MIT
 compatibility: "Requires Node.js >=22, authenticated agy (>=1.3.5 Linux/macOS/WSL; >=1.4.4 Win11 24H2+), and Claude Code."
 metadata:
-  version: "0.0.1"
+  version: "0.0.2"
   spec: "https://agentskills.io/specification"
   invocation: "explicit-only"
 ---

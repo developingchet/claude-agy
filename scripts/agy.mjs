@@ -1218,6 +1218,9 @@ function createStreamProgressEmitter(enabled, meta, env = process.env) {
 
   const emitInit = ({ model = null, conversation_id = null, transport = meta.transport, mode = meta.mode } = {}) => {
     if (stopped || initEmitted) return;
+    // A probe init without a conversation id is not the session's real init;
+    // wait for the one that identifies it.
+    if (!(conversation_id ?? meta.conversationId)) return;
     initEmitted = true;
     emitLine({
       event: 'init',
@@ -1629,6 +1632,15 @@ export async function killProcessTree(child, platform = process.platform) {
   const pid = child?.pid;
   if (!Number.isInteger(pid) || pid <= 0) return;
   if (platform === 'win32') {
+    // Terminate the tree before the slower birth-stamp discovery. A fallback
+    // stop must not wait on process enumeration while the agent can still act.
+    const fast = spawnSync(TASKKILL_EXE, ['/PID', String(pid), '/T', '/F'], {
+      shell: false, windowsHide: true, timeout: 5000,
+    });
+    if (fast.error || fast.status !== 0) {
+      try { process.kill(pid, 'SIGKILL'); } catch {}
+    }
+
     let descendants = null;
 
     // Step A: CIM birth-stamp-verified descendant discovery
@@ -1843,9 +1855,10 @@ export function diffGitSnapshots(pre, post, readOnly = false, env = process.env)
 
 export function classifyOutcome(ctx) {
   const {
-    canceled, autoUnavailable, autoUnavailableReason, timedOut, timeoutKind,
+    canceled, autoUnavailable, autoUnavailableReason, initMissing, timedOut, timeoutKind,
     result, agyError, stderr, childExitCode, hostSandboxDenied, spawnError, salvaged,
     authRequired, authUrl, parsedSchema, readOnly = false,
+    promptDispatched = false, toolActionsSeen = 0,
   } = ctx;
   const hasResponse = typeof result?.response === 'string' && result.response.trim().length > 0;
   const structuredOutput = result?.structured_output != null ? result.structured_output : null;
@@ -1873,12 +1886,21 @@ export function classifyOutcome(ctx) {
       error: `${result.response.trim()} Hint: ${QUOTA_HINT} Then switch models or wait for the reset.`,
     };
   }
+  if (initMissing) {
+    return {
+      status: 'AUTO_UNAVAILABLE',
+      exitCode: EXIT.AUTO_UNAVAILABLE,
+      error: `agy did not report a session init event, so Auto mode could not be confirmed and no task was sent. Hint: ${DOCTOR_HINT} Or use --read-only.`,
+      actionsBeforeKill: { prompt_dispatched: promptDispatched, tool_events: toolActionsSeen },
+    };
+  }
   if (autoUnavailable) {
     const knownFalseReport = /--mode auto is not available/i.test(String(autoUnavailableReason || ''));
     return {
       status: 'AUTO_UNAVAILABLE',
       exitCode: EXIT.AUTO_UNAVAILABLE,
       error: `${autoUnavailableReason || 'Native Auto mode is unavailable'}. Hint: ${DOCTOR_HINT} Or use --read-only.${knownFalseReport ? ' Upstream issue #1787: headless --mode auto can report this before sign-in even when Auto works interactively; the run is stopped rather than continued in the default mode.' : ''}`,
+      actionsBeforeKill: { prompt_dispatched: promptDispatched, tool_events: toolActionsSeen },
     };
   }
   if (!salvaged && failedOrIncomplete && CLI_FLAG_ERROR_RE.test(stderrText)) {
@@ -2027,6 +2049,7 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
     const st = {
       conversationId: null, model: null, agyVersion: null, stepsSeen: 0, result: null, agyError: null,
       hostSandboxDenied: false, autoUnavailable: false, autoUnavailableReason: null,
+      initSeen: false, initMissing: false, promptDispatched: false, toolActionsSeen: 0,
       authRequired: false, authUrl: null, dispatched: false,
       canceled: false, timedOut: false, timeoutKind: null, salvaged: false,
       childExitCode: null, childSignal: null, spawnError: null, stderr: '', warnings,
@@ -2037,6 +2060,7 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
     let initNotified = false;
     const outDec = new StringDecoder('utf8'), errDec = new StringDecoder('utf8');
     let stallTimer = null, wallTimer = null, drainTimer = null, salvageTimer = null, cancelPollTimer = null;
+    let promptGateTimer = null, initTimer = null;
 
     const envSalvage = isTestIsolation(cleanEnv) && cleanEnv.AGY_TEST_SALVAGE_MS ? Number(cleanEnv.AGY_TEST_SALVAGE_MS) : NaN;
     const salvageMs = Number.isFinite(opts.salvageTimeoutMs)
@@ -2085,6 +2109,43 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
       }
       return killPromise;
     };
+
+    // Auto runs are gated on the stream's init event. AGY reports an
+    // unavailable Auto mode on stderr and then an init event; the task is not
+    // sent until init proves the session started in Auto, so a fallback cannot
+    // complete a tool action first. A brief settle window catches a fallback
+    // warning written just before init on a separate file descriptor.
+    const envGate = isTestIsolation(cleanEnv) ? Number(cleanEnv.AGY_TEST_PROMPT_GATE_MS ?? 0) : NaN;
+    const promptGateMs = Number.isFinite(envGate) && envGate >= 0 ? envGate : 300;
+    const initTimeoutMs = isTestIsolation(cleanEnv) && cleanEnv.AGY_TEST_INIT_TIMEOUT_MS
+      ? Number(cleanEnv.AGY_TEST_INIT_TIMEOUT_MS) : 30000;
+
+    const sendPrompt = () => {
+      if (st.promptDispatched || finished || st.autoUnavailable || st.canceled) return;
+      st.promptDispatched = true;
+      child.stdin.write(`${JSON.stringify({ event: 'user', message: { content: promptText } })}\n`);
+      child.stdin.end();
+    };
+
+    const gatePromptAfterInit = () => {
+      if (opts.readOnly || st.promptDispatched || promptGateTimer) return;
+      promptGateTimer = setTimeout(() => {
+        promptGateTimer = null;
+        if (!st.autoUnavailable && !finished) sendPrompt();
+      }, promptGateMs);
+      promptGateTimer.unref?.();
+    };
+
+    if (!opts.readOnly) {
+      initTimer = setTimeout(() => {
+        initTimer = null;
+        if (!st.initSeen && !finished && !st.autoUnavailable) {
+          st.initMissing = true;
+          void triggerKill();
+        }
+      }, initTimeoutMs);
+      initTimer.unref?.();
+    }
 
     const checkLiveAuthRequired = (text) => {
       if (!text || st.result?.status === 'SUCCESS') return;
@@ -2136,14 +2197,24 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
           try { hooks.onInit(st.conversationId, ev); } catch {}
         }
       }
+      if (kind === 'init') {
+        st.initSeen = true;
+        if (initTimer) { clearTimeout(initTimer); initTimer = null; }
+      }
       const mode = reportedAgentMode(ev);
       if (!opts.readOnly && kind === 'init' && mode && mode.toLowerCase() !== 'auto') {
         st.autoUnavailable = true;
         st.autoUnavailableReason = `agy init reported mode "${mode}" instead of "auto"`;
+        if (promptGateTimer) { clearTimeout(promptGateTimer); promptGateTimer = null; }
         void triggerKill();
         return;
       }
-      if (kind === 'step_update') st.stepsSeen += 1;
+      if (!opts.readOnly && kind === 'init') gatePromptAfterInit();
+      if (kind === 'step_update') {
+        st.stepsSeen += 1;
+        const stepType = String(ev.step_type ?? ev.step_update?.step_type ?? '').toLowerCase();
+        if (stepType === 'tool' || ev.tool_name || ev.step_update?.tool_name) st.toolActionsSeen += 1;
+      }
       if (typeof hooks.onEvent === 'function') {
         try { hooks.onEvent(ev, st.stepsSeen); } catch {}
       }
@@ -2182,9 +2253,15 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
       const m = /AGY_ERROR:\s*(\{.*\})/.exec(line);
       if (m) { try { st.agyError = JSON.parse(m[1]); } catch {} }
       if (HOST_SANDBOX_RE.test(line) && AGY_STATE_DIR_RE.test(line)) st.hostSandboxDenied = true;
-      if (!opts.readOnly && st.stepsSeen === 0 && !st.autoUnavailable && AUTO_UNAVAILABLE_PATTERNS.some((re) => re.test(line))) {
+      // Before any step, any fallback wording is fatal. After work has started,
+      // only an explicit warning line is trusted; a tool's own output may
+      // mention the same words without meaning the session changed mode.
+      const explicitWarning = /^\s*warning:\s*(?:--mode[\s=]+auto\s+is\s+not\s+available|.*(?:continues?|continuing|falls?\s+back|falling\s+back)\s+.*default\s+mode)/i.test(line);
+      const fallback = AUTO_UNAVAILABLE_PATTERNS.some((re) => re.test(line));
+      if (!opts.readOnly && !st.autoUnavailable && (st.stepsSeen === 0 ? fallback : explicitWarning)) {
         st.autoUnavailable = true;
         st.autoUnavailableReason = line.trim();
+        if (promptGateTimer) { clearTimeout(promptGateTimer); promptGateTimer = null; }
         void triggerKill();
       }
       checkLiveAuthRequired(line);
@@ -2193,9 +2270,10 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
     const finalize = () => {
       if (finished) return;
       finished = true;
-      for (const t of [stallTimer, wallTimer, drainTimer, salvageTimer]) if (t) clearTimeout(t);
+      for (const t of [stallTimer, wallTimer, drainTimer, salvageTimer, promptGateTimer, initTimer]) if (t) clearTimeout(t);
       if (cancelPollTimer) { clearInterval(cancelPollTimer); cancelPollTimer = null; }
       stallTimer = wallTimer = drainTimer = salvageTimer = null;
+      promptGateTimer = initTimer = null;
       process.off('SIGINT', onSignal);
       process.off('SIGTERM', onSignal);
 
@@ -2335,8 +2413,7 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
     if (typeof child.pid === 'number' && child.pid > 0) {
       st.dispatched = true;
     }
-    child.stdin.write(`${JSON.stringify({ event: 'user', message: { content: promptText } })}\n`);
-    child.stdin.end();
+    if (opts.readOnly) sendPrompt();
   });
 }
 
@@ -2841,6 +2918,8 @@ export async function cmdRun(argv) {
       usage: run.result?.usage ?? null,
       duration_ms: durationMs,
       dispatched: Boolean(run.dispatched),
+      prompt_dispatched: Boolean(run.promptDispatched),
+      ...(outcome.actionsBeforeKill ? { actions_before_kill: outcome.actionsBeforeKill } : {}),
       changed_files: changedFiles,
       error: errorText,
       agy_error: agyErrorValue,

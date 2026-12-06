@@ -546,6 +546,33 @@ async function runAcpServer() {
 async function runScenario() {
   const scenario = env.FAKE_AGY_SCENARIO ?? 'success';
   const model = getArgValue('--model') ?? 'gemini-3-pro';
+
+  // A real stream-json session reports init (and any Auto fallback warning)
+  // before it accepts the task. Scenarios that model a pre-init failure emit
+  // that first and never read a prompt; the rest handshake, then read it.
+  if (scenario === 'auto_fallback_before_step' || scenario === 'auto_fallback_then_tool') {
+    recordInvocation({ scenario, promptLength: 0, promptReceived: false });
+    process.stderr.write('warning: --mode auto is not available for this account; continuing in the default mode.\n');
+    if (scenario === 'auto_fallback_then_tool') {
+      setTimeout(() => {
+        writeJsonLine({
+          event: 'step_update',
+          step_update: { conversation_id: 'conv-fallback-1', step_index: 0, state: 'running', step_type: 'tool', tool_name: 'write_to_file' },
+        });
+      }, 1000);
+    }
+    setTimeout(() => process.exit(0), 30000);
+    return;
+  }
+
+  if (scenario === 'init_default_mode') {
+    recordInvocation({ scenario, promptLength: 0, promptReceived: false });
+    writeJsonLine({ event: 'init', mode: 'default', conversation_id: 'conv-mode-def-1', model });
+    setTimeout(() => process.exit(0), 30000);
+    return;
+  }
+
+  writeJsonLine({ event: 'init', mode: 'auto', model });
   const rawStdin = await readStdinText();
   let promptContent = '';
   for (const line of rawStdin.split(/\r?\n/)) {
@@ -578,6 +605,21 @@ async function runScenario() {
     extraRecord.workspaceEntries = entries.sort();
   }
   recordInvocation(extraRecord);
+
+  if (scenario === 'auto_fallback_after_prompt' || scenario === 'mode_change_after_prompt') {
+    writeJsonLine({ event: 'init', conversation_id: 'conv-late-change-1', model });
+    writeJsonLine({
+      event: 'step_update',
+      step_update: { conversation_id: 'conv-late-change-1', step_index: 0, state: 'running', step_type: 'tool', tool_name: 'write_to_file' },
+    });
+    if (scenario === 'auto_fallback_after_prompt') {
+      process.stderr.write('warning: --mode auto is not available for this account; continuing in the default mode.\n');
+    } else {
+      writeJsonLine({ event: 'init', mode: 'default', conversation_id: 'conv-late-change-1', model });
+    }
+    setTimeout(() => process.exit(0), 30000);
+    return;
+  }
 
   if (scenario === 'nested_envelope') {
     writeJsonLine({
@@ -641,12 +683,6 @@ async function runScenario() {
       response: 'Completed the readable part.',
     });
     process.exit(0);
-  }
-
-  if (scenario === 'auto_fallback_before_step') {
-    process.stderr.write('warning: --mode auto is not available for this account; continuing in the default mode.\n');
-    setTimeout(() => process.exit(0), 30000);
-    return;
   }
 
   if (scenario === 'post_step_stderr_false_positive') {
@@ -899,12 +935,6 @@ async function runScenario() {
     });
     process.stderr.write('benign post-result note mentioning permission denied on optional telemetry\n');
     setTimeout(() => process.exit(0), 60000);
-    return;
-  }
-
-  if (scenario === 'init_default_mode') {
-    writeJsonLine({ event: 'init', mode: 'default', conversation_id: 'conv-mode-def-1', model });
-    setTimeout(() => process.exit(0), 30000);
     return;
   }
 
