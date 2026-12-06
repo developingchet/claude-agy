@@ -7,7 +7,7 @@ This policy covers the code, manifests, and skill definitions maintained in the 
 - `.claude-plugin/plugin.json`
 - `hooks/hooks.json` and `hooks/register.mjs`
 - `scripts/agy.mjs` and `scripts/lib/*.mjs`
-- `scripts/migrate.mjs`
+- `scripts/migrate.mjs` and `scripts/mcp-hidden.mjs`
 - `skills/delegate/` and `skills/migrate/`
 
 Vulnerabilities in upstream Google Antigravity CLI (`agy`) or Anthropic Claude Code itself should be reported through their respective official security channels.
@@ -16,7 +16,8 @@ Vulnerabilities in upstream Google Antigravity CLI (`agy`) or Anthropic Claude C
 
 | Version | Supported |
 | --- | --- |
-| `0.0.3` | Yes |
+| `0.0.4` | Yes |
+| `0.0.3` | No |
 | `0.0.2` | No |
 | `0.0.1` | No |
 
@@ -53,8 +54,9 @@ Understanding what this plugin enforces—and what it intentionally does not cla
 
 - **Fail-closed wrapper:** `scripts/agy.mjs` executes subprocesses with `shell: false`, rejects `.cmd`/`.bat` shims, rejects `--dangerously-skip-permissions`, `--yolo`, `--settings`, and non-`auto` `--mode` flags, and terminates the process tree with exit `17` if `agy` attempts to fall back from Auto mode before step 1. A headless soft-denied action that still exits `0` is reported as exit `15`.
 - **ACP boundaries:** `--transport acp` is Auto-only; read-only, isolated, diff and permission-sync runs are refused, and permission prompts are rejected rather than auto-approved.
-- **Schema subset:** Unsupported `--json-schema` constructs such as `$ref`, `if`/`then`, `not`, `patternProperties`, and `uniqueItems` are rejected before dispatch instead of being silently ignored.
+- **Schema subset:** Unsupported `--json-schema` constructs such as `$ref`, `if`/`then`, `not`, `patternProperties`, `uniqueItems`, `multipleOf`, and `dependencies` are rejected before dispatch instead of being silently ignored.
 - **Not a full OS sandbox:** Where the account and platform make Auto mode available, native `agy` can read outside the workspace and perform VCS/additive writes under its native policy. For untrusted repositories, run inside an external VM or container.
-- **Credential handling:** Neither `scripts/agy.mjs` nor `scripts/migrate.mjs` reads `~/.gemini` OAuth tokens or `~/.claude` credential files. Ambient API-key environment variables (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, etc.) are scrubbed before spawning `agy`.
+- **Credential handling:** Neither `scripts/agy.mjs` nor `scripts/migrate.mjs` reads `~/.gemini` OAuth tokens or `~/.claude` credential files. Ambient API-key environment variables (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_APPLICATION_CREDENTIALS`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, etc.) are scrubbed before spawning `agy`.
+- **Permission translation cannot widen:** Translated allow rules that could reach a shell or script interpreter (`Bash(node:*)`, `Bash(b*)`, `Bash(sudo bash:*)`), or a path above their base directory, are refused. A repository's `.claude/settings*.json` cannot turn on permission sync or supply allow rules to a run.
 - **Best-effort output redaction:** `--redact` scrubs common credential patterns (private keys, AWS/GitHub/Google/Anthropic/API keys, Bearer tokens) but cannot guarantee detection of arbitrary or custom secrets.
 - **Safe migration defaults:** `scripts/migrate.mjs` is dry-run by default, requires a matching SHA-256 `plan_id` for `--apply`, writes hooks strictly disabled (`hooks.proposed.json`), and never auto-applies or widens permissions. Project destinations are resolved through real parents, project MCP stays workspace-scoped, project-scoped plugins are skipped, `permissions.allow` rules found only in a repository stay review-only, and native-import and restore plans bind staged contents, destination roots, file modes, and pre/post hashes.

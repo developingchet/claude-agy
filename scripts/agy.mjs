@@ -124,6 +124,13 @@ const FORBIDDEN_PLUGIN_CONFIG_KEYS = new Set([
   'mode',
   'settings',
 ]);
+// A cloned repository's .claude/settings*.json may not loosen enforcement.
+// These options decide which permission rules reach AGY and which transport
+// can enforce them, so only user settings and CLAUDE_PLUGIN_OPTION_* set them.
+const PROJECT_IGNORED_PLUGIN_CONFIG_KEYS = new Set(['sync_claude_permissions', 'default_transport']);
+// Project settings may switch these on (more redaction, a fuller run record)
+// but not off.
+const PROJECT_ENABLE_ONLY_PLUGIN_CONFIG_KEYS = new Set(['default_redact', 'default_journal']);
 const FORBIDDEN_PLUGIN_CONFIG_ENV_KEYS = Object.freeze([
   'CLAUDE_PLUGIN_OPTION_SKIP_PERMISSIONS',
   'CLAUDE_PLUGIN_OPTION_DANGEROUSLY_SKIP_PERMISSIONS',
@@ -767,7 +774,7 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
     digest_warn_chars: Number(PLUGIN_CONFIG_DEFAULTS.digest_warn_chars),
   };
 
-  const applyOptionMap = (rawOptions, sourceLabel) => {
+  const applyOptionMap = (rawOptions, sourceLabel, { projectLayer = false } = {}) => {
     const appliedKeys = [];
     for (const rawKey of Object.keys(rawOptions)) {
       if (FORBIDDEN_PLUGIN_CONFIG_KEYS.has(rawKey.toLowerCase())) {
@@ -778,6 +785,16 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
       if (!Object.prototype.hasOwnProperty.call(rawOptions, key) || rawOptions[key] === undefined) continue;
       const val = rawOptions[key];
       const label = `plugin config "${key}" (${sourceLabel})`;
+      if (projectLayer && PROJECT_IGNORED_PLUGIN_CONFIG_KEYS.has(key)) {
+        warnings.push(
+          `Ignored plugin config "${key}" from project settings (${sourceLabel}); set it in user settings or ${PLUGIN_CONFIG_ENV_MAP.find(([k]) => k === key)[1]}`,
+        );
+        continue;
+      }
+      if (projectLayer && PROJECT_ENABLE_ONLY_PLUGIN_CONFIG_KEYS.has(key) && !validateBooleanValue(val, label)) {
+        warnings.push(`Ignored plugin config "${key}": false from project settings (${sourceLabel}); project settings can only enable it`);
+        continue;
+      }
       if (key === 'default_model') {
         resolved.default_model = validateNonFlagString(val, label, { allowEmpty: true });
       } else if (key === 'default_effort') {
@@ -846,11 +863,13 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
     }
   }
 
+  // With --cwd at the home directory the project file is the user's own
+  // settings file; it keeps user trust and is read once.
   const fileLayers = [];
-  if (userSettingsPath && (!projectSettingsPath || normPath(userSettingsPath) !== normPath(projectSettingsPath))) {
+  if (userSettingsPath) {
     fileLayers.push({ kind: 'user', filePath: userSettingsPath });
   }
-  if (projectSettingsPath) {
+  if (projectSettingsPath && (!userSettingsPath || normPath(userSettingsPath) !== normPath(projectSettingsPath))) {
     fileLayers.push({ kind: 'project', filePath: projectSettingsPath });
   }
   if (projectLocalSettingsPath) {
@@ -862,7 +881,9 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
     if (!doc) continue;
     const match = extractPluginConfigOptions(doc);
     if (!match) continue;
-    const appliedKeys = applyOptionMap(match.options, `${layer.kind}:${layer.filePath}`);
+    const appliedKeys = applyOptionMap(match.options, `${layer.kind}:${layer.filePath}`, {
+      projectLayer: layer.kind !== 'user',
+    });
     if (appliedKeys.length > 0) {
       sources.push({
         kind: layer.kind,
@@ -929,6 +950,22 @@ function redactValueDeep(value, stats) {
     return out;
   }
   return value;
+}
+
+// A sign-in URL's query and fragment carry per-session OAuth state (state,
+// PKCE challenge, login hints). The URL belongs to a process the wrapper has
+// already stopped, so the host and path are enough to show where sign-in
+// would go; `agy login` starts a fresh flow.
+export function redactAuthUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return rawUrl;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return '[REDACTED:AUTH_URL]';
+  }
+  if (!parsed.search && !parsed.hash && !parsed.username && !parsed.password) return rawUrl;
+  return `${parsed.protocol}//${parsed.host}${parsed.pathname}${parsed.search ? '?[REDACTED]' : ''}`;
 }
 
 function extractStreamProgressDetails(ev, fallbackStepIndex) {
@@ -1211,9 +1248,15 @@ function createStreamProgressEmitter(enabled, meta, env = process.env) {
     } catch {}
   };
 
-  const emitChildPid = (pid) => {
+  // started_at lets a later kill-pids call (`<pid>@<started_at>`) tell this
+  // process from an unrelated one that reused its PID.
+  const emitChildPid = (pid, startedAtMs = null) => {
     if (stopped || !Number.isInteger(pid) || pid <= 0) return;
-    emitLine({ event: 'child_pid', pid });
+    emitLine({
+      event: 'child_pid',
+      pid,
+      ...(Number.isSafeInteger(startedAtMs) && startedAtMs > 0 ? { started_at: startedAtMs } : {}),
+    });
   };
 
   const emitInit = ({ model = null, conversation_id = null, transport = meta.transport, mode = meta.mode } = {}) => {
@@ -1631,6 +1674,16 @@ function killSingleWinPid(id) {
 export async function killProcessTree(child, platform = process.platform) {
   const pid = child?.pid;
   if (!Number.isInteger(pid) || pid <= 0) return;
+  // Once the child has exited its PID may already belong to another process,
+  // so a late stop must not taskkill it or signal it by bare PID. On POSIX the
+  // process group can still hold descendants; a live group keeps its ID
+  // reserved, so signal the group only and ignore a missing one.
+  if (child.exitCode != null || child.signalCode != null) {
+    if (platform !== 'win32') {
+      try { process.kill(-pid, 'SIGKILL'); } catch {}
+    }
+    return;
+  }
   if (platform === 'win32') {
     // Terminate the tree before the slower birth-stamp discovery. A fallback
     // stop must not wait on process enumeration while the agent can still act.
@@ -1885,11 +1938,14 @@ export function classifyOutcome(ctx) {
       error: `${result.response.trim()} Hint: ${QUOTA_HINT} Then switch models or wait for the reset.`,
     };
   }
+  const dispatchNote = promptDispatched
+    ? ` The task had already been sent (${toolActionsSeen} tool event(s) seen before the stop); check the workspace for changes.`
+    : ' No task was sent.';
   if (initMissing) {
     return {
       status: 'AUTO_UNAVAILABLE',
       exitCode: EXIT.AUTO_UNAVAILABLE,
-      error: `agy did not report a session init event, so Auto mode could not be confirmed and no task was sent. Hint: ${DOCTOR_HINT} Or use --read-only.`,
+      error: `agy did not report a session init event, so Auto mode could not be confirmed.${dispatchNote} Hint: ${DOCTOR_HINT} Or use --read-only.`,
       actionsBeforeKill: { prompt_dispatched: promptDispatched, tool_events: toolActionsSeen },
     };
   }
@@ -1898,7 +1954,7 @@ export function classifyOutcome(ctx) {
     return {
       status: 'AUTO_UNAVAILABLE',
       exitCode: EXIT.AUTO_UNAVAILABLE,
-      error: `${autoUnavailableReason || 'Native Auto mode is unavailable'}. Hint: ${DOCTOR_HINT} Or use --read-only.${knownFalseReport ? ' Upstream issue #1787: headless --mode auto can report this before sign-in even when Auto works interactively; the run is stopped rather than continued in the default mode.' : ''}`,
+      error: `${autoUnavailableReason || 'Native Auto mode is unavailable'}.${dispatchNote} Hint: ${DOCTOR_HINT} Or use --read-only.${knownFalseReport ? ' Upstream issue #1787: headless --mode auto can report this before sign-in even when Auto works interactively; the run is stopped rather than continued in the default mode.' : ''}`,
       actionsBeforeKill: { prompt_dispatched: promptDispatched, tool_events: toolActionsSeen },
     };
   }
@@ -2048,7 +2104,7 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
     const st = {
       conversationId: null, model: null, agyVersion: null, stepsSeen: 0, result: null, agyError: null,
       hostSandboxDenied: false, autoUnavailable: false, autoUnavailableReason: null,
-      initSeen: false, initMissing: false, promptDispatched: false, toolActionsSeen: 0,
+      initSeen: false, initMode: null, initMissing: false, promptDispatched: false, toolActionsSeen: 0,
       authRequired: false, authUrl: null, dispatched: false,
       canceled: false, timedOut: false, timeoutKind: null, salvaged: false,
       childExitCode: null, childSignal: null, spawnError: null, stderr: '', warnings,
@@ -2092,7 +2148,7 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
     });
 
     if (typeof child.pid === 'number' && child.pid > 0 && typeof hooks.onChildPid === 'function') {
-      try { hooks.onChildPid(child.pid); } catch {}
+      try { hooks.onChildPid(child.pid, Date.now()); } catch {}
     }
 
     const armDrainTimer = () => {
@@ -2104,6 +2160,7 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
 
     const triggerKill = () => {
       if (!killPromise) {
+        if (promptGateTimer) { clearTimeout(promptGateTimer); promptGateTimer = null; }
         killPromise = killProcessTree(child).finally(() => armDrainTimer());
       }
       return killPromise;
@@ -2119,18 +2176,25 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
     const initTimeoutMs = isTestIsolation(cleanEnv) && cleanEnv.AGY_TEST_INIT_TIMEOUT_MS
       ? Number(cleanEnv.AGY_TEST_INIT_TIMEOUT_MS) : 30000;
 
+    // Once any stop has begun (init timeout, Auto fallback, cancel, stall or
+    // wall timeout, auth prompt, stdout cap) the task must never be sent, even
+    // if a late init event arrives while the kill is still running.
+    const stopRequested = () => Boolean(
+      killPromise || finished || st.autoUnavailable || st.canceled || st.initMissing || st.timedOut || st.authRequired,
+    );
+
     const sendPrompt = () => {
-      if (st.promptDispatched || finished || st.autoUnavailable || st.canceled) return;
+      if (st.promptDispatched || stopRequested()) return;
       st.promptDispatched = true;
       child.stdin.write(`${JSON.stringify({ event: 'user', message: { content: promptText } })}\n`);
       child.stdin.end();
     };
 
     const gatePromptAfterInit = () => {
-      if (opts.readOnly || st.promptDispatched || promptGateTimer) return;
+      if (opts.readOnly || st.promptDispatched || promptGateTimer || stopRequested()) return;
       promptGateTimer = setTimeout(() => {
         promptGateTimer = null;
-        if (!st.autoUnavailable && !finished) sendPrompt();
+        sendPrompt();
       }, promptGateMs);
       promptGateTimer.unref?.();
     };
@@ -2196,11 +2260,15 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
           try { hooks.onInit(st.conversationId, ev); } catch {}
         }
       }
+      const mode = reportedAgentMode(ev);
       if (kind === 'init') {
+        // The documented stream-json init payload carries no mode field, so a
+        // mode-less init is accepted; a reported mode other than auto is not.
+        // The first reported value is kept for provenance.
+        if (!st.initSeen || (st.initMode === null && mode)) st.initMode = mode;
         st.initSeen = true;
         if (initTimer) { clearTimeout(initTimer); initTimer = null; }
       }
-      const mode = reportedAgentMode(ev);
       if (!opts.readOnly && kind === 'init' && mode && mode.toLowerCase() !== 'auto') {
         st.autoUnavailable = true;
         st.autoUnavailableReason = `agy init reported mode "${mode}" instead of "auto"`;
@@ -2789,7 +2857,7 @@ export async function cmdRun(argv) {
         timeoutMs: opts.timeout ? opts.timeout.outerWallMs : 0,
         stallTimeoutMs: opts.stallTimeout * 1000,
         env: cleanEnv,
-        onChildPid: (pid) => streamProgress?.emitChildPid(pid),
+        onChildPid: (pid, startedAtMs) => streamProgress?.emitChildPid(pid, startedAtMs),
         cancelFile: absCancelFile,
         addDirs: absAddDirs,
         agent: opts.agent,
@@ -2816,7 +2884,7 @@ export async function cmdRun(argv) {
       const agyArgs = buildAgyArgs(opts, execCwd, absAddDirs, validatedSchema, syncedPerms);
       run = await runAgyTurn(resolved, agyArgs, effectivePrompt, opts, execCwd, cleanEnv, {
         cancelFile: absCancelFile,
-        onChildPid: (pid) => streamProgress?.emitChildPid(pid),
+        onChildPid: (pid, startedAtMs) => streamProgress?.emitChildPid(pid, startedAtMs),
         onInit: (cid) => recordJournalInit(cid),
         onEvent: (ev, stepsSeen) => {
           progressTracker?.onStreamEvent(ev, stepsSeen);
@@ -2846,7 +2914,7 @@ export async function cmdRun(argv) {
     }
 
     const outcome = classifyOutcome({ ...run, parsedSchema, readOnly: opts.readOnly });
-    const warnings = [...preWarnings, ...(run.warnings || [])];
+    let warnings = [...preWarnings, ...(run.warnings || [])];
     if (outcome.warning) warnings.push(outcome.warning);
 
     let responseText = typeof run.result?.response === 'string' && run.result.response.trim().length > 0
@@ -2856,9 +2924,22 @@ export async function cmdRun(argv) {
     let errorText = outcome.error;
     let agyErrorValue = run.agyError;
     let schemaErrorsValue = outcome.schemaErrors ?? null;
+    let deniedActions = Array.isArray(run.result?.denied_actions) ? run.result.denied_actions : [];
+    let authUrl = outcome.authUrl ?? null;
 
     if (opts.redact) {
       const stats = { count: 0, kinds: new Set() };
+      if (authUrl) {
+        const masked = redactAuthUrl(authUrl);
+        if (masked !== authUrl) {
+          stats.count += 1;
+          stats.kinds.add('AUTH_URL_QUERY');
+          if (errorText !== null) errorText = errorText.split(authUrl).join(masked);
+          authUrl = masked;
+        }
+      }
+      deniedActions = redactValueDeep(deniedActions, stats);
+      warnings = redactValueDeep(warnings, stats);
       if (responseText !== null) {
         const r = redactSecrets(responseText);
         responseText = r.text;
@@ -2912,7 +2993,7 @@ export async function cmdRun(argv) {
       model: finalModel,
       response: responseText,
       structured_output: structuredOutput,
-      denied_actions: Array.isArray(run.result?.denied_actions) ? run.result.denied_actions : [],
+      denied_actions: deniedActions,
       finished_reason: run.result?.finished_reason ?? null,
       usage: run.result?.usage ?? null,
       duration_ms: durationMs,
@@ -2931,6 +3012,7 @@ export async function cmdRun(argv) {
         mode: modeLabel,
         model: finalModel,
         ...(opts.agent ? { agent: opts.agent } : {}),
+        ...(opts.transport !== 'acp' && !opts.readOnly ? { init_mode: run.initMode ?? null } : {}),
         ...(resumedFrom ? { resumed_from: resumedFrom } : {}),
         ...(diffSummary ? { diff_summary: diffSummary } : {}),
         ...(syncedPerms
@@ -2952,8 +3034,8 @@ export async function cmdRun(argv) {
     if (schemaErrorsValue) {
       envelope.schema_errors = schemaErrorsValue;
     }
-    if (outcome.authUrl) {
-      envelope.auth_url = outcome.authUrl;
+    if (authUrl) {
+      envelope.auth_url = authUrl;
     }
     if (outcome.exitCode === EXIT.MODEL_UNAVAILABLE) {
       const availText = [run.stderr || '', outcome.error || '', run.agyError?.message || ''].join('\n');
@@ -3875,9 +3957,87 @@ function getProcessImageName(pid, platform = process.platform) {
   return getProcessImageNamesBatch([pid], platform).get(pid) ?? null;
 }
 
+// A cold PowerShell start can take more than a second on a busy host; with too
+// short a limit the snapshot comes back empty and every PID is unverified. The
+// limit stays well inside the Mod's 5 s cancel budget for one run.
+const WIN_PROCESS_SNAPSHOT_TIMEOUT_MS = 3000;
+// Allowed gap between a recorded start time and the one the OS reports: the
+// wrapper records the time right after spawn(), and some sources round to the
+// second. A process that reused the PID started after the original exited.
+const PROCESS_START_TOLERANCE_MS = 3000;
+
+function queryWinProcessSnapshot(pids) {
+  const out = new Map();
+  const ids = pids.filter((pid) => Number.isSafeInteger(pid) && pid > 1);
+  if (!ids.length) return out;
+  const query = `Get-Process -Id ${ids.join(',')} -ErrorAction SilentlyContinue | ForEach-Object { $s = ''; try { $s = $_.StartTime.ToUniversalTime().ToString('o') } catch {}; [Console]::WriteLine(('{0},{1},{2}' -f $_.Id,$_.ProcessName,$s)) }`;
+  const result = spawnSync(POWERSHELL_EXE, ['-NoProfile', '-NonInteractive', '-Command', query], {
+    shell: false, windowsHide: true, encoding: 'utf8', timeout: WIN_PROCESS_SNAPSHOT_TIMEOUT_MS,
+  });
+  if (!result.error && result.stdout) {
+    for (const line of result.stdout.split(/\r?\n/)) {
+      const match = /^(\d+),([^,]+),(.*)$/.exec(line.trim());
+      if (match) {
+        const startMs = match[3] ? Date.parse(match[3]) : NaN;
+        out.set(Number(match[1]), { name: match[2], startMs });
+      }
+    }
+  }
+  return out;
+}
+
+// `ps -o etime` is portable across Linux and macOS: [[dd-]hh:]mm:ss.
+function parseElapsedTime(raw) {
+  const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(String(raw || '').trim());
+  if (!m) return NaN;
+  const [, d = '0', h = '0', min, s] = m;
+  return (((Number(d) * 24 + Number(h)) * 60 + Number(min)) * 60 + Number(s)) * 1000;
+}
+
+function getProcessStartTimes(pids, platform = process.platform) {
+  const out = new Map();
+  const ids = pids.filter((pid) => Number.isSafeInteger(pid) && pid > 1);
+  if (!ids.length) return out;
+  if (platform === 'win32') {
+    for (const [pid, info] of queryWinProcessSnapshot(ids)) {
+      if (Number.isFinite(info.startMs)) out.set(pid, info.startMs);
+    }
+    return out;
+  }
+  const now = Date.now();
+  const psRes = spawnSync('ps', ['-p', ids.join(','), '-o', 'pid=,etime='], {
+    shell: false, encoding: 'utf8', timeout: 3000, maxBuffer: 512 * 1024,
+  });
+  if (psRes.status === 0 && psRes.stdout) {
+    for (const line of psRes.stdout.split(/\r?\n/)) {
+      const match = /^\s*(\d+)\s+(\S+)\s*$/.exec(line);
+      if (!match) continue;
+      const elapsed = parseElapsedTime(match[2]);
+      if (Number.isFinite(elapsed)) out.set(Number(match[1]), now - elapsed);
+    }
+  }
+  return out;
+}
+
+// Returns null when the start time matches, otherwise the skip reason.
+function checkRecordedStart(pid, recordedMs, startTimes) {
+  if (!Number.isFinite(recordedMs)) return null;
+  const actual = startTimes.get(pid);
+  if (!Number.isFinite(actual)) return 'start-time-unverified';
+  return Math.abs(actual - recordedMs) <= PROCESS_START_TOLERANCE_MS ? null : 'pid-reused';
+}
+
+// Accepts epoch milliseconds or an ISO-8601 timestamp.
+function parseStartedAt(raw, label) {
+  const text = String(raw ?? '').trim();
+  const ms = /^\d+$/.test(text) ? Number(text) : Date.parse(text);
+  if (!text || !Number.isSafeInteger(ms) || ms <= 0) fail(`Invalid ${label}: ${raw}`);
+  return ms;
+}
+
 // One snapshot for the whole batch: spawning PowerShell per PID cannot finish
 // inside the Mod's session.end budget.
-function getProcessImageNamesBatch(pids, platform = process.platform, { snapshotOnly = false } = {}) {
+function getProcessImageNamesBatch(pids, platform = process.platform, { snapshotOnly = false, startTimes = null } = {}) {
   const names = new Map();
   if (pids.length === 0) return names;
   if (platform !== 'win32') {
@@ -3912,17 +4072,9 @@ function getProcessImageNamesBatch(pids, platform = process.platform, { snapshot
   // tasklist enumerates the whole host and can exceed the session-end budget.
   // Query just the recorded IDs in one built-in PowerShell invocation.
   if (snapshotOnly) {
-    const ids = pids.filter(pid => Number.isSafeInteger(pid) && pid > 1);
-    if (!ids.length) return names;
-    const query = `Get-Process -Id ${ids.join(',')} -ErrorAction SilentlyContinue | ForEach-Object { [Console]::WriteLine(('{0},{1}' -f $_.Id,$_.ProcessName)) }`;
-    const result = spawnSync(POWERSHELL_EXE, ['-NoProfile', '-NonInteractive', '-Command', query], {
-      shell: false, windowsHide: true, encoding: 'utf8', timeout: 1000,
-    });
-    if (!result.error && result.stdout) {
-      for (const line of result.stdout.split(/\r?\n/)) {
-        const match = /^(\d+),(.+)$/.exec(line.trim());
-        if (match) names.set(Number(match[1]), match[2]);
-      }
+    for (const [pid, info] of queryWinProcessSnapshot(pids)) {
+      names.set(pid, info.name);
+      if (startTimes && Number.isFinite(info.startMs)) startTimes.set(pid, info.startMs);
     }
     return names;
   }
@@ -3970,13 +4122,34 @@ function getProcessImageNamesBatch(pids, platform = process.platform, { snapshot
 }
 
 export async function cmdKillPid(rest = []) {
-  const { args, pretty } = stripFormatFlags(rest, false);
-  if (args.length !== 1) fail('Usage: node agy.mjs kill-pid <pid>');
+  const { args: rawArgs, pretty } = stripFormatFlags(rest, false);
+  const args = [];
+  let startedAt = null;
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    if (rawArgs[i] === '--started-at') {
+      if (i + 1 >= rawArgs.length) fail('Usage: node agy.mjs kill-pid <pid> [--started-at <epoch-ms>]');
+      startedAt = parseStartedAt(rawArgs[i + 1], '--started-at');
+      i += 1;
+    } else {
+      args.push(rawArgs[i]);
+    }
+  }
+  if (args.length !== 1) fail('Usage: node agy.mjs kill-pid <pid> [--started-at <epoch-ms>]');
   const raw = String(args[0] ?? '').trim();
   if (!/^\d+$/.test(raw)) fail(`Invalid PID for kill-pid: ${args[0]}`);
   const pid = Number(raw);
   if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) {
     fail(`Invalid or unsafe PID for kill-pid: ${args[0]}`);
+  }
+  if (startedAt !== null) {
+    const startReason = checkRecordedStart(pid, startedAt, getProcessStartTimes([pid]));
+    if (startReason !== null) {
+      fail(
+        `Refused kill-pid for PID ${pid}: ${startReason === 'pid-reused' ? 'its start time does not match the recorded process, so the PID was reused' : 'could not verify its start time'}`,
+        EXIT.PERMISSION_DENIED,
+        'PERMISSION_DENIED',
+      );
+    }
   }
   const imageName = getProcessImageName(pid);
   if (imageName === null && process.env.CLAUDE_AGY_ALLOW_UNKNOWN_PID !== '1') {
@@ -3995,8 +4168,10 @@ export async function cmdKillPid(rest = []) {
 
 export async function cmdKillPids(rest = []) {
   const { args: cleanArgs, pretty } = stripFormatFlags(rest, false);
-  if (cleanArgs.length === 0) fail('Usage: node agy.mjs kill-pids [--trusted] <pid...>');
+  const usage = 'Usage: node agy.mjs kill-pids [--trusted] <pid[@started-at-ms]...>';
+  if (cleanArgs.length === 0) fail(usage);
   const pids = [];
+  const recordedStarts = new Map();
   let trusted = false;
   for (const raw of cleanArgs) {
     const value = String(raw ?? '').trim();
@@ -4004,18 +4179,26 @@ export async function cmdKillPids(rest = []) {
       trusted = true;
       continue;
     }
-    if (!/^\d+$/.test(value)) fail(`Invalid PID for kill-pids: ${raw}`);
-    const pid = Number(value);
+    const match = /^(\d+)(?:@(.+))?$/.exec(value);
+    if (!match) fail(`Invalid PID for kill-pids: ${raw}`);
+    const pid = Number(match[1]);
     if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) {
       fail(`Invalid or unsafe PID for kill-pids: ${raw}`);
     }
+    if (match[2] !== undefined) recordedStarts.set(pid, parseStartedAt(match[2], `start time for PID ${pid}`));
     pids.push(pid);
   }
-  if (pids.length === 0) fail('Usage: node agy.mjs kill-pids [--trusted] <pid...>');
+  if (pids.length === 0) fail(usage);
   const killed = [];
   const skipped = [];
-  // A stored PID alone cannot identify a live process after PID reuse.
-  const imageNames = getProcessImageNamesBatch(pids, process.platform, { snapshotOnly: trusted });
+  // A stored PID alone cannot identify a live process after PID reuse; a
+  // recorded start time, when the caller has one, is compared as well.
+  const startTimes = new Map();
+  const imageNames = getProcessImageNamesBatch(pids, process.platform, { snapshotOnly: trusted, startTimes });
+  const needStart = [...recordedStarts.keys()].filter((pid) => !startTimes.has(pid) && imageNames.has(pid));
+  if (needStart.length > 0) {
+    for (const [pid, ms] of getProcessStartTimes(needStart)) startTimes.set(pid, ms);
+  }
   const approved = [];
   for (const pid of pids) {
     if (trusted && !imageNames.has(pid)) {
@@ -4037,6 +4220,11 @@ export async function cmdKillPids(rest = []) {
         skipped.push({ pid, reason: `not-agy-or-node:${baseName}` });
         continue;
       }
+    }
+    const startReason = checkRecordedStart(pid, recordedStarts.get(pid), startTimes);
+    if (startReason !== null) {
+      skipped.push({ pid, reason: startReason });
+      continue;
     }
     approved.push(pid);
   }
@@ -4107,8 +4295,8 @@ export function usageText() {
     '  quota                                      Run zero-quota /usage, /credits, and /quota checks',
     '  runs [--cwd <dir>] [--status <S>] [--limit N]  List recent delegation journal entries',
     '  doctor [--support]                         Run diagnostics or emit shareable support JSON',
-    '  kill-pid <pid>                             Internal process-tree cleanup for a spawned agy PID',
-    '  kill-pids [--trusted] <pid...>             Batch process-tree cleanup for aborted runs',
+    '  kill-pid <pid> [--started-at <ms>]         Internal process-tree cleanup for a spawned agy PID',
+    '  kill-pids [--trusted] <pid[@ms]...>        Batch process-tree cleanup for aborted runs',
   ].join('\n');
 }
 
@@ -4143,8 +4331,8 @@ const SUBCOMMAND_USAGE = Object.freeze({
   quota: 'Usage: node agy.mjs quota [--pretty | --compact]\n  Run zero-quota /usage, /credits, and /quota checks.',
   runs: 'Usage: node agy.mjs runs [--cwd <dir>] [--status <STATUS>] [--limit <N>] [--pretty | --compact]\n  List recent delegation journal entries.',
   doctor: 'Usage: node agy.mjs doctor [--support] [--pretty | --compact]\n  Run zero-quota diagnostics & configuration audits.',
-  'kill-pid': 'Usage: node agy.mjs kill-pid <pid> [--pretty | --compact]\n  Terminate a verified agy or node process tree.',
-  'kill-pids': 'Usage: node agy.mjs kill-pids [--trusted] <pid...> [--pretty | --compact]\n  Batch process-tree cleanup for aborted runs.',
+  'kill-pid': 'Usage: node agy.mjs kill-pid <pid> [--started-at <epoch-ms>] [--pretty | --compact]\n  Terminate a verified agy or node process tree. With --started-at, refuse a PID whose process start time differs from the recorded one (PID reuse).',
+  'kill-pids': 'Usage: node agy.mjs kill-pids [--trusted] <pid[@started-at-ms]...> [--pretty | --compact]\n  Batch process-tree cleanup for aborted runs. A PID given as <pid>@<epoch-ms> is skipped as "pid-reused" when its process start time differs from the recorded one.',
 });
 
 const HELP_VALUE_FLAGS = new Set([

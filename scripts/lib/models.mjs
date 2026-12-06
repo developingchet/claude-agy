@@ -132,8 +132,12 @@ function extractEffortFromCandidate(item) {
   return '';
 }
 
+// Preview snapshots end in a release date (`-05-06`, `-2025-05-06`), which
+// would otherwise read as version 5.6 and outrank a newer model generation.
+const DATE_SUFFIX_RE = /(^|[-_\s/])(?:\d{4}[-_])?(?:0[1-9]|1[0-2])[-_](?:0[1-9]|[12]\d|3[01])(?=$|[-_\s/()])/g;
+
 function extractVersionTuple(text) {
-  const str = String(text || '');
+  const str = String(text || '').replace(DATE_SUFFIX_RE, '$1');
   const re = /(?:^|[-_\s/])v?(\d{1,2})(?:[.-](\d{1,2}))?(?:[.-](\d{1,2}))?(?=$|[-_\s/()])/gi;
   let best = [0, 0, 0];
   let m;

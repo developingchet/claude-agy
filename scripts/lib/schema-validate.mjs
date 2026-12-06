@@ -230,12 +230,16 @@ function validateNode(value, schema, path, depth, errors) {
   }
 }
 
+// Keywords the local validator does not enforce. A schema using any of them
+// is rejected before dispatch instead of passing output it never checked.
 const UNSUPPORTED_KEYWORDS = new Set([
   '$ref', '$dynamicRef', '$recursiveRef', '$defs', 'definitions', '$anchor', '$dynamicAnchor',
-  'if', 'then', 'else', 'not', 'uniqueItems',
-  'patternProperties', 'propertyNames', 'dependentRequired', 'dependentSchemas',
+  'if', 'then', 'else', 'not', 'uniqueItems', 'multipleOf',
+  'patternProperties', 'propertyNames', 'minProperties', 'maxProperties',
+  'dependencies', 'dependentRequired', 'dependentSchemas',
   'unevaluatedProperties', 'unevaluatedItems',
-  'prefixItems', 'contains', 'minContains', 'maxContains',
+  'prefixItems', 'additionalItems', 'contains', 'minContains', 'maxContains',
+  'contentEncoding', 'contentMediaType', 'contentSchema',
 ]);
 
 function findUnsupportedKeywords(schema, path, errors, depth = 0) {
@@ -252,6 +256,12 @@ function findUnsupportedKeywords(schema, path, errors, depth = 0) {
     }
     if (key === 'items' && Array.isArray(value)) {
       pushError(errors, `${path}: unsupported tuple form of "items"`);
+      continue;
+    }
+    // Draft-04 boolean exclusiveMinimum/exclusiveMaximum modify minimum and
+    // maximum; only the numeric form is enforced.
+    if ((key === 'exclusiveMinimum' || key === 'exclusiveMaximum') && typeof value !== 'number') {
+      pushError(errors, `${path}: unsupported non-numeric "${key}"`);
       continue;
     }
     if (key === 'pattern' && typeof value === 'string') {

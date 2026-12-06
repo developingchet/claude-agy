@@ -1,5 +1,11 @@
 const RUNS_STATE = { plugin: 'agy', key: 'runs' };
 const NATIVE_BUDGET_STATE = { plugin: 'agy', key: 'native_dispatch_budget' };
+const PANE_ID = 'agy-run-transcript';
+const PANE_TITLE = 'AGY run';
+const PANE_TRANSCRIPT_LINES = 12;
+const PANE_RUN_LIMIT = 3;
+const PANE_LINE_CHARS = 140;
+const KILL_TIMEOUT_MS = 5000;
 
 const MAX_TRACKED_RUNS = 50;
 // A delegation can stream for hours; the module keeps only a bounded tail so a
@@ -72,6 +78,7 @@ const AGY_COMMAND_NAMES = [
   'agy-agents',
   'agy-conversations',
   'agy-status',
+  'agy-pane',
 ];
 
 const COMMAND_TO_SUBCOMMAND = {
@@ -91,6 +98,7 @@ const COMMAND_HELP = {
   'agy-agents': 'Usage: /agy-agents - list native AGY agents.',
   'agy-conversations': 'Usage: /agy-conversations <list|compact|clean> [args] - manage AGY conversations.',
   'agy-status': 'Usage: /agy-status [cleanup] - show tracked Mod runs; cleanup aborts active runs.',
+  'agy-pane': 'Usage: /agy-pane - open the live AGY run pane.',
 };
 
 const OWNER_ORIGINS = new Set(['composer', 'bridge', 'sdk']);
@@ -797,6 +805,67 @@ async function registerAgyCapabilities($) {
       argumentHint: '[cleanup]',
     });
   } catch {}
+  try {
+    await $.command.register({
+      name: 'agy-pane',
+      description: 'Open the live AGY run pane',
+    });
+  } catch {}
+}
+
+// A pane the plugin opens on its own waits undrawn on narrow terminals; one the
+// person asks for with /agy-pane is placed at any width. Returns whether the
+// pane is open, so a failed open is retried on the next run.
+async function ensureRunPane($) {
+  let panes = [];
+  try {
+    panes = await $.ui.panes();
+  } catch {}
+  if (Array.isArray(panes) && panes.some((pane) => pane && pane.id === PANE_ID)) return true;
+  try {
+    const opened = await $.ui.open({ id: PANE_ID, title: PANE_TITLE });
+    if (opened && opened.isPlaced === false) {
+      $.ui.log(`AGY run pane is waiting (${opened.reason || 'not placed'}). Run /agy-pane to show it.`);
+    }
+    return true;
+  } catch (err) {
+    $.ui.log(`AGY run pane could not open: ${err?.message || String(err)}`, { to: 'debug' });
+    return false;
+  }
+}
+
+async function handleAgyPaneCommand($) {
+  try {
+    const opened = await $.ui.open({ id: PANE_ID, title: PANE_TITLE });
+    if (opened && opened.isPlaced === false) {
+      return { text: `AGY run pane is open but not drawn: ${opened.reason || 'no surface places it'}.` };
+    }
+    return { text: 'AGY run pane opened.' };
+  } catch (err) {
+    return { text: `AGY run pane could not open: ${err?.message || String(err)}` };
+  }
+}
+
+function isActiveRun(run) {
+  return run.status === 'running' || run.status === 'starting';
+}
+
+// Active runs first in start order, so concurrent runs keep their places while
+// they stream; finished runs follow, most recent first.
+function selectPaneRuns(runsMap) {
+  const runs = Object.values(runsMap || {}).filter((run) => run && typeof run === 'object');
+  const active = runs
+    .filter(isActiveRun)
+    .sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0) || String(a.agentId).localeCompare(String(b.agentId)));
+  const finished = runs
+    .filter((run) => !isActiveRun(run))
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  const ordered = [...active, ...finished];
+  return { shown: ordered.slice(0, PANE_RUN_LIMIT), hidden: Math.max(0, ordered.length - PANE_RUN_LIMIT) };
+}
+
+function truncatePaneLine(line) {
+  return line.length > PANE_LINE_CHARS ? `${line.slice(0, PANE_LINE_CHARS - 3)}...` : line;
 }
 
 async function resolvePromptForStep($, run, agentId) {
@@ -833,12 +902,22 @@ async function writeCancelSignal($, cancelPath) {
   } catch {}
 }
 
-async function killPidsConfirmed($, pids, timeoutMs) {
-  if (pids.length === 0) return new Set();
+// `<pid>@<start ms>` lets kill-pids refuse a PID the OS has since reused.
+function killPidSpec(run) {
+  const started = run.agyStartedAt;
+  return Number.isSafeInteger(started) && started > 0 ? `${run.agyPid}@${started}` : String(run.agyPid);
+}
+
+// A recorded child that has exited, or whose PID now names another program,
+// needs no further termination.
+const KILL_GONE_REASONS = new Set(['not-running', 'pid-reused']);
+
+async function killPidsConfirmed($, runs, timeoutMs) {
+  if (runs.length === 0) return new Set();
   const scriptPath = joinPath($.plugin.root, 'scripts/agy.mjs');
   try {
     const result = await $.process.run(
-      ['node', scriptPath, 'kill-pids', '--trusted', ...pids.map(String)],
+      ['node', scriptPath, 'kill-pids', '--trusted', ...runs.map(killPidSpec)],
       { timeoutMs },
     );
     const stdout = typeof result?.stdout === 'string' ? result.stdout : '';
@@ -846,7 +925,7 @@ async function killPidsConfirmed($, pids, timeoutMs) {
     if (!Array.isArray(parsed?.killed)) return null;
     const confirmed = new Set(parsed.killed.map(Number));
     for (const item of parsed.skipped || []) {
-      if (item && item.reason === 'not-running') confirmed.add(Number(item.pid));
+      if (item && KILL_GONE_REASONS.has(item.reason)) confirmed.add(Number(item.pid));
     }
     return confirmed;
   } catch {
@@ -860,7 +939,7 @@ async function cleanupAbortedRun($, run, finalStatus = 'aborted') {
   const hasPid = Number.isInteger(run.agyPid) && run.agyPid > 0;
   let confirmed = !hasPid;
   if (hasPid) {
-    const confirmedPids = await killPidsConfirmed($, [run.agyPid], 5000);
+    const confirmedPids = await killPidsConfirmed($, [run], KILL_TIMEOUT_MS);
     // A helper failure is not a confirmed stop: keep the PID so cleanup can
     // retry it after rechecking its identity as agy or node.
     confirmed = confirmedPids !== null && confirmedPids.has(run.agyPid);
@@ -877,6 +956,7 @@ async function cleanupAbortedRun($, run, finalStatus = 'aborted') {
         phase: confirmed ? (finalStatus === 'aborted' ? 'aborted' : 'done') : 'orphaned',
         activeTool: null,
         agyPid: confirmed ? null : cur.agyPid,
+        agyStartedAt: confirmed ? null : (cur.agyStartedAt ?? null),
         updatedAt: now,
       },
     };
@@ -891,13 +971,13 @@ async function cleanupAllActiveRuns($, budgetMs = 1450) {
   );
   if (active.length === 0) return { attempted: 0, stopped: 0, unresolved: [] };
 
-  const pids = [];
+  const withPid = [];
   for (const run of active) {
     await writeCancelSignal($, run.cancelFile);
-    if (Number.isInteger(run.agyPid) && run.agyPid > 0) pids.push(run.agyPid);
+    if (Number.isInteger(run.agyPid) && run.agyPid > 0) withPid.push(run);
   }
 
-  const confirmed = pids.length > 0 ? await killPidsConfirmed($, pids, budgetMs) : new Set();
+  const confirmed = withPid.length > 0 ? await killPidsConfirmed($, withPid, budgetMs) : new Set();
 
   // State keeps its PIDs unless termination was confirmed, so a failed batch
   // stays visible as orphaned and the next cleanup retries it. One CAS write
@@ -919,6 +999,7 @@ async function cleanupAllActiveRuns($, budgetMs = 1450) {
         phase: killed ? 'aborted' : 'orphaned',
         activeTool: null,
         agyPid: killed ? null : cur.agyPid,
+        agyStartedAt: killed ? null : (cur.agyStartedAt ?? null),
         updatedAt: now,
       };
     }
@@ -998,6 +1079,9 @@ async function runInstantCommand($, commandName, rawArgs, origin) {
   if (commandName === 'agy-status') {
     return handleAgyStatusCommand($, rawArgs);
   }
+  if (commandName === 'agy-pane') {
+    return handleAgyPaneCommand($);
+  }
 
   const subcmd = COMMAND_TO_SUBCOMMAND[commandName];
   if (!subcmd) {
@@ -1045,8 +1129,14 @@ async function runInstantCommand($, commandName, rawArgs, origin) {
 
 function applyProgressEvent(currentRun, ev) {
   const next = { ...currentRun, updatedAt: Date.now() };
+  const transcriptLine = progressEventToThinkingText(ev);
+  if (transcriptLine) {
+    next.transcript = [...(Array.isArray(currentRun.transcript) ? currentRun.transcript : []), transcriptLine.trim()]
+      .slice(-PANE_TRANSCRIPT_LINES);
+  }
   if (ev.event === 'child_pid' && Number.isInteger(ev.pid) && ev.pid > 0) {
     next.agyPid = ev.pid;
+    next.agyStartedAt = Number.isSafeInteger(ev.started_at) && ev.started_at > 0 ? ev.started_at : null;
   } else if (ev.event === 'init') {
     next.phase = 'init';
     if (ev.model) next.model = ev.model;
@@ -1070,6 +1160,7 @@ function applyProgressEvent(currentRun, ev) {
     next.phase = 'done';
     next.activeTool = null;
     next.agyPid = null;
+    next.agyStartedAt = null;
     next.status = ev.exit_code === 0 ? 'done' : 'error';
     if (Number.isFinite(ev.duration_ms)) next.durationMs = ev.duration_ms;
     if (Number.isInteger(ev.exit_code)) next.exitCode = ev.exit_code;
@@ -1128,6 +1219,7 @@ async function* deliverReport(e, answer, usage, index = 0) {
 
 export function register(on, options) {
   const pluginOptions = options && typeof options === 'object' ? options : {};
+  let paneRequested = false;
 
   // 1. Dynamic zero-token subagent + instant command registration
   on('session.start', async ($, e, next) => {
@@ -1391,10 +1483,17 @@ export function register(on, options) {
           phase: 'init',
           agyPid: null,
           activeTool: null,
+          startedAt: startedNow,
           updatedAt: startedNow,
         },
       };
     });
+
+    // Opened once per module load: a pane the person closed stays closed for
+    // later runs until they reopen it with /agy-pane.
+    if (!paneRequested) {
+      paneRequested = await ensureRunPane($);
+    }
 
     const spawnReq = { argv, input: promptText };
     if (activeCwd) {
@@ -1584,7 +1683,39 @@ export function register(on, options) {
     return yield* deliverReport(e, answer, null);
   });
 
-  // 7. Live UI Observability: ToolUse, Spinner, ToolResult
+  // 7. Live UI Observability: transcript pane, ToolUse, Spinner, ToolResult
+  on('ui.render', { component: 'Pane' }, async ($, e, next) => {
+    if (e.requestId !== PANE_ID) return next(e);
+    const elements = $.ui.resolve(e);
+    if (!elements || typeof elements.Box !== 'function' || typeof elements.Text !== 'function') return next(e);
+    const { shown, hidden } = selectPaneRuns(await readRuns($));
+    const children = [];
+    if (shown.length === 0) {
+      children.push(elements.Text({ dimColor: true, children: 'No tracked AGY runs.' }));
+    }
+    for (const run of shown) {
+      const role = run.role || 'worker';
+      const model = run.model ? ` [${run.model}]` : '';
+      const activity = run.activeTool ? ` - ${run.activeTool}` : '';
+      children.push(elements.Text({
+        bold: true,
+        children: `AGY ${role}${model} - ${run.status || 'starting'}${activity}`,
+      }));
+      const lines = Array.isArray(run.transcript) ? run.transcript.slice(-PANE_TRANSCRIPT_LINES) : [];
+      for (const line of lines) {
+        children.push(elements.Text({ dimColor: true, children: truncatePaneLine(String(line)) }));
+      }
+      if (lines.length === 0 && isActiveRun(run)) {
+        children.push(elements.Text({ dimColor: true, children: 'waiting for the first step...' }));
+      }
+      children.push(elements.Text({ children: ' ' }));
+    }
+    if (hidden > 0) {
+      children.push(elements.Text({ dimColor: true, children: `+${hidden} more (see /agy-status)` }));
+    }
+    return elements.Box({ flexDirection: 'column', paddingX: 1, children });
+  });
+
   on('ui.render', { component: 'ToolUse', props: { tool: 'Agent' } }, async ($, e, next) => {
     const toolUseId = e.props?.tool_use_id || e.requestId;
     const run = await getRunByToolUseId($, toolUseId);

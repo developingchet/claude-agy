@@ -102,6 +102,9 @@ function createModHarness({
   const writtenFiles = [];
   const processRuns = [];
   const processSpawns = [];
+  const paneOpens = [];
+  const uiLogs = [];
+  let paneOpenResult = { isPlaced: true };
 
   const stateStore = new Map();
   const stateKey = (ref) => `${ref.plugin}::${ref.key}${ref.id ? `::${ref.id}` : ''}`;
@@ -201,7 +204,17 @@ function createModHarness({
       resolve() {
         return elementTable;
       },
-      log() {},
+      async open(request) {
+        paneOpens.push(request);
+        return paneOpenResult;
+      },
+      async panes() {
+        const ids = [...new Set(paneOpens.map((p) => p.id))];
+        return ids.map((id) => ({ id, title: id, isPlaced: paneOpenResult.isPlaced }));
+      },
+      log(text, opts) {
+        uiLogs.push({ text, to: opts?.to || 'transcript' });
+      },
       toast() {},
       status() {},
     },
@@ -352,6 +365,9 @@ function createModHarness({
     writtenFiles,
     processRuns,
     processSpawns,
+    paneOpens,
+    uiLogs,
+    setPaneOpenResult(result) { paneOpenResult = result; },
     setCwd(nextCwd) { currentCwd = nextCwd; },
     dispatch,
     dispatchStream,
@@ -542,7 +558,7 @@ test('Mod 3. Registers the four AGY roles (model: inherit, omitClaudeMd: true) a
 
     assert.deepEqual(
       h.registeredCommands.map((c) => c.name),
-      ['agy-doctor', 'agy-models', 'agy-quota', 'agy-runs', 'agy-agents', 'agy-conversations', 'agy-status'],
+      ['agy-doctor', 'agy-models', 'agy-quota', 'agy-runs', 'agy-agents', 'agy-conversations', 'agy-status', 'agy-pane'],
     );
 
     const origin = { kind: 'composer' };
@@ -568,6 +584,33 @@ test('Mod 3. Registers the four AGY roles (model: inherit, omitClaudeMd: true) a
 
     const statusEmpty = await h.dispatch('command.run', { command: 'agy-status', args: '', origin, presentation }, async () => ({ text: 'core' }));
     assert.match(statusEmpty.text, /no tracked runs/i);
+
+    const paneText = (tree) => tree.children.map((c) => (Array.isArray(c.children) ? c.children.join('') : String(c.children ?? ''))).join('\n');
+    const renderPane = () => h.dispatch('ui.render', { component: 'Pane', requestId: 'agy-run-transcript' }, async () => ({ core: true }));
+    assert.match(paneText(await renderPane()), /No tracked AGY runs\./);
+
+    const paneOut = await h.dispatch('command.run', { command: 'agy-pane', args: '', origin, presentation }, async () => ({ text: 'core' }));
+    assert.match(paneOut.text, /AGY run pane opened/);
+    assert.deepEqual(h.paneOpens, [{ id: 'agy-run-transcript', title: 'AGY run' }]);
+    h.setPaneOpenResult({ isPlaced: false, reason: 'terminal is 100 columns' });
+    const narrowOut = await h.dispatch('command.run', { command: 'agy-pane', args: '', origin, presentation }, async () => ({ text: 'core' }));
+    assert.match(narrowOut.text, /not drawn: terminal is 100 columns/);
+    h.setPaneOpenResult({ isPlaced: true });
+
+    // Active runs keep start order while they stream; a fourth run is counted, not dropped silently.
+    const t0 = Date.now();
+    await h.$.state.set({ plugin: 'agy', key: 'runs' }, {
+      'pane-a': { agentId: 'pane-a', role: 'worker', status: 'running', startedAt: t0 - 3000, updatedAt: t0, transcript: ['[AGY step 1] edit_file (ACTIVE)'] },
+      'pane-b': { agentId: 'pane-b', role: 'reviewer', status: 'running', startedAt: t0 - 2000, updatedAt: t0 - 1500, transcript: [] },
+      'pane-c': { agentId: 'pane-c', role: 'general', status: 'done', updatedAt: t0 - 100, transcript: ['x'.repeat(300)] },
+      'pane-d': { agentId: 'pane-d', role: 'researcher', status: 'done', updatedAt: t0 - 9000, transcript: [] },
+    });
+    const ordered = paneText(await renderPane());
+    const headers = ordered.split('\n').filter((line) => line.startsWith('AGY '));
+    assert.deepEqual(headers.map((line) => line.split(' ')[1]), ['worker', 'reviewer', 'general']);
+    assert.match(ordered, /waiting for the first step/);
+    assert.match(ordered, /\+1 more \(see \/agy-status\)/);
+    assert.ok(ordered.split('\n').every((line) => line.length <= 140), 'Pane lines are capped at 140 characters');
 
     await h.$.state.set({ plugin: 'agy', key: 'runs' }, {
       'agent-live': {
@@ -704,6 +747,17 @@ test('Mod 4. Live turn.step intercepts AGY roles on stream-json and acp with zer
     const stopChunk = step1.chunks.find((c) => c.kind === 'stop');
     assert.ok(stopChunk);
     assert.deepEqual(stopChunk.usage, zeroAgyUsage('claude-sonnet-4-6'));
+
+    // 4a2. The first run opens the live transcript pane, and the pane renders
+    // the same tool steps the run streams.
+    assert.deepEqual(h.paneOpens, [{ id: 'agy-run-transcript', title: 'AGY run' }]);
+    const pane = await h.dispatch('ui.render', { component: 'Pane', requestId: 'agy-run-transcript' }, async () => ({ core: true }));
+    assert.equal(pane.type, 'Box');
+    const paneText = pane.children.map((c) => (Array.isArray(c.children) ? c.children.join('') : '')).join('\n');
+    assert.match(paneText, /view_file/);
+    assert.match(paneText, /AGY worker/);
+    const otherPane = await h.dispatch('ui.render', { component: 'Pane', requestId: 'another-pane' }, async () => ({ core: true }));
+    assert.deepEqual(otherPane, { core: true }, 'A pane with another id must fall through to the next hook');
 
     // Verify worktree cwd & non-default forwarded plugin options reached scripts/agy.mjs -> fake-agy.mjs
     // Notice default_transport === 'stream-json' is a manifest default and must NOT be passed as explicit --transport
@@ -1095,6 +1149,39 @@ test('Mod 5. turn.complete with isAborted:true writes cancelFile and invokes the
     } finally {
       if (gcPid && isPidAlive(gcPid)) { try { process.kill(gcPid, 'SIGKILL'); } catch {} }
       if (victim.pid && isPidAlive(victim.pid)) { try { process.kill(victim.pid, 'SIGKILL'); } catch {} }
+    }
+  });
+});
+
+test('Mod 5d. abort cleanup passes the recorded start time and leaves a reused PID running', async () => {
+  await withTempDir(async (dir) => {
+    const h = createModHarness({ cwd: dir, tempDir: dir, withProcess: true });
+    await h.dispatch('session.start', { cwd: dir, surface: 'terminal', isInteractive: true }, async (e) => ({ cwd: e.cwd }));
+    const bystander = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore', windowsHide: true });
+    try {
+      // The recorded start time is a day before the live process started, as
+      // when the OS hands the PID of a finished run to an unrelated process.
+      const staleStart = Date.now() - 24 * 60 * 60 * 1000;
+      await h.$.state.set({ plugin: 'agy', key: 'runs' }, {
+        'agent-reused': {
+          agentId: 'agent-reused', role: 'worker', subagentType: 'agy:worker', toolUseId: 'tu-reused',
+          prompt: 'Task', cwd: dir, status: 'running', phase: 'tool',
+          agyPid: bystander.pid, agyStartedAt: staleStart, cancelFile: path.join(dir, 'reused.flag'), steps: 1,
+        },
+      });
+      await h.dispatch(
+        'turn.complete',
+        { turnId: 'turn-reused', agentId: 'agent-reused', answer: '', durationMs: 10, isAborted: true, reason: 'aborted' },
+        async (e) => ({ text: e.answer }),
+      );
+      const call = h.processRuns.find((r) => r.argv.includes('kill-pids'));
+      assert.ok(call && call.argv.includes(`${bystander.pid}@${staleStart}`), 'kill-pids must receive <pid>@<started-at>');
+      assert.equal(isPidAlive(bystander.pid), true, 'A PID whose start time differs must not be terminated');
+      const { value: runs } = await h.$.state.get({ plugin: 'agy', key: 'runs' });
+      assert.equal(runs['agent-reused'].status, 'aborted', 'A reused PID means the recorded run is gone');
+      assert.equal(runs['agent-reused'].agyPid, null);
+    } finally {
+      try { process.kill(bystander.pid, 'SIGKILL'); } catch {}
     }
   });
 });

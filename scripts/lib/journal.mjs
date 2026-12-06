@@ -88,13 +88,24 @@ function parseEntryTimestamp(entry) {
   return null;
 }
 
-function readRunsFile(runsFile) {
+const READ_RETRY_ATTEMPTS = 5;
+const TRANSIENT_READ_CODES = new Set([...RETRYABLE_WIN_CODES, 'EMFILE', 'ENFILE', 'EAGAIN']);
+
+// A missing journal is empty. In strict mode (the locked writers) any other
+// read failure is retried and then thrown: treating a transiently locked file
+// as empty would rewrite the journal with only the new entry.
+function readRunsFile(runsFile, { strict = false } = {}) {
   let raw;
-  try {
-    raw = fs.readFileSync(runsFile, 'utf8');
-  } catch (err) {
-    if (err?.code === 'ENOENT') return [];
-    return [];
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      raw = fs.readFileSync(runsFile, 'utf8');
+      break;
+    } catch (err) {
+      if (err?.code === 'ENOENT') return [];
+      if (!strict) return [];
+      if (!TRANSIENT_READ_CODES.has(err?.code) || attempt >= READ_RETRY_ATTEMPTS) throw err;
+      syncSleep(20 * attempt);
+    }
   }
   const stripped = raw.replace(/^\uFEFF/, '');
   const entries = [];
@@ -133,19 +144,50 @@ function writeRunsFile(runsFile, entries) {
   atomicWriteFile(runsFile, body, { mode: 0o600 });
 }
 
+const RUNS_LOCK_STALE_MS = 10000;
+
+// Moves the lock aside and deletes it only if it still holds `expected`. A
+// plain read-then-unlink could delete a lock another writer created in
+// between; after the rename the file can no longer change under us. A lock
+// that turns out to belong to someone else is linked back into place.
+function removeLockIfContent(lockPath, expected) {
+  const asidePath = `${lockPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.release`;
+  try {
+    fs.renameSync(lockPath, asidePath);
+  } catch {
+    return false;
+  }
+  let content = null;
+  try { content = fs.readFileSync(asidePath, 'utf8'); } catch {}
+  if (content === expected) {
+    try { fs.unlinkSync(asidePath); } catch {}
+    return true;
+  }
+  try { fs.linkSync(asidePath, lockPath); } catch {}
+  try { fs.unlinkSync(asidePath); } catch {}
+  return false;
+}
+
+function lockOwnerPid(content) {
+  const pid = Number(String(content ?? '').trim().split(/\s+/)[0]);
+  return Number.isInteger(pid) ? pid : NaN;
+}
+
 // Read-modify-write against runs.jsonl would lose entries when two delegations
-// finish together, so writers serialize on a sibling lock file.
+// finish together, so writers serialize on a sibling lock file holding
+// "<pid> <token>".
 function withRunsLock(runsFile, fn) {
   const lockPath = `${runsFile}.lock`;
   try {
     fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   } catch {}
+  const ownContent = `${process.pid} ${crypto.randomUUID()}`;
   const deadline = Date.now() + 2000;
   let fd = null;
   while (Date.now() < deadline) {
     try {
       fd = fs.openSync(lockPath, 'wx');
-      try { fs.writeFileSync(fd, String(process.pid), 'utf8'); } catch {}
+      try { fs.writeFileSync(fd, ownContent, 'utf8'); } catch {}
       break;
     } catch (err) {
       // EPERM/EACCES on Windows can be a delete-pending lock; retry until the
@@ -153,9 +195,11 @@ function withRunsLock(runsFile, fn) {
       if (err?.code !== 'EEXIST' && err?.code !== 'EPERM' && err?.code !== 'EACCES') throw err;
       try {
         const stat = fs.statSync(lockPath);
-        if (Date.now() - stat.mtimeMs > 10000 && !isPidAlive(Number(fs.readFileSync(lockPath, 'utf8')))) {
-          fs.unlinkSync(lockPath);
-          continue;
+        if (Date.now() - stat.mtimeMs > RUNS_LOCK_STALE_MS) {
+          const staleContent = fs.readFileSync(lockPath, 'utf8');
+          if (!isPidAlive(lockOwnerPid(staleContent)) && removeLockIfContent(lockPath, staleContent)) {
+            continue;
+          }
         }
       } catch {
         // The lock vanished or cannot be statted; back off before retrying.
@@ -168,14 +212,14 @@ function withRunsLock(runsFile, fn) {
     return fn();
   } finally {
     try { fs.closeSync(fd); } catch {}
-    try { fs.unlinkSync(lockPath); } catch {}
+    removeLockIfContent(lockPath, ownContent);
   }
 }
 
 export function appendRunEntry(cacheDir, entry) {
   const runsFile = path.join(cacheDir, 'runs.jsonl');
   return withRunsLock(runsFile, () => {
-    const entries = readRunsFile(runsFile);
+    const entries = readRunsFile(runsFile, { strict: true });
     const record = {
       started_at: new Date().toISOString(),
       ...entry,
@@ -191,7 +235,7 @@ export function updateRunEntry(cacheDir, runId, patch) {
   if (!runId) return null;
   const runsFile = path.join(cacheDir, 'runs.jsonl');
   return withRunsLock(runsFile, () => {
-    const entries = readRunsFile(runsFile);
+    const entries = readRunsFile(runsFile, { strict: true });
     let idx = -1;
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       const e = entries[i];

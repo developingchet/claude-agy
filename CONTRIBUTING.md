@@ -56,7 +56,7 @@ See [AGENTS.md](AGENTS.md) for the condensed repository architecture and invaria
 
 ## Public release verification
 
-1. Set the public version in the plugin manifest, package and both skills. Record the changes in the changelog.
+1. Set the public version in the plugin manifest, package and both skills, and update the supported versions table in `SECURITY.md`. Record the changes in the changelog.
 2. In a fresh Claude profile, install the candidate with `claude plugin install agy --marketplace <absolute-checkout-path>`. Start a session in a different project and leave all plugin options unset.
 3. Run `/agy-doctor --support`, request one native read-only review of a known bug, and send a follow-up to that reviewer. Verify the parent receives the answer and the journal shows one AGY run per requested turn. Check that an unavailable model produces its actual error.
 4. Record the verified commit ID. Local preparation needs no tag. CI runs the offline suite on Windows, Linux and macOS with Node 22 and 24; if a version tag is published later, CI also checks it against the manifest.

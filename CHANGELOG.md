@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.0.4
+
+- A live `AGY run` pane opens on the first native subagent dispatch and lists up to three runs, active ones first, with each run's model, status, active tool and last 12 steps. It updates from the same progress stream that feeds the subagent badge. `/agy-pane` opens it on terminals narrower than the 144 columns Claude Code needs to place a pane on its own.
+- The Windows MCP launcher starts each migrated server directly, so commands and arguments containing spaces, quotes, `%` or `&` reach the server unchanged. Only `.cmd` and `.bat` servers go through `cmd.exe`, with every argument escaped. Servers migrated with 0.0.3 need the migration run again to pick up the launcher.
+- `--only mcp` migrates user-scoped MCP servers and their launcher, not only workspace servers.
+- Allow rules that could reach a shell or script interpreter, such as `Bash(b*)`, `Bash(sudo bash:*)` or `Bash(node:*)`, and allow paths that climb above their base directory are refused by both permission sync and migration. The allowed argument characters exclude parentheses and braces, which PowerShell evaluates.
+- A repository's `.claude/settings*.json` can no longer turn on permission sync, change the transport, turn off redaction or journaling, or supply allow rules to a run; its deny and ask rules still apply.
+- ACP checks for a fallback, mode change or cancel just before it sends the task, and a late `init` never releases the task once a stop has begun. The exit-17 message says whether the task was sent.
+- Process cleanup records each child's start time and skips a PID that now belongs to another process, and it no longer runs once the child has exited.
+- `--json-schema` rejects `multipleOf`, `minProperties`, `maxProperties`, `dependencies`, `additionalItems` and the `content*` keywords instead of ignoring them.
+- A busy or locked journal no longer truncates run history, and a stale journal lock is only removed by its owner.
+- Model aliases ignore date suffixes such as `-05-06` when choosing the newest version.
+- `--redact` also covers denied actions, warnings and the sign-in URL's query. `GOOGLE_APPLICATION_CREDENTIALS` and `GOOGLE_GENAI_USE_VERTEXAI` are removed from AGY's environment.
+
 ## 0.0.3
 
 - Windows migrations wrap each stdio MCP server in a hidden launcher, so AGY no longer opens a console window when it starts the migrated servers. The launcher keeps stdin, stdout and stderr connected to the real server.

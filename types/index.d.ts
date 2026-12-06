@@ -16,11 +16,13 @@ export interface AgyRunRecord {
   mode: string | null;
   conversationId: string | null;
   agyPid: number | null;
+  agyStartedAt?: number | null;
   cancelFile: string | null;
   steps: number;
   activeTool: string | null;
   lastTool: string | null;
   lastPreview: string;
+  transcript?: string[];
   subagentCount: number;
   subagentActive: number;
   elapsedMs: number;
@@ -31,6 +33,7 @@ export interface AgyRunRecord {
     used: number;
     provider: 'not_launched';
   };
+  startedAt?: number;
   updatedAt: number;
 }
 

@@ -1096,8 +1096,8 @@ test('migrate 11: permissions translator + --apply-permissions off, deny-ask, al
   assert.equal(escapingAllow.blocked_wildcard, true);
   assert.equal(translateClaudePermissionRule('Write(/../etc/*)', 'deny', '/home/u/.claude').rule, 'write_file(/../etc/*)');
   assert.equal(translateClaudePermissionRule('Bash(git status)', 'allow').rule, 'command(regex:^git status$)');
-  assert.equal(translateClaudePermissionRule('Bash(git status:*)', 'allow').rule, 'command(regex:^git status(?:[ \\t][^;&|`$<>\\r\\n]*)?$)');
-  assert.equal(translateClaudePermissionRule('PowerShell(Get-ChildItem *)', 'allow').rule, 'command(regex:^Get-ChildItem(?:[ \\t][^;&|`$<>\\r\\n]*)?$)');
+  assert.equal(translateClaudePermissionRule('Bash(git status:*)', 'allow').rule, 'command(regex:^git status(?:[ \\t][^;&|`$<>(){}\\r\\n]*)?$)');
+  assert.equal(translateClaudePermissionRule('PowerShell(Get-ChildItem *)', 'allow').rule, 'command(regex:^Get-ChildItem(?:[ \\t][^;&|`$<>(){}\\r\\n]*)?$)');
   assert.equal(translateClaudePermissionRule('mcp__github__list_issues', 'allow').rule, 'mcp(github/list_issues)');
   assert.equal(translateClaudePermissionRule('mcp__github', 'ask').rule, 'mcp(github/*)');
   assert.equal(
@@ -1255,7 +1255,7 @@ test('migrate 11: permissions translator + --apply-permissions off, deny-ask, al
     const afterAll = JSON.parse(fs.readFileSync(agySettingsPath, 'utf8'));
     assert.ok(afterAll.permissions.allow.includes('read_file(README.md)'));
     assert.ok(afterAll.permissions.allow.includes('command(regex:^git status$)'));
-    assert.ok(afterAll.permissions.allow.includes('command(regex:^Get-ChildItem(?:[ \\t][^;&|`$<>\\r\\n]*)?$)'));
+    assert.ok(afterAll.permissions.allow.includes('command(regex:^Get-ChildItem(?:[ \\t][^;&|`$<>(){}\\r\\n]*)?$)'));
     const gciRule = afterAll.permissions.allow.find((r) => r.startsWith('command(regex:^Get-ChildItem'));
     const gciRe = new RegExp(gciRule.slice('command(regex:'.length, -1));
     assert.equal(gciRe.test('Get-ChildItem -Force'), true);
@@ -1534,7 +1534,7 @@ test('migrate 14: hardened broad-allow refusal, Bash(cmd *) deny parity, ReDoS c
   // Consecutive * collapsed (no ReDoS .*.*)
   const collapsed = translateClaudePermissionRule('Bash(npm ** test)', 'allow');
   assert.equal(collapsed.ok, true);
-  assert.equal(collapsed.rule, 'command(regex:^npm [^;&|`$<>\\r\\n]* test$)');
+  assert.equal(collapsed.rule, 'command(regex:^npm [^;&|`$<>(){}\\r\\n]* test$)');
 
   // File glob normalization preserves WSL UNC paths distinctly from //etc/... and //c/...
   assert.equal(
@@ -2184,4 +2184,190 @@ test('migrate 23: --human prints readable text and never JSON', async () => {
     assert.match(human.stdout, /Migration DRY-RUN complete/);
     assert.match(human.stdout, /Plan ID|plan_id|To apply after review/);
   });
+});
+
+test('migrate 25: allow rules that can start a shell, interpreter or command wrapper are refused', () => {
+  const refused = [
+    'Bash(b*)',
+    'Bash(ba*)',
+    'Bash(*sh:*)',
+    'Bash(?ash *)',
+    'Bash(/bin/b*)',
+    'Bash(* -c *)',
+    'Bash(c*d.exe /c *)',
+    'Bash(sudo bash:*)',
+    'Bash(sudo -u root bash)',
+    'Bash(exec bash *)',
+    'Bash(timeout 5 bash *)',
+    'Bash(xargs sh *)',
+    'Bash(sudo:*)',
+    'Bash("bash" -c *)',
+    'Bash(node:*)',
+    'Bash(python *)',
+    'PowerShell(iex *)',
+    'command(regex:^b.*$)',
+    'command(regex:^(?:sudo|doas) .*$)',
+  ];
+  for (const rule of refused) {
+    const res = translateClaudePermissionRule(rule, 'allow');
+    assert.equal(res.ok, false, `"${rule}" must be refused in allow`);
+    assert.equal(res.blocked_wildcard, true, `"${rule}" must set blocked_wildcard`);
+    assert.match(res.reason, /shell|interpreter|broad/i);
+  }
+
+  for (const rule of ['Bash(b*)', 'Bash(sudo bash:*)']) {
+    assert.equal(translateClaudePermissionRule(rule, 'deny').ok, true, `"${rule}" still translates as deny`);
+  }
+
+  const translated = {
+    'Bash(npm test:*)': 'command(regex:^npm test(?:[ \\t][^;&|`$<>(){}\\r\\n]*)?$)',
+    'Bash(git status)': 'command(regex:^git status$)',
+    'Bash(python -m pytest:*)': 'command(regex:^python -m pytest(?:[ \\t][^;&|`$<>(){}\\r\\n]*)?$)',
+    'Bash(timeout 60 npm test)': 'command(regex:^timeout 60 npm test$)',
+    'Bash(shellcheck *)': 'command(regex:^shellcheck(?:[ \\t][^;&|`$<>(){}\\r\\n]*)?$)',
+  };
+  for (const [rule, expected] of Object.entries(translated)) {
+    assert.equal(translateClaudePermissionRule(rule, 'allow').rule, expected, rule);
+  }
+
+  const gci = translateClaudePermissionRule('PowerShell(Get-ChildItem *)', 'allow');
+  const gciRe = new RegExp(gci.rule.slice('command(regex:'.length, -1));
+  assert.equal(gciRe.test('Get-ChildItem -Force src'), true);
+  assert.equal(gciRe.test('Get-ChildItem (Remove-Item x)'), false, 'PowerShell evaluates (...) inside arguments');
+  assert.equal(gciRe.test('Get-ChildItem {x}'), false);
+});
+
+test('migrate 26: allow path rules with a .. segment are refused as escaping their base directory', () => {
+  for (const rule of ['Edit(../sibling/**)', 'Read(src/../../secrets/*)', 'Write(./a/../../b)']) {
+    const res = translateClaudePermissionRule(rule, 'allow', '/home/u/project/.claude');
+    assert.equal(res.ok, false, `"${rule}" must be refused`);
+    assert.equal(res.blocked_wildcard, true);
+    assert.match(res.reason, /escaping base directory/);
+    assert.equal(translateClaudePermissionRule(rule, 'allow').ok, false, `"${rule}" must be refused without a base`);
+  }
+  assert.equal(translateClaudePermissionRule('Edit(../sibling/**)', 'deny').rule, 'write_file(../sibling/**)');
+  assert.equal(translateClaudePermissionRule('Edit(src/..config/*)', 'allow').rule, 'write_file(src/..config/*)');
+});
+
+test('migrate 27: --only mcp plans the user-scoped mcp_config.json and the claude-user manifest', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    const res = runMigrateCli(['--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir, '--json', '--only', 'mcp']);
+    assert.equal(res.code, 0, res.stdout);
+    const files = res.json?.operations?.files_to_write || [];
+    const claudeUserDir = path.join(fx.geminiConfigDir, 'plugins', 'claude-user');
+    const mcpConfig = files.find((f) => f.category === 'mcp_servers');
+    assert.ok(mcpConfig, '--only mcp must plan the claude-user mcp_config.json');
+    assert.equal(mcpConfig.path, path.join(claudeUserDir, 'mcp_config.json'));
+    assert.ok(
+      files.some((f) => f.category === 'claude_user_plugin' && f.path === path.join(claudeUserDir, 'plugin.json')),
+      'AGY needs the claude-user plugin.json to load mcp_config.json',
+    );
+    assert.equal(
+      files.some((f) => f.category === 'mcp_launcher'),
+      process.platform === 'win32',
+      'the hidden launcher is planned on Windows only',
+    );
+    for (const file of files) {
+      assert.ok(
+        ['mcp_servers', 'mcp_launcher', 'claude_user_plugin', 'plugin_mcp', 'plugin_mcp_entry', 'plugin_mcp_support', 'claude_plugin']
+          .includes(file.category),
+        `--only mcp emitted ${file.category}`,
+      );
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Hidden stdio launcher (scripts/mcp-hidden.mjs), Windows only
+// ---------------------------------------------------------------------------
+const LAUNCHER = path.join(REPO_ROOT, 'scripts', 'mcp-hidden.mjs');
+const windowsOnly = { skip: process.platform !== 'win32' && 'the launcher is only staged on Windows' };
+const HOSTILE_ARGS = Object.freeze([
+  'two words',
+  'q"uote',
+  'a"b c"d',
+  'a&b',
+  'p|q <r> s',
+  '%PATH%',
+  'x %PATH% y',
+  '100%',
+  'x^y',
+  '(x)',
+  '!PATH!',
+  'trail\\',
+  'dir with space\\',
+  'a\\"b',
+  'a\\%PATH%',
+  '',
+]);
+
+function withLauncherFixture(fn) {
+  return withTempDir(async (root) => {
+    const dir = path.join(root, 'dir with space');
+    fs.mkdirSync(dir);
+    writeText(path.join(dir, 'argv.js'), 'process.stdout.write(JSON.stringify(process.argv.slice(2)));\n');
+    writeText(path.join(dir, 'argvshim.cmd'), `@echo off\r\n"${process.execPath}" "%~dp0argv.js" %*\r\n`);
+    return fn(dir);
+  });
+}
+
+function runLauncher(args, env = process.env) {
+  return spawnSync(process.execPath, [LAUNCHER, ...args], {
+    env,
+    shell: false,
+    windowsHide: true,
+    encoding: 'utf8',
+    timeout: 20000,
+  });
+}
+
+test('mcp-hidden passes arguments byte-identical to an executable whose path has a space', windowsOnly, async () => {
+  await withLauncherFixture(async (dir) => {
+    const nodeCopy = path.join(dir, 'node.exe');
+    try {
+      fs.linkSync(process.execPath, nodeCopy);
+    } catch {
+      fs.copyFileSync(process.execPath, nodeCopy);
+    }
+    const res = runLauncher([nodeCopy, path.join(dir, 'argv.js'), ...HOSTILE_ARGS]);
+    assert.equal(res.status, 0, res.stderr);
+    assert.deepEqual(JSON.parse(res.stdout), HOSTILE_ARGS);
+  });
+});
+
+test('mcp-hidden passes arguments byte-identical through a .cmd shim in a directory with a space', windowsOnly, async () => {
+  await withLauncherFixture(async (dir) => {
+    const byPath = runLauncher([path.join(dir, 'argvshim.cmd'), ...HOSTILE_ARGS]);
+    assert.equal(byPath.status, 0, byPath.stderr);
+    assert.deepEqual(JSON.parse(byPath.stdout), HOSTILE_ARGS);
+
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== 'PATH'));
+    env.PATH = `${dir};${process.env.PATH}`;
+    const byName = runLauncher(['argvshim', 'two words', '%PATH%'], env);
+    assert.equal(byName.status, 0, byName.stderr);
+    assert.deepEqual(JSON.parse(byName.stdout), ['two words', '%PATH%'], 'a bare name resolves to the .cmd through PATHEXT');
+  });
+});
+
+test('mcp-hidden refuses a line break in an argument to a batch file', windowsOnly, async () => {
+  await withLauncherFixture(async (dir) => {
+    for (const arg of ['a\nb', 'a\r\nb', 'a\rb']) {
+      const res = runLauncher([path.join(dir, 'argvshim.cmd'), arg]);
+      assert.equal(res.status, 1);
+      assert.equal(res.stdout, '');
+      assert.match(res.stderr, /line break/);
+    }
+  });
+});
+
+test('mcp-hidden propagates the exit code and reports a missing command', windowsOnly, () => {
+  const exited = runLauncher([process.execPath, '-e', 'process.exit(7)']);
+  assert.equal(exited.status, 7);
+  const missing = runLauncher(['claude-agy-no-such-command']);
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /cannot find claude-agy-no-such-command/);
+  const empty = runLauncher([]);
+  assert.equal(empty.status, 1);
+  assert.match(empty.stderr, /missing command/);
 });

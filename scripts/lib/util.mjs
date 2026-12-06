@@ -22,11 +22,18 @@ export const DANGEROUS_WIN_PATH_RE = /^(?:[\\/]{2}|[\\/]\?\?[\\/])/;
 export const DANGEROUS_POSIX_PATH_RE = /^(?:\\\\|\\[?]{2}[\\/])/;
 export const DOS_DEVICE_RE = /(?:^|[\\/])(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|[\\/]|$|:)/i;
 
+// Delegated runs use the signed-in AGY account. These variables would switch
+// AGY to an ambient API key, Application Default Credentials, or Vertex AI
+// routing instead. GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION are kept:
+// they hold no credential, select nothing without the Vertex or ADC switches
+// removed here, and an organization's signed-in account can need the project.
 export const SCRUB_ENV_KEYS = Object.freeze([
   'GEMINI_API_KEY',
   'GOOGLE_API_KEY',
   'GOOGLE_GENERATIVE_AI_API_KEY',
   'GOOGLE_GEMINI_BASE_URL',
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'GOOGLE_GENAI_USE_VERTEXAI',
   'AGY_ADC_AUTH',
   'GOOGLE_GENAI_USE_ENTERPRISE',
   'ANTIGRAVITY_PROJECT_ID',

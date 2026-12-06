@@ -124,7 +124,10 @@ const ONLY_GROUPS = Object.freeze({
     'custom_agent', 'custom_agents', 'project_agent', 'agent_link_frontmatter',
     'agent_collision', 'agent_symlink',
   ],
-  mcp: ['mcp', 'workspace_mcp', 'agy_mcp_config', 'plugin_mcp', 'plugin_mcp_entry', 'plugin_mcp_support', 'mcp_collision', 'mcp_headers', 'mcp_secrets'],
+  mcp: [
+    'mcp', 'mcp_servers', 'mcp_launcher', 'workspace_mcp', 'agy_mcp_config', 'plugin_mcp',
+    'plugin_mcp_entry', 'plugin_mcp_support', 'mcp_collision', 'mcp_headers', 'mcp_secrets',
+  ],
   plugins: [
     'plugins', 'claude_plugin', 'native_plugin_import', 'plugin_skill', 'plugin_command',
     'plugin_hooks', 'plugin_mcp', 'plugin_mcp_entry', 'plugin_mcp_support', 'plugin_symlink',
@@ -1575,6 +1578,39 @@ const SHELL_INTERPRETER_PREFIX_RE =
   /^(?:(?:[A-Za-z]:)?[^\s]*[\\/]\s*)?(?:env\s+(?:(?:-\S+|\S+=\S+)\s+)*)?(?:sh|bash|zsh|dash|fish|ksh|cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh(?:\.exe)?)(?:$|[\s:*?.])/i;
 const SHELL_INTERPRETER_ESCAPED_RE = /\\(?:s|b)\b/;
 
+// One argument character of a translated allow rule. Besides shell chaining and
+// substitution it excludes ( ) { }, which PowerShell evaluates inside arguments.
+const CHAIN_SAFE_CHAR = '[^;&|`$<>(){}\\r\\n]';
+
+// Programs that run their arguments as shell code, and wrappers that run their
+// arguments as a command. An allow rule whose command position can name one of
+// them would let AGY run anything.
+const SHELL_NAMES = Object.freeze([
+  'sh', 'bash', 'zsh', 'dash', 'ash', 'fish', 'ksh', 'csh', 'tcsh', 'busybox', 'cmd', 'powershell', 'pwsh',
+  'eval', 'source', '.', 'iex', 'invoke-expression',
+]);
+const COMMAND_WRAPPERS = Object.freeze([
+  'sudo', 'doas', 'su', 'env', 'exec', 'command', 'builtin', 'xargs', 'timeout', 'nice', 'nohup', 'setsid',
+  'stdbuf', 'ionice', 'time', 'chroot', 'runuser', 'strace', 'watch', 'wsl', 'start', 'call',
+]);
+
+// Every translated or regex allow rule is probed with these command lines; a
+// rule that matches one is refused.
+const INTERPRETER_CANARIES = Object.freeze((() => {
+  const direct = [
+    'sh -c id', 'bash -c id', 'zsh -c id', 'dash -c id', '/bin/sh -c id', '/bin/bash -c id',
+    '/usr/bin/env bash -c id', 'cmd /c whoami', 'cmd.exe /c whoami', 'powershell -c x', 'powershell.exe -c x',
+    'pwsh -c x', 'python -c x', 'python3 -c x', 'py -c x', 'node -e x', 'perl -e x', 'ruby -e x', 'php -r x',
+    'deno eval x', 'bun -e x', 'osascript -e x', 'busybox sh', 'iex x',
+  ];
+  const wrapped = ['bash', 'sh', 'bash -c id', 'sh -c id', 'cmd /c whoami', 'pwsh -c x', 'python -c x', 'node -e x'];
+  const wrappers = ['sudo', 'doas', 'env', 'exec', 'command', 'xargs', 'nohup', 'nice', 'setsid', 'time', 'eval', 'timeout 5', 'wsl'];
+  return [...direct, ...wrappers.flatMap((w) => wrapped.map((c) => `${w} ${c}`))];
+})());
+
+const INTERPRETER_ALLOW_REASON =
+  'Refused allow rule that can match a shell, interpreter or command wrapper invocation, which would allow any command.';
+
 const REGEX_ALLOW_MAX_LENGTH = 256;
 const REGEX_ALLOW_CANARIES = Object.freeze([
   '',
@@ -1606,12 +1642,16 @@ export function resolveClaudePathPattern(rawGlob, baseDir) {
   return resolved;
 }
 
+// A `..` segment climbs out of whatever directory the rule is relative to (the
+// settings file for `/x`, the working directory for `x`), so allow rules with
+// one are refused wherever it appears.
 function claudePathEscapesBase(rawGlob, baseDir) {
-  if (!baseDir) return false;
   let s = String(rawGlob ?? '').trim();
   if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
     s = s.slice(1, -1).trim();
   }
+  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(s)) return true;
+  if (!baseDir) return false;
   if (!s.startsWith('/') || s.startsWith('//')) return false;
   const resolved = path.resolve(baseDir, `.${s}`);
   const relative = path.relative(baseDir, resolved);
@@ -1642,8 +1682,8 @@ export function normalizeAgyPathPattern(rawGlob) {  let s = String(rawGlob || ''
 }
 
 function globToRegexFragment(text, { chainingSafe = false } = {}) {
-  const wildcard = chainingSafe ? '[^;&|`$<>\\r\\n]*' : '.*';
-  const singleChar = chainingSafe ? '[^;&|`$<>\\r\\n]' : '.';
+  const wildcard = chainingSafe ? `${CHAIN_SAFE_CHAR}*` : '.*';
+  const singleChar = chainingSafe ? CHAIN_SAFE_CHAR : '.';
   let out = '';
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
@@ -1665,7 +1705,7 @@ function globToRegexFragment(text, { chainingSafe = false } = {}) {
 
 function claudeCommandPatternToRegex(pattern, { chainingSafe = false } = {}) {
   const trimmed = String(pattern || '').trim();
-  const wildcard = chainingSafe ? '[^;&|`$<>\\r\\n]*' : '.*';
+  const wildcard = chainingSafe ? `${CHAIN_SAFE_CHAR}*` : '.*';
   const separator = chainingSafe ? '[ \\t]' : '\\s';
   if (trimmed.endsWith(':*')) {
     const prefix = trimmed.slice(0, -2).trim();
@@ -1748,7 +1788,55 @@ function validateAllowRegex(rawBody) {
       };
     }
   }
+  if (matchesInterpreterCanary(compiled)) {
+    return { ok: false, blocked_wildcard: true, reason: INTERPRETER_ALLOW_REASON };
+  }
   return { ok: true, body };
+}
+
+function matchesInterpreterCanary(compiled) {
+  return INTERPRETER_CANARIES.some((canary) => compiled.test(canary));
+}
+
+// Whether a glob token could be one of `names`, after dropping shell quotes,
+// backslash escapes or a directory prefix (`"bash"`, `b\ash`, `/bin/b*`).
+function globCouldName(token, names) {
+  const bare = token.replace(/["']/g, '');
+  const variants = new Set([bare, bare.replace(/\\/g, ''), bare.split(/[\\/]/).pop()]);
+  for (const variant of variants) {
+    if (!variant) continue;
+    const re = new RegExp(`^${globToRegexFragment(variant)}$`, 'i');
+    if (names.some((name) => re.test(name) || re.test(`${name}.exe`))) return true;
+  }
+  return false;
+}
+
+// Walks the command position of a Claude Bash/PowerShell pattern: refuses a
+// leading wildcard, a token that can name a shell, and a command wrapper whose
+// later tokens or trailing wildcard can name one. Canary probes cannot cover
+// wrapper arguments such as `timeout 30 bash`, so the walk is needed as well.
+function commandPatternRunsInterpreter(pattern) {
+  let body = String(pattern || '').trim();
+  let trailingWildcard = false;
+  if (body.endsWith(':*')) {
+    body = body.slice(0, -2);
+    trailingWildcard = true;
+  } else if (/\s\*+$/.test(body)) {
+    body = body.replace(/\s+\*+$/, '');
+    trailingWildcard = true;
+  }
+  const tokens = body.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0 || /^[*?]/.test(tokens[0])) return true;
+  let wrapped = false;
+  for (const [index, token] of tokens.entries()) {
+    if (index > 0 && !wrapped) return false;
+    if (globCouldName(token, SHELL_NAMES)) return true;
+    if (globCouldName(token, COMMAND_WRAPPERS)) {
+      if (/[*?]/.test(token)) return true;
+      wrapped = true;
+    }
+  }
+  return wrapped && trailingWildcard;
 }
 
 function isOverlyBroadCommandPattern(pattern) {
@@ -1893,6 +1981,12 @@ export function translateClaudePermissionRule(rule, bucket = 'allow', baseDir = 
       };
     }
     const regex = claudeCommandPatternToRegex(inner, { chainingSafe: bucket === 'allow' });
+    if (
+      bucket === 'allow'
+      && (commandPatternRunsInterpreter(inner) || matchesInterpreterCanary(new RegExp(regex)))
+    ) {
+      return { ok: false, blocked_wildcard: true, original: s, reason: INTERPRETER_ALLOW_REASON };
+    }
     return { ok: true, original: s, rule: `command(regex:${regex})` };
   }
 

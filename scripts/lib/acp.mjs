@@ -228,6 +228,8 @@ export async function runAgyAcpTurn({
     timeoutKind: null,
     canceled: false,
     dispatched: false,
+    promptDispatched: false,
+    toolActionsSeen: 0,
     hostSandboxDenied: false,
     authRequired: false,
     authUrl: null,
@@ -439,12 +441,14 @@ export async function runAgyAcpTurn({
       if (!callId || !seenToolCalls.has(callId)) {
         if (callId) seenToolCalls.add(callId);
         st.stepsSeen += 1;
+        st.toolActionsSeen += 1;
       }
     } else if (kind === 'tool_call_update') {
       const callId = update.toolCallId ?? update.id;
       if (callId && !seenToolCalls.has(callId)) {
         seenToolCalls.add(callId);
         st.stepsSeen += 1;
+        st.toolActionsSeen += 1;
       }
     } else if (kind === 'usage_update') {
       latestUsage = update.usage ?? update;
@@ -584,7 +588,7 @@ export async function runAgyAcpTurn({
     );
 
     if (typeof child.pid === 'number' && child.pid > 0 && typeof onChildPid === 'function') {
-      try { onChildPid(child.pid); } catch {}
+      try { onChildPid(child.pid, Date.now()); } catch {}
     }
 
     child.stdin.on('error', () => {});
@@ -778,10 +782,19 @@ export async function runAgyAcpTurn({
       throw err;
     }
 
-    const reportedMode = extractReportedMode(modeSetRes, modeInfo.modeConfigId);
-    if (reportedMode && reportedMode.toLowerCase() !== 'auto') {
-      st.autoUnavailable = true;
-      st.autoUnavailableReason = `ACP session reported mode "${reportedMode}" instead of "auto"`;
+    // The ACP set_mode response is empty by specification and AGY's
+    // set_config_option reply is not known to echo the mode, so an unreported
+    // mode is accepted here; a reported non-auto mode, a current_mode_update
+    // notification, or a stderr fallback still stop the run.
+    const markReportedNonAuto = (res) => {
+      const reported = extractReportedMode(res, modeInfo.modeConfigId);
+      if (reported && reported.toLowerCase() !== 'auto' && !st.autoUnavailable) {
+        st.autoUnavailable = true;
+        st.autoUnavailableReason = `ACP session reported mode "${reported}" instead of "auto"`;
+      }
+    };
+    markReportedNonAuto(modeSetRes);
+    if (st.autoUnavailable) {
       await triggerKill();
       await exitPromise;
       return finalizeResult();
@@ -790,20 +803,31 @@ export async function runAgyAcpTurn({
     // 5. Configure model / effort (ALWAYS re-applied on session/resume too)
     if (model) {
       const modelConfigId = findConfigOptionId(sessionRes, ['model'], 'model');
-      await sendRequest('session/set_config_option', {
+      markReportedNonAuto(await sendRequest('session/set_config_option', {
         sessionId,
         configId: modelConfigId,
         value: model,
-      });
+      }));
       st.model = model;
     }
     if (effort) {
       const effortConfigId = findConfigOptionId(sessionRes, ['effort', 'reasoning_effort', 'thought_level'], 'effort');
-      await sendRequest('session/set_config_option', {
+      markReportedNonAuto(await sendRequest('session/set_config_option', {
         sessionId,
         configId: effortConfigId,
         value: effort,
-      });
+      }));
+    }
+
+    // A fallback notification, a stderr warning, a cancel, a timeout or a
+    // kill can land while the configuration requests are in flight; none of
+    // them may be followed by the task.
+    if (st.autoUnavailable || st.canceled || st.timedOut || canceling || closed || killPromise) {
+      if (!closed) {
+        await triggerKill();
+        await exitPromise;
+      }
+      return finalizeResult();
     }
 
     if (typeof onProgress === 'function') {
@@ -820,6 +844,7 @@ export async function runAgyAcpTurn({
 
     // 6. Execute turn
     st.dispatched = true;
+    st.promptDispatched = true;
     const promptRes = await sendRequest('session/prompt', {
       sessionId,
       prompt: [{ type: 'text', text: promptText }],

@@ -442,6 +442,15 @@ async function runAcpServer() {
     if (method === 'session/set_config_option') {
       acpState.appliedConfigs.push({ sessionId: params.sessionId, configId: params.configId, value: params.value });
       persist();
+      // The session drops out of Auto right after accepting it; the
+      // notification precedes the reply on the same stream.
+      if (scenario === 'acp_mode_drift_on_set' && params.configId === 'mode') {
+        writeJsonLine({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: { sessionId: params.sessionId, update: { sessionUpdate: 'current_mode_update', currentModeId: 'default' } },
+        });
+      }
       writeJsonLine({ jsonrpc: '2.0', id: msg.id, result: { ok: true } });
       return;
     }
@@ -562,6 +571,19 @@ async function runScenario() {
       }, 1000);
     }
     setTimeout(() => process.exit(0), 30000);
+    return;
+  }
+
+  // A sign-in prompt and the init event in one write: the wrapper stops the
+  // run on the prompt and then reads init while that stop is in flight.
+  if (scenario === 'auth_line_then_init') {
+    recordInvocation({ scenario, promptLength: 0, promptReceived: false });
+    process.stdout.write(
+      `Authentication required: https://accounts.google.com/o/oauth2/auth?state=s3cr3t&code_challenge=abc\n${JSON.stringify({ event: 'init', mode: 'auto', conversation_id: 'conv-auth-init-1', model })}\n`,
+    );
+    const rawStdin = await readStdinText();
+    recordInvocation({ scenario, promptLength: rawStdin.length, promptReceived: rawStdin.trim().length > 0 });
+    setTimeout(() => process.exit(1), 30000);
     return;
   }
 
@@ -709,7 +731,7 @@ async function runScenario() {
       status: 'SUCCESS',
       conversation_id: 'conv-perm-a',
       model,
-      denied_actions: ['run_command'],
+      denied_actions: env.FAKE_AGY_DENIED_ACTIONS_JSON ? JSON.parse(env.FAKE_AGY_DENIED_ACTIONS_JSON) : ['run_command'],
       response: 'Partial explanation before command was denied.',
     });
     process.exit(0);
@@ -844,6 +866,8 @@ async function runScenario() {
       'GEMINI_API_KEY',
       'GOOGLE_API_KEY',
       'GOOGLE_GEMINI_BASE_URL',
+      'GOOGLE_APPLICATION_CREDENTIALS',
+      'GOOGLE_GENAI_USE_VERTEXAI',
       'AGY_ADC_AUTH',
       'GOOGLE_GENAI_USE_ENTERPRISE',
       'ANTIGRAVITY_PROJECT_ID',

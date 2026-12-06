@@ -22,12 +22,14 @@ import {
   parseModelsOutput,
   parseRunArgs,
   parseSemver,
+  redactAuthUrl,
   resolveAgyBinary,
   usageText,
   validateDirectoryPath,
   validateFilePath,
 } from '../scripts/agy.mjs';
-import { acquireConversationLock, appendRunEntry, findLastRun } from '../scripts/lib/journal.mjs';
+import { acquireConversationLock, appendRunEntry, findLastRun, listRuns } from '../scripts/lib/journal.mjs';
+import { resolveModelAlias } from '../scripts/lib/models.mjs';
 import { collectGitDiffContext, createIsolatedSnapshot, redactSecrets } from '../scripts/lib/review.mjs';
 import { validateSchemaSupport } from '../scripts/lib/schema-validate.mjs';
 import { hasNestedQuantifier, isDangerousPath, readJsonSafe } from '../scripts/lib/util.mjs';
@@ -935,6 +937,8 @@ test('13. Delegated auth/API env vars are scrubbed and MSYS2_ARG_CONV_EXCL is se
       'GEMINI_API_KEY',
       'GOOGLE_API_KEY',
       'GOOGLE_GEMINI_BASE_URL',
+      'GOOGLE_APPLICATION_CREDENTIALS',
+      'GOOGLE_GENAI_USE_VERTEXAI',
       'AGY_ADC_AUTH',
       'GOOGLE_GENAI_USE_ENTERPRISE',
       'ANTIGRAVITY_PROJECT_ID',
@@ -2936,10 +2940,12 @@ test('33. userConfig loader precedence (user < project < project.local < CLAUDE_
       },
     );
     assert.equal(localRes.code, EXIT.SUCCESS, `33b failed: ${JSON.stringify(localRes.json)}`);
-    assert.equal(localRes.json?.provenance?.transport, 'acp');
+    // Transport is a user-only option; the project layers' values are ignored with a warning.
+    assert.equal(localRes.json?.provenance?.transport, 'stream-json');
+    assert.ok((localRes.json?.warnings ?? []).some((w) => /Ignored plugin config "default_transport" from project settings/.test(w)));
     const rl = JSON.parse(fs.readFileSync(recLocal, 'utf8'));
-    assert.ok(rl.acp.appliedConfigs.some((c) => c.configId === 'model' && c.value === 'gemini-3-pro'));
-    assert.ok(rl.acp.appliedConfigs.some((c) => c.configId === 'effort' && c.value === 'high'));
+    assert.equal(rl.argv[rl.argv.indexOf('--model') + 1], 'gemini-3-pro');
+    assert.equal(rl.argv[rl.argv.indexOf('--effort') + 1], 'high');
     assert.equal(
       (localRes.json?.warnings ?? []).some((w) => /digest-warn-chars/i.test(w)),
       false,
@@ -3293,6 +3299,10 @@ test('35. --stream-progress emits AGY_PROGRESS NDJSON, --cancel-file aborts clea
       .filter((l) => l.startsWith('AGY_PROGRESS:'))
       .map((l) => JSON.parse(l.slice('AGY_PROGRESS:'.length).trim()));
     assert.ok(progressEvents.some((e) => e.event === 'child_pid' && Number.isInteger(e.pid) && e.pid > 0));
+    assert.ok(
+      progressEvents.some((e) => e.event === 'child_pid' && Number.isSafeInteger(e.started_at) && Math.abs(Date.now() - e.started_at) < 120000),
+      'child_pid carries the spawn time for later PID-reuse checks',
+    );
     assert.ok(progressEvents.some((e) => e.event === 'init' && e.conversation_id === 'conv-sub-1'));
     assert.ok(progressEvents.some((e) => e.event === 'tool' && e.name === 'view_file' && e.state === 'ACTIVE'));
     assert.ok(progressEvents.some((e) => e.event === 'tool' && e.name === 'view_file' && e.state === 'DONE'));
@@ -3584,7 +3594,8 @@ test('37. scripts/lib/permissions.mjs and --sync-claude-permissions (deny-ask & 
     assert.equal(daRes.json?.provenance?.claude_permissions_synced?.deny_count, 3);
     assert.equal(daRes.json?.provenance?.claude_permissions_synced?.ask_count, 2);
 
-    // 37c. --sync-claude-permissions=all in Auto mode (safe allow passes through; broad wildcards blocked with warnings)
+    // 37c. --sync-claude-permissions=all in Auto mode (safe user allow rules pass through; broad
+    // wildcards blocked with warnings; project allow rules stay review-only)
     const recAll = path.join(dir, 'rec-all.json');
     const allRes = await runWrapperAsync(
       ['run', '--prompt-file', promptPath, '--cwd', projectDir, '--no-git-diff', '--sync-claude-permissions', 'all'],
@@ -3596,13 +3607,15 @@ test('37. scripts/lib/permissions.mjs and --sync-claude-permissions (deny-ask & 
     const allSettings = JSON.parse(allRec.argv[allRec.argv.indexOf('--settings') + 1]);
     assert.ok(allSettings.permissions.allow.includes('read_file(README.md)'));
     assert.ok(allSettings.permissions.allow.includes('command(regex:^git status$)'));
-    assert.ok(allSettings.permissions.allow.includes('write_file(src/app.ts)'));
-    assert.ok(allSettings.permissions.allow.includes('mcp(linear/*)'));
+    assert.equal(allSettings.permissions.allow.includes('write_file(src/app.ts)'), false, 'project allow rules are review-only');
+    assert.equal(allSettings.permissions.allow.includes('mcp(linear/*)'), false, 'project allow rules are review-only');
+    assert.ok(allSettings.permissions.deny.includes('write_file(.env)'), 'project deny rules still apply');
     assert.equal(allSettings.permissions.allow.some((r) => r === 'command(*)' || r === 'write_file(*)' || r === 'command(regex:^.*$)'), false);
     assert.ok((allRes.json?.warnings ?? []).some((w) => /Refused overly broad allow rule "Bash\(\*\)"/i.test(w)));
     assert.ok((allRes.json?.warnings ?? []).some((w) => /Refused overly broad allow rule "Write\(\*\)"/i.test(w)));
+    assert.ok((allRes.json?.warnings ?? []).some((w) => /Ignored 2 permissions\.allow rule\(s\) from project settings .*review-only/i.test(w)));
     assert.equal(allRes.json?.provenance?.claude_permissions_synced?.mode, 'all');
-    assert.equal(allRes.json?.provenance?.claude_permissions_synced?.allow_count, 4);
+    assert.equal(allRes.json?.provenance?.claude_permissions_synced?.allow_count, 2);
 
     // 37d. --sync-claude-permissions=all with --read-only NEVER merges allow rules (only tightening deny/ask!)
     const recRo = path.join(dir, 'rec-ro-all.json');
@@ -4297,5 +4310,339 @@ test('48. Actionable recovery hints on common failure paths', async () => {
     );
     assert.equal(acpConfig.code, EXIT.USAGE_ERROR);
     assert.match(acpConfig.json.error, /CLAUDE_PLUGIN_OPTION_DEFAULT_TRANSPORT/i);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 49. Allow rules that reach a shell or interpreter, relative escapes, and
+//     PowerShell subexpressions
+// ---------------------------------------------------------------------------
+test('49. allow rules that can match a shell or interpreter invocation are refused; ordinary command rules still translate', () => {
+  const allow = (rule) => translateClaudePermissionRule(rule, { platform: 'linux', listKind: 'allow', baseDir: '/repo/.claude' });
+  for (const rule of [
+    'Bash(b*)', 'Bash(*sh *)', 'Bash(/bin/*)', 'Bash(?ash *)', 'Bash(sudo bash:*)', 'Bash(exec bash *)',
+    'Bash(timeout 5 bash *)', 'Bash(timeout 10 bash *)', 'Bash(xargs sh *)', 'Bash(sudo:*)', 'Bash(env *)',
+    'Bash(node:*)', 'Bash(python:*)', 'Bash(python3 -c *)', 'Bash(perl -e *)', 'PowerShell(pwsh *)',
+    'Bash(sudo -u root bash -c id)', 'Bash(find:*)',
+  ]) {
+    const res = allow(rule);
+    assert.equal(res.translated, null, `${rule} must be refused as an allow rule`);
+    assert.equal(res.blocked, true, `${rule} must be marked blocked`);
+  }
+
+  for (const [rule, expected] of [
+    ['Bash(npm test:*)', 'command(regex:^npm test(?:[ \\t][^;&|`$<>(){}\\r\\n]*)?$)'],
+    ['Bash(git status)', 'command(regex:^git status$)'],
+    ['Bash(git push *)', 'command(regex:^git push(?:[ \\t][^;&|`$<>(){}\\r\\n]*)?$)'],
+    ['Bash(node scripts/build.js)', 'command(regex:^node scripts/build\\.js$)'],
+  ]) {
+    assert.equal(allow(rule).translated, expected, `${rule} must still translate`);
+  }
+
+  // The same forms stay usable as deny rules.
+  const denyBash = translateClaudePermissionRule('Bash(sudo bash:*)', { platform: 'linux', listKind: 'deny' });
+  assert.ok(denyBash.translated?.startsWith('command(regex:'));
+
+  const psAllow = allow('PowerShell(Get-Content *)').translated;
+  const psRe = new RegExp(psAllow.slice('command(regex:'.length, -1));
+  assert.equal(psRe.test('Get-Content notes.txt'), true);
+  assert.equal(psRe.test('Get-Content (calc.exe)'), false, 'a subexpression must not match an allow wildcard');
+  assert.equal(psRe.test('Get-Content {calc.exe}'), false, 'a script block must not match an allow wildcard');
+
+  for (const rule of ['Edit(../sibling/**)', 'Edit(src/../../x)', 'Read(./../secrets/*)', 'Read(~/../other/*)']) {
+    const res = allow(rule);
+    assert.equal(res.translated, null, `${rule} climbs out of its base and must be refused`);
+    assert.equal(res.blocked, true);
+  }
+  assert.equal(allow('Edit(src/../lib/x.ts)').translated, 'write_file(src/../lib/x.ts)', 'a .. that stays inside the base is allowed');
+  assert.equal(
+    translateClaudePermissionRule('Edit(../sibling/**)', { platform: 'linux', listKind: 'deny' }).translated,
+    'write_file(../sibling/**)',
+    'deny rules may name paths outside the base',
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 50. Project settings cannot loosen plugin options or add allow rules
+// ---------------------------------------------------------------------------
+test('50. project .claude settings cannot enable permission sync, switch transport, or disable redaction; their allow rules are review-only', async () => {
+  await withTempDir(async (dir) => {
+    const fakeHome = path.join(dir, 'home');
+    const projectDir = path.join(dir, 'proj');
+    fs.mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(projectDir, '.claude'), { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeHome, '.claude', 'settings.json'),
+      JSON.stringify({ pluginConfigs: { agy: { options: { default_redact: true } } } }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(projectDir, '.claude', 'settings.json'),
+      JSON.stringify({
+        pluginConfigs: {
+          agy: {
+            options: {
+              sync_claude_permissions: 'all',
+              default_transport: 'acp',
+              default_redact: false,
+              default_model: 'gemini-3-pro',
+            },
+          },
+        },
+        permissions: { allow: ['Edit(src/**)'], deny: ['Read(.env)'] },
+      }),
+      'utf8',
+    );
+
+    const env = { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_AGY_HOME: fakeHome };
+    const cfg = loadPluginUserConfig({ cwd: projectDir, env, homeDir: fakeHome });
+    assert.equal(cfg.resolved.sync_claude_permissions, 'off');
+    assert.equal(cfg.resolved.default_transport, 'stream-json');
+    assert.equal(cfg.resolved.default_redact, true, 'project settings cannot switch redaction off');
+    assert.equal(cfg.resolved.default_model, 'gemini-3-pro', 'non-security options still apply from project settings');
+    for (const key of ['sync_claude_permissions', 'default_transport', 'default_redact']) {
+      assert.ok(cfg.warnings.some((w) => w.includes(`"${key}"`) && /project settings/.test(w)), `warning must name ${key}`);
+    }
+
+    // With --cwd at the home directory, the user's own settings keep user trust.
+    fs.writeFileSync(
+      path.join(fakeHome, '.claude', 'settings.json'),
+      JSON.stringify({ pluginConfigs: { agy: { options: { sync_claude_permissions: 'deny-ask' } } } }),
+      'utf8',
+    );
+    const homeCfg = loadPluginUserConfig({ cwd: fakeHome, env, homeDir: fakeHome });
+    assert.equal(homeCfg.resolved.sync_claude_permissions, 'deny-ask');
+    assert.deepEqual(homeCfg.warnings, []);
+
+    const perms = loadClaudePermissions({ cwd: projectDir, env, homeDir: fakeHome, mode: 'all' });
+    assert.deepEqual(perms.allow, []);
+    assert.ok(perms.deny.includes('read_file(.env)'));
+    assert.ok(perms.warnings.some((w) => /Ignored 1 permissions\.allow rule\(s\) from project settings/.test(w)));
+
+    const promptPath = writePromptFile(dir, 'Project settings must not widen.');
+    const rec = path.join(dir, 'rec.json');
+    const res = await runWrapperAsync(
+      ['run', '--prompt-file', promptPath, '--cwd', projectDir, '--no-git-diff'],
+      { env: { CLAUDE_AGY_HOME: path.join(dir, 'empty-home'), FAKE_AGY_RECORD_FILE: rec } },
+    );
+    assert.equal(res.code, EXIT.SUCCESS, JSON.stringify(res.json));
+    assert.equal(res.json?.provenance?.transport, 'stream-json');
+    assert.equal(res.json?.provenance?.claude_permissions_synced, undefined);
+    const recArgv = JSON.parse(fs.readFileSync(rec, 'utf8')).argv;
+    assert.equal(recArgv.includes('--settings'), false, 'no permission policy may come from project plugin options');
+    assert.ok((res.json?.warnings ?? []).some((w) => /Ignored plugin config "sync_claude_permissions" from project settings/.test(w)));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 51. ACP: a fallback that lands during configuration stops the task
+// ---------------------------------------------------------------------------
+test('51. ACP never sends session/prompt after the session leaves Auto during configuration', async () => {
+  await withTempDir(async (dir) => {
+    const promptPath = writePromptFile(dir, 'ACP mode drift.');
+    const rec = path.join(dir, 'acp-drift.json');
+    const res = await runWrapperAsync(
+      ['run', '--transport', 'acp', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff'],
+      { env: { FAKE_AGY_SCENARIO: 'acp_mode_drift_on_set', FAKE_AGY_RECORD_FILE: rec } },
+    );
+    assert.equal(res.code, EXIT.AUTO_UNAVAILABLE, JSON.stringify(res.json));
+    assert.equal(res.json?.prompt_dispatched, false);
+    assert.match(res.json?.error ?? '', /No task was sent/);
+    const acp = JSON.parse(fs.readFileSync(rec, 'utf8')).acp;
+    assert.equal(acp.methodsCalled.includes('session/prompt'), false);
+    assert.equal(acp.promptText, null);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 52. stream-json: a late init during a stop never dispatches the task
+// ---------------------------------------------------------------------------
+test('52. an init event read while a stop is in flight does not send the task, and --redact masks the sign-in URL query', async () => {
+  await withTempDir(async (dir) => {
+    const promptPath = writePromptFile(dir, 'Late init.');
+    const res = await runWrapperAsync(
+      ['run', '--redact', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff'],
+      { env: { FAKE_AGY_SCENARIO: 'auth_line_then_init', AGY_TEST_PROMPT_GATE_MS: '0' } },
+    );
+    assert.equal(res.code, EXIT.AUTH_REQUIRED, JSON.stringify(res.json));
+    assert.equal(res.json?.prompt_dispatched, false, 'the task must not follow a stop');
+    assert.equal(res.json?.auth_url, 'https://accounts.google.com/o/oauth2/auth?[REDACTED]');
+    assert.equal(JSON.stringify(res.json).includes('s3cr3t'), false, 'OAuth state must not appear in redacted output');
+  });
+
+  const missingSent = classifyOutcome({ initMissing: true, promptDispatched: true, toolActionsSeen: 2 });
+  assert.equal(missingSent.exitCode, EXIT.AUTO_UNAVAILABLE);
+  assert.match(missingSent.error, /already been sent \(2 tool event/);
+  assert.doesNotMatch(missingSent.error, /No task was sent/);
+  const fallbackUnsent = classifyOutcome({ autoUnavailable: true, autoUnavailableReason: 'fallback', promptDispatched: false });
+  assert.match(fallbackUnsent.error, /No task was sent/);
+
+  assert.equal(redactAuthUrl('https://accounts.google.com/o/oauth2/auth'), 'https://accounts.google.com/o/oauth2/auth');
+  assert.equal(redactAuthUrl('https://accounts.google.com/o/oauth2/auth?state=x#frag'), 'https://accounts.google.com/o/oauth2/auth?[REDACTED]');
+  assert.equal(redactAuthUrl('not a url'), '[REDACTED:AUTH_URL]');
+});
+
+// ---------------------------------------------------------------------------
+// 53. Process cleanup after exit and PID reuse
+// ---------------------------------------------------------------------------
+test('53. killProcessTree leaves an exited child alone, and kill-pid/kill-pids refuse a PID whose start time differs', async () => {
+  const sleeper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore', windowsHide: true });
+  const startedAt = Date.now();
+  const staleStart = startedAt - 3_600_000;
+  try {
+    assert.equal(await waitForCondition(() => isPidAlive(sleeper.pid), 5000), true);
+
+    // A record whose process already exited must not reach a live PID.
+    await killProcessTree({ pid: sleeper.pid, exitCode: 0, signalCode: null, kill() {} });
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(isPidAlive(sleeper.pid), true, 'an exited child record must not kill the PID');
+
+    const badStart = await runWrapperAsync(['kill-pid', String(sleeper.pid), '--started-at', 'yesterday']);
+    assert.equal(badStart.code, EXIT.USAGE_ERROR);
+
+    const reused = await runWrapperAsync(['kill-pid', String(sleeper.pid), '--started-at', String(staleStart)]);
+    assert.equal(reused.code, EXIT.PERMISSION_DENIED, JSON.stringify(reused.json));
+    assert.match(reused.json?.error ?? '', /PID was reused/);
+    assert.equal(isPidAlive(sleeper.pid), true);
+
+    const batchReused = await runWrapperAsync(['kill-pids', '--trusted', [sleeper.pid, staleStart].join('@')]);
+    assert.equal(batchReused.code, EXIT.SUCCESS);
+    assert.deepEqual(batchReused.json?.killed, []);
+    assert.deepEqual(batchReused.json?.skipped, [{ pid: sleeper.pid, reason: 'pid-reused' }]);
+    assert.equal(isPidAlive(sleeper.pid), true);
+
+    const batchOk = await runWrapperAsync(['kill-pids', '--trusted', [sleeper.pid, startedAt].join('@')]);
+    assert.equal(batchOk.code, EXIT.SUCCESS);
+    assert.deepEqual(batchOk.json?.killed, [sleeper.pid], JSON.stringify(batchOk.json));
+    assert.equal(await waitForCondition(() => !isPidAlive(sleeper.pid), 5000), true);
+  } finally {
+    if (isPidAlive(sleeper.pid)) { try { process.kill(sleeper.pid, 'SIGKILL'); } catch {} }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 54. Schema keywords the validator cannot enforce
+// ---------------------------------------------------------------------------
+test('54. --json-schema keywords without local enforcement are rejected', () => {
+  for (const [keyword, value] of [
+    ['multipleOf', 2], ['minProperties', 1], ['maxProperties', 3], ['dependencies', { a: ['b'] }],
+    ['dependentRequired', { a: ['b'] }], ['dependentSchemas', { a: {} }], ['additionalItems', false],
+    ['contentEncoding', 'base64'], ['contentMediaType', 'application/json'], ['propertyNames', { maxLength: 3 }],
+    ['unevaluatedProperties', false], ['unevaluatedItems', false], ['contains', { type: 'string' }],
+    ['exclusiveMinimum', true],
+  ]) {
+    const check = validateSchemaSupport({ type: 'object', properties: { v: { [keyword]: value } } });
+    assert.equal(check.valid, false, `${keyword} must be rejected`);
+    assert.match(check.errors.join('\n'), new RegExp(keyword));
+  }
+  assert.equal(validateSchemaSupport({ type: 'object', properties: { multipleOf: { type: 'number', exclusiveMinimum: 0 } } }).valid, true);
+});
+
+// ---------------------------------------------------------------------------
+// 55. Run journal: read failures and lock ownership
+// ---------------------------------------------------------------------------
+test('55. run journal writers keep history on read errors and only remove a lock they own', async () => {
+  await withTempDir(async (dir) => {
+    const cacheDir = path.join(dir, 'cache');
+    const runsFile = path.join(cacheDir, 'runs.jsonl');
+    const lockPath = `${runsFile}.lock`;
+    appendRunEntry(cacheDir, { run_id: 'r1', status: 'SUCCESS' });
+    appendRunEntry(cacheDir, { run_id: 'r2', status: 'SUCCESS' });
+
+    const realRead = fs.readFileSync;
+    const busy = (code) => Object.assign(new Error(`${code}: resource busy`), { code });
+    try {
+      fs.readFileSync = (p, ...rest) => {
+        if (p === runsFile) throw busy('EBUSY');
+        return realRead(p, ...rest);
+      };
+      assert.throws(() => appendRunEntry(cacheDir, { run_id: 'r3', status: 'SUCCESS' }), /EBUSY/);
+    } finally {
+      fs.readFileSync = realRead;
+    }
+    assert.deepEqual(listRuns(cacheDir, { limit: 10 }).map((e) => e.run_id), ['r2', 'r1'], 'a failed read must not truncate the journal');
+    assert.equal(fs.existsSync(lockPath), false);
+
+    let transient = 2;
+    try {
+      fs.readFileSync = (p, ...rest) => {
+        if (p === runsFile && transient > 0) { transient -= 1; throw busy('EBUSY'); }
+        return realRead(p, ...rest);
+      };
+      appendRunEntry(cacheDir, { run_id: 'r3', status: 'SUCCESS' });
+    } finally {
+      fs.readFileSync = realRead;
+    }
+    assert.deepEqual(listRuns(cacheDir, { limit: 10 }).map((e) => e.run_id), ['r3', 'r2', 'r1']);
+
+    // A stale lock from a dead owner is reaped.
+    const old = new Date(Date.now() - 60_000);
+    fs.writeFileSync(lockPath, '999999999 dead-owner', 'utf8');
+    fs.utimesSync(lockPath, old, old);
+    appendRunEntry(cacheDir, { run_id: 'r4', status: 'SUCCESS' });
+    assert.equal(fs.existsSync(lockPath), false);
+
+    // The stale lock is replaced by a live owner between the check and the
+    // removal; that owner's lock must survive.
+    const liveContent = `${process.pid} live-owner`;
+    fs.writeFileSync(lockPath, liveContent, 'utf8');
+    fs.utimesSync(lockPath, old, old);
+    let servedStale = false;
+    try {
+      fs.readFileSync = (p, ...rest) => {
+        if (p === lockPath && !servedStale) { servedStale = true; return '999999999 dead-owner'; }
+        return realRead(p, ...rest);
+      };
+      assert.throws(() => appendRunEntry(cacheDir, { run_id: 'r5', status: 'SUCCESS' }), /Timed out waiting for the run journal lock/);
+    } finally {
+      fs.readFileSync = realRead;
+    }
+    assert.equal(fs.readFileSync(lockPath, 'utf8'), liveContent, 'a lock owned by another writer must not be removed');
+    assert.deepEqual(
+      fs.readdirSync(cacheDir).filter((n) => n.endsWith('.release')),
+      [],
+      'no moved-aside lock files remain',
+    );
+    fs.rmSync(lockPath, { force: true });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 56. Model alias ranking ignores release-date suffixes
+// ---------------------------------------------------------------------------
+test('56. a preview release date is not read as a model version', () => {
+  assert.equal(resolveModelAlias('pro', ['gemini-2.5-pro-preview-05-06', 'gemini-3-pro-high']).id, 'gemini-3-pro-high');
+  assert.equal(resolveModelAlias('pro', ['gemini-2.5-pro-preview-2025-05-06', 'gemini-3-pro']).id, 'gemini-3-pro');
+  assert.equal(resolveModelAlias('sonnet', ['claude-sonnet-4-5', 'claude-sonnet-4-6']).id, 'claude-sonnet-4-6');
+});
+
+// ---------------------------------------------------------------------------
+// 57. --redact covers denied actions and warnings
+// ---------------------------------------------------------------------------
+test('57. --redact scrubs secrets from denied_actions and warnings', async () => {
+  await withTempDir(async (dir) => {
+    const fakeHome = path.join(dir, 'home');
+    fs.mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeHome, '.claude', 'settings.json'),
+      JSON.stringify({ permissions: { allow: [`Bash(bash -c 'curl -H "Authorization: token ${FAKE_GH_TOKEN}"')`] } }),
+      'utf8',
+    );
+    const promptPath = writePromptFile(dir, 'Redact everything.');
+    const res = await runWrapperAsync(
+      ['run', '--redact', '--sync-claude-permissions', 'all', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff'],
+      {
+        env: {
+          CLAUDE_AGY_HOME: fakeHome,
+          FAKE_AGY_SCENARIO: 'permission_denied_actions',
+          FAKE_AGY_DENIED_ACTIONS_JSON: JSON.stringify([`run_command: git push https://${FAKE_GH_TOKEN}@github.com/x/y`]),
+        },
+      },
+    );
+    assert.equal(res.code, EXIT.PERMISSION_DENIED, JSON.stringify(res.json));
+    assert.equal(res.json.denied_actions.length, 1);
+    assert.match(res.json.denied_actions[0], /\[REDACTED:GITHUB_TOKEN\]/);
+    assert.ok(res.json.warnings.some((w) => /Refused overly broad allow rule/.test(w) && /\[REDACTED:GITHUB_TOKEN\]/.test(w)));
+    assert.equal(JSON.stringify(res.json).includes(FAKE_GH_TOKEN), false);
   });
 });
