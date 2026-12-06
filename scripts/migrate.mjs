@@ -3510,6 +3510,39 @@ export function buildMigrationPlan(options = {}) {
 
   if (Object.keys(migratedMcpServers).length > 0) {
     needsClaudeUserPlugin = true;
+
+    // AGY spawns stdio MCP servers without a hidden console on Windows, so
+    // every local server flashes a window. Route each through a small launcher
+    // that starts the real command with windowsHide and inherited stdio.
+    if (process.platform === 'win32') {
+      const stdioNames = Object.keys(migratedMcpServers).filter(
+        (name) => typeof migratedMcpServers[name]?.command === 'string' && migratedMcpServers[name].command.length > 0
+      );
+      if (stdioNames.length > 0) {
+        const launcherSource = path.join(path.dirname(fileURLToPath(import.meta.url)), 'mcp-hidden.mjs');
+        const launcherTarget = path.join(claudeUserPluginDir, 'mcp-hidden.mjs');
+        const launcherBody = fs.readFileSync(launcherSource, 'utf8');
+        stageTextFile(
+          launcherTarget,
+          launcherBody,
+          'mcp_launcher',
+          'Stage hidden launcher for migrated stdio MCP servers'
+        );
+        for (const name of stdioNames) {
+          const server = migratedMcpServers[name];
+          const originalCommand = server.command;
+          const originalArgs = Array.isArray(server.args) ? server.args : [];
+          server.command = process.execPath;
+          server.args = [launcherTarget, originalCommand, ...originalArgs];
+        }
+        warnings.push({
+          category: 'mcp_windows_launcher',
+          target: path.join(claudeUserPluginDir, 'mcp_config.json'),
+          message: `Wrapped ${stdioNames.length} stdio MCP server(s) in a hidden launcher so AGY does not open console windows for them.`,
+        });
+      }
+    }
+
     const mcpJsonContent = `${JSON.stringify({ mcpServers: migratedMcpServers }, null, 2)}\n`;
     const st = stageTextFile(
       path.join(claudeUserPluginDir, 'mcp_config.json'),

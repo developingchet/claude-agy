@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.3
+
+- Windows migrations wrap each stdio MCP server in a hidden launcher, so AGY no longer opens a console window when it starts the migrated servers. The launcher keeps stdin, stdout and stderr connected to the real server.
+- Windows termination returns as soon as `taskkill /T /F` succeeds instead of walking process tables afterward, so a fail-closed stop stays prompt.
+
 ## 0.0.2
 
 - Auto runs withhold the task until the stream's `init` event confirms the session started. A fallback warning or a non-`auto` init stops the tree before a prompt is sent; an explicit fallback warning or mode change after work has started also stops it. The exit-17 envelope reports `prompt_dispatched` and `actions_before_kill`. On Windows the root tree is terminated immediately before process discovery.

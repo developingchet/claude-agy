@@ -1637,9 +1637,8 @@ export async function killProcessTree(child, platform = process.platform) {
     const fast = spawnSync(TASKKILL_EXE, ['/PID', String(pid), '/T', '/F'], {
       shell: false, windowsHide: true, timeout: 5000,
     });
-    if (fast.error || fast.status !== 0) {
-      try { process.kill(pid, 'SIGKILL'); } catch {}
-    }
+    if (fast.status === 0) return;
+    try { process.kill(pid, 'SIGKILL'); } catch {}
 
     let descendants = null;
 

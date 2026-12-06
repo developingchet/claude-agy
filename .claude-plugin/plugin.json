@@ -1,7 +1,7 @@
 {
   "name": "agy",
   "displayName": "Antigravity (AGY)",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "description": "Delegate scoped Claude Code tasks to Google's official Antigravity CLI (agy) in fail-closed Auto or read-only mode, and migrate compatible configs safely.",
   "author": {
     "name": "developingchet"

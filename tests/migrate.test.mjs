@@ -403,7 +403,16 @@ test('migrate 3: full --apply, asset transformations, isolated backups on re-run
       fs.readFileSync(path.join(fx.geminiConfigDir, 'plugins', 'claude-user', 'mcp_config.json'), 'utf8'),
     );
     assert.deepEqual(Object.keys(userMcp.mcpServers).sort(), ['http-srv', 'stdio-srv']);
-    assert.equal(userMcp.mcpServers['stdio-srv'].command, 'node');
+    if (process.platform === 'win32') {
+      const wrapped = userMcp.mcpServers['stdio-srv'];
+      assert.equal(wrapped.command, process.execPath);
+      assert.ok(wrapped.args[0].endsWith('mcp-hidden.mjs'));
+      assert.equal(wrapped.args[1], 'node');
+      assert.equal(wrapped.args[2], 'mcp.js');
+      assert.ok(fs.existsSync(path.join(fx.geminiConfigDir, 'plugins', 'claude-user', 'mcp-hidden.mjs')));
+    } else {
+      assert.equal(userMcp.mcpServers['stdio-srv'].command, 'node');
+    }
     assert.equal(userMcp.mcpServers['http-srv'].serverUrl, 'https://mcp.example.com/v1');
     assert.equal(userMcp.mcpServers['legacy-sse'], undefined);
     assert.equal(userMcp.mcpServers['claude-var-srv'], undefined);
