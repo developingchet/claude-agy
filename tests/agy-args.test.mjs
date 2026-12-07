@@ -561,7 +561,7 @@ test('54. --json-schema keywords without local enforcement are rejected', () => 
   assert.equal(validateSchemaSupport({ type: 'object', properties: { multipleOf: { type: 'number', exclusiveMinimum: 0 } } }).valid, true);
 });
 
-test('--provider is refused with a usage error by every command that once took it', async () => {
+test('--provider is refused with a usage error by run, the diagnostics and the orchestration commands', async () => {
   await withTempDir(async (dir) => {
     const promptPath = writePromptFile(dir, 'Reply with exactly: OK');
     const marker = path.join(dir, 'spawned.log');
@@ -592,4 +592,19 @@ test('review refuses a provider-qualified reviewer name', async () => {
     assert.equal(res.code, EXIT.USAGE_ERROR, res.stdout + res.stderr);
     assert.match(res.json.error, /Invalid model name: codex:gpt-5\.4-mini\. Hint: Name an AGY model; this plugin delegates only to AGY\./);
   });
+});
+
+test('root usage and run --help list every flag run accepts', async () => {
+  const source = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'lib', 'run-args.mjs'), 'utf8');
+  const accepted = [...source.matchAll(/case '(--[a-z-]+)':/g)].map((m) => m[1]);
+  assert.ok(accepted.includes('--contain') && accepted.includes('--enforce'), 'run-args.mjs flag cases were found');
+  const runHelp = await runWrapperAsync(['run', '--help']);
+  assert.equal(runHelp.code, EXIT.SUCCESS);
+  for (const flag of accepted) {
+    const pattern = new RegExp(`${flag}(?![a-z-])`);
+    assert.match(usageText(), pattern, `root usage lists ${flag}`);
+    assert.match(runHelp.stdout, pattern, `run --help lists ${flag}`);
+  }
+  assert.doesNotMatch(runHelp.stdout, /unknown quota warns/);
+  assert.match(runHelp.stdout, /--min-quota <percent> +Refuse to start below this cached quota, or when the quota is unknown/);
 });

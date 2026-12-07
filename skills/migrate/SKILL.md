@@ -5,7 +5,7 @@ description: "This skill should be used when the user explicitly asks to migrate
 license: MIT
 compatibility: "Requires Node.js >=22, authenticated agy (>=1.3.5 Linux/macOS/WSL; >=1.4.4 Win11 24H2+), and Claude Code."
 metadata:
-  version: "0.0.4"
+  version: "0.1.0"
   spec: "https://agentskills.io/specification"
   invocation: "explicit-only"
 ---
@@ -46,7 +46,7 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/migrate.mjs" --status [--json | --human]
    ```text
    node "${CLAUDE_PLUGIN_ROOT}/scripts/migrate.mjs" [flags...]
    ```
-   For `--sync`, also present `sync` (`added`, `updated`, `recreated`, `removed`, `conflicts`, `destination_deleted`, `kept_user_edits`, `user_removed_entries`). For `--sync`, `--uninstall` and `--restore`, state `manifest_integrity`; when it is not `verified`, or `unverified_records` is above zero, quote the `manifest_integrity` warning: the manifest may have been edited outside a migration.
+   For `--sync`, also present `sync` (`added`, `updated`, `recreated`, `taken_from_source`, `removed`, `conflicts`, `destination_deleted`, `kept_user_edits`, `reverified`, `source_removed_kept`, `user_removed_entries`, `forgotten`). For `--sync`, `--uninstall` and `--restore`, state `manifest_integrity`; when it is not `verified`, or (for `--sync` and `--uninstall`, which report it) `unverified_records` is above zero, quote the `manifest_integrity` warning: the manifest may have been edited outside a migration.
 3. **Stop and end the turn.** Ask the user to confirm `plan_id`.
 
 ### Turn 2 — Apply After Confirmation
@@ -58,11 +58,11 @@ Proceed only after confirmation in a subsequent turn:
    node "${CLAUDE_PLUGIN_ROOT}/scripts/migrate.mjs" --apply --plan-id <8-hex> [same Turn 1 flags]
    ```
 2. On `plan_id` mismatch (`exit 1`), show refreshed dry-run and new `plan_id`, then wait.
-3. On partial failure (`exit 1`, `apply_state: "partial"`), report `applied_changes` and `backup_dir`, offering `--restore <backup-id>` or a fresh dry-run—never retry the same plan.
+3. On partial failure (`exit 1`, `apply_state: "partial"`), report `applied_changes` and `backup_dir` (`backup_of_restore` for `--restore`), offering `--restore <backup-id>` or a fresh dry-run—never retry the same plan.
 4. Report results by mode:
    - **Migration (`--apply`):** `applied_changes`, `manifest_path`, `backup_dir`, `you_check`, and `--uninstall` preview.
    - **Sync (`--sync --apply`):** `applied_changes`, `sync`, `you_check` (conflicts kept as they are), `backup_dir`, and `--uninstall` preview. Apply refuses sources or destinations that changed after the plan was built.
-   - **Rollback (`--uninstall --apply`):** `applied_changes`, `restored_files`, `manual_restores` (user-edited files, quarantined hooks), `removed_dirs`, and `backup_dir`.
+   - **Rollback (`--uninstall --apply`):** `applied_changes`, `restored_files`, `manual_restores` (user-edited files, quarantined hooks, files whose record has no valid hash, files whose backup has no recorded hash, has changed since it was taken or is unverified, and records refused as outside the migration destinations; restore each by hand from the backup it names), `removed_dirs`, and `backup_dir`.
    - **Restore (`--restore <backup-id> --apply`):** `applied_changes` and `backup_of_restore` (the safety snapshot taken before overwriting). Apply refuses files or backups that changed after the plan was built.
 
 ## Porting & Safety Boundaries
@@ -70,5 +70,5 @@ Proceed only after confirmation in a subsequent turn:
 `scripts/migrate.mjs` is deterministic; inspect `unconvertible` permissions, disabled `hooks.proposed.json`, or lossy agent fields only if asked.
 
 - **Untouched:** `.credentials.json`, `credentials.json`, `auth.json`, and session `.jsonl` files.
-- **Denylist & hooks:** Excludes `claude-agy`, `agy`, `antigravity`, `delegate`, `migrate`; hooks stay `"enabled": false` in `hooks.proposed.json`.
+- **Denylist & hooks:** The self-delegation denylist includes `claude-agy`, `agy`, `antigravity`, `delegate` and `migrate` (full list in `SELF_DELEGATION_DENYLIST`, `scripts/lib/migrate/constants.mjs`); hooks stay `"enabled": false` in `hooks.proposed.json`.
 - **Containment & scoping:** Resolves via real parents (zero `os.symlink`), skips escaping symlinks/junctions, keeps project MCP in `<repo>/.agents/mcp_config.json`, and skips project/local plugins globally.

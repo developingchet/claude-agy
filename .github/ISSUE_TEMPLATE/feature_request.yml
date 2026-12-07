@@ -14,10 +14,15 @@ body:
     attributes:
       label: Feature area
       options:
-        - scripts/agy.mjs (delegation, review, diagnostics)
-        - hooks/register.mjs (Mod subagents and /agy-* commands)
+        - scripts/agy.mjs (delegation, review, diagnostics, stats, kill-pid / kill-pids)
+        - Orchestration (task, fanout, review, route)
+        - Context MCP server (scripts/context-mcp.mjs, task --context-mcp)
+        - Client enforcement (--enforce client, permission questions)
+        - Containment (--contain bwrap)
+        - Budgets (--max-tokens, --max-cost, --min-quota, --budget-*)
+        - hooks/register.mjs (Mod subagents, /agy-* commands and the AGY run pane)
         - scripts/lib/*.mjs (ACP, diff review, permissions, schema validation, journal)
-        - scripts/migrate.mjs (migration, status, restore & rollback)
+        - scripts/migrate.mjs (migration, status, sync, restore & rollback)
         - Skills & references
         - Plugin userConfig
         - Testing & CI

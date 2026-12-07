@@ -41,11 +41,11 @@ npm run mutate -- --file scripts/lib/permissions.mjs --test "node --test --test-
 
 Live integration tests (`AGY_LIVE=1`) are optional local smoke checks only; never require them in CI or automated PR checks.
 
-`docs/compatibility.md` is generated. To change it, edit `scripts/lib/compat/notes.mjs` (sandbox notes, known issues) or refresh the baseline after upgrading a CLI, then regenerate; `node scripts/check-docs.mjs` fails while the page is stale:
+`docs/compatibility.md` is generated. To change it, edit `scripts/lib/compat/notes.mjs` (sandbox notes, known issues) or refresh the baseline after upgrading `agy`, then regenerate; `node scripts/check-docs.mjs` fails while the page is stale:
 
 ```bash
-node scripts/canary.mjs                    # zero quota: what changed since scripts/lib/compat/baseline.json
-node scripts/canary.mjs --update-baseline  # record the installed builds (entries for CLIs you lack are kept)
+node scripts/canary.mjs                    # zero quota: what changed in agy since scripts/lib/compat/baseline.json
+node scripts/canary.mjs --update-baseline  # record the installed agy (the recorded entry is kept when agy is not installed)
 node scripts/gen-compat.mjs                # rewrite docs/compatibility.md
 ```
 

@@ -29,6 +29,8 @@ and prove it with a test as a subagent.
 
 ## Beats
 
+The times below pace a full take. The published GIF is a 23-second narrated excerpt of it, so its own timing is shorter.
+
 | Time | Screen |
 | --- | --- |
 | 0–4s | `node --test` fails with 50 vs 150 |

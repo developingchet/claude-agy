@@ -90,13 +90,6 @@ const FORBIDDEN_PLUGIN_CONFIG_KEYS = new Set([
   'auto_approve',
 ]);
 
-// The plugin runs only AGY. A default_provider option in settings or the
-// environment that names another CLI is reported and ignored; "agy" and an
-// empty value are ignored silently. Every run keeps the configured
-// enforcement, permission sync, containment and budgets, so ignoring the
-// option widens nothing.
-const UNSUPPORTED_PLUGIN_CONFIG_OPTIONS = Object.freeze([['default_provider', 'CLAUDE_PLUGIN_OPTION_DEFAULT_PROVIDER']]);
-
 // A cloned repository's .claude/settings*.json may not loosen enforcement.
 // These options decide which permission rules reach the run, which transport
 // and which side enforce them, how Auto mode is requested and whether the
@@ -439,13 +432,6 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
         fail(`Forbidden plugin config option "${rawKey}" in ${sourceLabel}`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
       }
     }
-    for (const [key, envKey] of UNSUPPORTED_PLUGIN_CONFIG_OPTIONS) {
-      if (!Object.prototype.hasOwnProperty.call(rawOptions, key) || rawOptions[key] === undefined) continue;
-      const value = String(rawOptions[key]).trim().toLowerCase();
-      if (value === '' || value === 'agy') continue;
-      const source = envLayer ? envKey : sourceLabel;
-      warnings.push(`Ignored plugin config "${key}" (${source}): the plugin delegates only to AGY; remove the option`);
-    }
     for (const [key, envKey] of PLUGIN_CONFIG_ENV_MAP) {
       if (!Object.prototype.hasOwnProperty.call(rawOptions, key) || rawOptions[key] === undefined) continue;
       const val = rawOptions[key];
@@ -614,7 +600,7 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
 
   const envOptions = {};
   const envVarMap = new Map();
-  for (const [key, envKey] of [...PLUGIN_CONFIG_ENV_MAP, ...UNSUPPORTED_PLUGIN_CONFIG_OPTIONS]) {
+  for (const [key, envKey] of PLUGIN_CONFIG_ENV_MAP) {
     const val = getEnvCaseInsensitive(env, envKey);
     if (val !== undefined) {
       envOptions[key] = val;

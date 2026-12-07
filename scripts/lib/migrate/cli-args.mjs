@@ -120,8 +120,9 @@ Options:
   --gemini-config <dir>            Override ~/.gemini/config (primarily for offline testing)
   --gemini-settings <file>         Override ~/.gemini/antigravity-cli/settings.json (primarily for testing)
   --exclude <name>                 Additional skill/plugin name to exclude (repeatable)
-  --json                           Output full structured JSON report
-  --help                           Show usage
+  --json                           Output full structured JSON report (default when stdout is not a terminal)
+  --human                          Human-readable report (default on a terminal; --json takes precedence)
+  --help, -h                       Show usage
 `;
 
 /**

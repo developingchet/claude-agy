@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a reproducible bug in scripts/agy.mjs, scripts/migrate.mjs, or plugin skills
+description: Report a reproducible bug in scripts/agy.mjs, scripts/migrate.mjs, the Mod, or plugin skills
 title: "[Bug]: "
 labels:
   - bug
@@ -16,10 +16,15 @@ body:
     attributes:
       label: Affected component
       options:
-        - scripts/agy.mjs (run / models / agents / conversations / quota / runs / doctor / kill-pid)
-        - hooks/register.mjs (Mod subagents and /agy-* commands)
+        - scripts/agy.mjs (run / models / agents / conversations / quota / runs / stats / doctor / kill-pid / kill-pids)
+        - Orchestration (task / fanout / review / route)
+        - Context MCP server (scripts/context-mcp.mjs, task --context-mcp)
+        - Client enforcement (--enforce client, permission questions)
+        - Containment (--contain bwrap)
+        - Budgets (--max-tokens / --max-cost / --min-quota / --budget-*)
+        - hooks/register.mjs (Mod subagents, /agy-* commands and the AGY run pane)
         - scripts/lib/*.mjs (ACP, diff review, permissions, schema validation, journal)
-        - scripts/migrate.mjs (migration / status / restore / rollback)
+        - scripts/migrate.mjs (migration / status / sync / restore / rollback)
         - skills/delegate or skills/migrate
         - .claude-plugin/plugin.json or userConfig
         - Documentation

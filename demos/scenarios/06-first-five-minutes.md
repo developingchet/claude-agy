@@ -32,11 +32,13 @@ Have AGY review checkout.mjs as a read-only subagent. What goes wrong with a 25%
 
 ## Beats
 
+The times below pace a full take. The published GIF is a 23-second narrated excerpt of it, so its own timing is shorter.
+
 | Time | Screen |
 | --- | --- |
 | 0–8s | The local marketplace install succeeds |
 | 8–15s | A new session opens in the fixture |
-| 15–25s | `/agy-doctor` returns `"ok": true` and `"status": "SUCCESS"` |
+| 15–25s | `/agy-doctor` prints `AGY doctor: OK (exit 0)` |
 | 25–40s | The review prompt is entered; `agy:reviewer` returns the coupon finding |
 | 40–48s | `/agy-runs` shows one successful run |
 | 48–50s | End caption: “install, doctor, first review” |

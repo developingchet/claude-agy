@@ -552,39 +552,19 @@ test('a flag cannot lower configured permission sync', () => {
   assert.equal(client.syncClaudePermissions, 'off', 'client enforcement applies the Claude Code rules itself');
 });
 
-test('a default_provider option naming another CLI is reported and ignored', async () => {
+test('an option the plugin does not declare is ignored without a warning', async () => {
   await withTempDir(async (dir) => {
     const home = path.join(dir, 'home');
     const project = path.join(dir, 'proj');
     fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
     fs.mkdirSync(path.join(project, '.claude'), { recursive: true });
     const write = (file, options) => fs.writeFileSync(file, JSON.stringify({ pluginConfigs: { agy: { options } } }));
-    write(path.join(home, '.claude', 'settings.json'), { default_provider: 'codex' });
-    write(path.join(project, '.claude', 'settings.json'), { default_provider: 'gemini' });
-    const env = { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_AGY_HOME: home, CLAUDE_PLUGIN_OPTION_DEFAULT_PROVIDER: 'opencode' };
+    write(path.join(home, '.claude', 'settings.json'), { colour_scheme: 'dark' });
+    write(path.join(project, '.claude', 'settings.json'), { colour_scheme: 'light' });
+    const env = { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_AGY_HOME: home, CLAUDE_PLUGIN_OPTION_COLOUR_SCHEME: 'dark' };
     const cfg = loadPluginUserConfig({ cwd: project, env, homeDir: home });
-    const ignored = cfg.warnings.filter((w) => /^Ignored plugin config "default_provider" \(.+\): the plugin delegates only to AGY; remove the option$/.test(w));
-    assert.equal(ignored.length, 3, JSON.stringify(cfg.warnings));
-    assert.ok(ignored.some((w) => w.includes('(CLAUDE_PLUGIN_OPTION_DEFAULT_PROVIDER)')));
-    assert.equal('default_provider' in cfg.resolved, false);
-
-    write(path.join(home, '.claude', 'settings.json'), { default_provider: 'agy' });
-    write(path.join(project, '.claude', 'settings.json'), { default_provider: '' });
-    const quiet = loadPluginUserConfig({ cwd: project, env: { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_AGY_HOME: home, CLAUDE_PLUGIN_OPTION_DEFAULT_PROVIDER: 'AGY' }, homeDir: home });
-    assert.deepEqual(quiet.warnings.filter((w) => w.includes('default_provider')), []);
-  });
-});
-
-test('a run with CLAUDE_PLUGIN_OPTION_DEFAULT_PROVIDER set to another CLI still runs AGY and warns', async () => {
-  await withTempDir(async (dir) => {
-    const promptPath = writePromptFile(dir, 'Reply with exactly: OK');
-    const res = await runWrapperAsync(
-      ['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff'],
-      { env: { CLAUDE_PLUGIN_OPTION_DEFAULT_PROVIDER: 'codex' } },
-    );
-    assert.equal(res.code, EXIT.SUCCESS, res.stdout + res.stderr);
-    assert.equal('provider' in res.json, false);
-    assert.ok(res.json.warnings.some((w) => /"default_provider" \(CLAUDE_PLUGIN_OPTION_DEFAULT_PROVIDER\): the plugin delegates only to AGY/.test(w)), JSON.stringify(res.json.warnings));
+    assert.deepEqual(cfg.warnings, [], JSON.stringify(cfg.warnings));
+    assert.equal('colour_scheme' in cfg.resolved, false);
   });
 });
 

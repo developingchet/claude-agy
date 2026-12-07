@@ -21,7 +21,8 @@ The script prints `home`, `gemini_config`, and `gemini_settings`. Keep those val
 ## Commands
 
 ```bash
-node scripts/migrate.mjs --status --human
+node scripts/migrate.mjs --home "$HOME_DIR" --gemini-config "$GEMINI_CONFIG" \
+  --gemini-settings "$GEMINI_SETTINGS" --status --human
 node scripts/migrate.mjs --home "$HOME_DIR" --gemini-config "$GEMINI_CONFIG" \
   --gemini-settings "$GEMINI_SETTINGS" --only skills,commands,rules,claude_md,permissions \
   --apply-permissions deny-ask --human
@@ -38,13 +39,23 @@ node scripts/migrate.mjs --home "$HOME_DIR" --gemini-config "$GEMINI_CONFIG" \
 Verify, then preview and apply rollback:
 
 ```bash
-node scripts/migrate.mjs --status --human
+node scripts/migrate.mjs --home "$HOME_DIR" --gemini-config "$GEMINI_CONFIG" \
+  --gemini-settings "$GEMINI_SETTINGS" --status --human
 find "$GEMINI_CONFIG/plugins/claude-user" -type f
 node scripts/migrate.mjs --home "$HOME_DIR" --gemini-config "$GEMINI_CONFIG" \
   --gemini-settings "$GEMINI_SETTINGS" --uninstall --human
 ```
 
+Copy the rollback `plan_id`, then apply it:
+
+```bash
+node scripts/migrate.mjs --home "$HOME_DIR" --gemini-config "$GEMINI_CONFIG" \
+  --gemini-settings "$GEMINI_SETTINGS" --uninstall --apply --plan-id "$UNINSTALL_PLAN_ID" --human
+```
+
 ## Beats
+
+The times below pace a full take. The published GIF is a 23-second narrated excerpt of it, so its own timing is shorter.
 
 | Time | Screen |
 | --- | --- |

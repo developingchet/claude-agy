@@ -312,3 +312,12 @@ test('migrate 23: --human prints readable text and never JSON', async () => {
     assert.match(human.stdout, /Plan ID|plan_id|To apply after review/);
   });
 });
+
+test('migrate --help lists every output and help option the parser accepts', () => {
+  const res = runMigrateCli(['--help']);
+  assert.equal(res.code, 0, res.stderr);
+  for (const flag of ['--json', '--human', '--help', '-h']) {
+    assert.match(res.stdout, new RegExp(`^  ${flag}(?![\\w-])|, ${flag}(?![\\w-])`, 'm'), `--help lists ${flag}`);
+  }
+  assert.equal(parseCliArgs(['--human']).human, true);
+});

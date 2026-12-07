@@ -1,7 +1,7 @@
 {
   "name": "agy",
   "displayName": "Antigravity (AGY)",
-  "version": "0.0.4",
+  "version": "0.1.0",
   "description": "Delegate scoped Claude Code tasks to Google's official Antigravity CLI (agy) in fail-closed Auto or read-only mode, and migrate compatible configs safely.",
   "author": {
     "name": "developingchet"
@@ -40,7 +40,7 @@
     "default_transport": {
       "type": "string",
       "title": "Default transport",
-      "description": "Default AGY transport when --transport is omitted: stream-json (default) or acp. Warning: acp is Auto-only and incompatible with --read-only, --diff, --isolated, and sync_claude_permissions.",
+      "description": "Default AGY transport when --transport is omitted: stream-json (default) or acp. Warning: acp is Auto-only and incompatible with --read-only, --diff, --isolated, and sync_claude_permissions; the exception is enforcement client, which runs acp in AGY default mode under the Claude Code permission rules.",
       "options": [
         "stream-json",
         "acp"
@@ -85,8 +85,8 @@
     },
     "native_turn_limit": {
       "type": "number",
-      "title": "Native provider-turn budget",
-      "description": "Optional maximum number of native AGY provider turns per Claude session (0-10000). Counts each new or resumed logical turn once; 0 disables the local cap (provider quota is separate).",
+      "title": "Native AGY turn budget",
+      "description": "Optional maximum number of native AGY turns per Claude session (0-10000). Counts each new or resumed logical turn once; 0 disables the local cap (AGY quota is separate).",
       "default": 0
     },
     "sync_claude_permissions": {
