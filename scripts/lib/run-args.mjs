@@ -15,6 +15,7 @@ import {
   validateNonNegInt,
 } from './plugin-config.mjs';
 import { normPath } from './util.mjs';
+import { PROVIDER_IDS, forbiddenFlagProviders } from './providers/forbidden-flags.mjs';
 
 export const READ_ONLY_SETTINGS = JSON.stringify({
   agentMode: '',
@@ -46,7 +47,9 @@ export function parseRunArgs(argv) {
     allowSlashCommands: false, disableSlashCommands: false, noGitDiff: false,
     pretty: false,
     enforce: 'agy', autoRoute: 'flag', answerDir: null, answerTimeout: 120, allowUnsandboxed: false,
+    provider: 'agy',
     explicit: {
+      provider: false,
       model: false,
       effort: false,
       agent: false,
@@ -77,6 +80,10 @@ export function parseRunArgs(argv) {
     };
     const noVal = () => { if (eq !== -1) fail(`Flag ${flag} does not accept a value`); };
     if (flag === '--dangerously-skip-permissions' || flag === '--yolo' || flag === '--settings') fail(`Forbidden flag: ${flag}`);
+    const bypassOwners = forbiddenFlagProviders(flag);
+    if (bypassOwners.length > 0) {
+      fail(`Forbidden flag: ${flag} (bypasses the approvals or sandbox of ${bypassOwners.join(', ')}); the wrapper sets each provider's safety flags itself`);
+    }
     if (flag === '--mode') {
       const m = nextVal();
       if (m !== 'auto') fail(`Forbidden --mode value "${m}"; only native auto or --read-only is allowed`);
@@ -94,6 +101,14 @@ export function parseRunArgs(argv) {
         break;
       }
       case '--prompt-file': opts.promptFile = nextVal(); break;
+      case '--provider': {
+        opts.provider = validateEnumOption(nextVal(), '--provider', new Set(PROVIDER_IDS), {
+          lowerCase: true,
+          hint: `Hint: Expected one of ${PROVIDER_IDS.join(', ')}.`,
+        });
+        opts.explicit.provider = true;
+        break;
+      }
       case '--stdin': noVal(); opts.stdin = true; break;
       case '--cwd': opts.cwd = nextVal(); break;
       case '--add-dir': opts.addDirs.push(nextVal()); break;

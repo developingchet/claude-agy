@@ -29,6 +29,7 @@ import {
   isWslWindowsMount,
 } from './host-env.mjs';
 import { loadPluginUserConfig } from './plugin-config.mjs';
+import { extractProviderFlag, providerDoctorReport } from './providers/commands.mjs';
 import { AGY_STATE_DIR_RE, AUTH_RE, HOST_SANDBOX_RE, isTestIsolation } from './util.mjs';
 
 function auditStdioMcpServers(homeDir) {
@@ -161,7 +162,14 @@ function checkGitAvailability(cwd = process.cwd(), env = process.env) {
 }
 
 export async function cmdDoctor(rest = []) {
-  const { args, pretty } = stripFormatFlags(rest, Boolean(process.stdout.isTTY));
+  const { args: allArgs, pretty } = stripFormatFlags(rest, Boolean(process.stdout.isTTY));
+  const { provider, rest: args } = extractProviderFlag(allArgs);
+  if (provider !== null && provider !== 'agy') {
+    if (args.length > 0) fail(`Unexpected arguments for doctor --provider: ${args.join(' ')}`);
+    const providerReport = providerDoctorReport(provider, { pluginVersion: getPluginMetadata().version });
+    emitJson(providerReport, pretty);
+    return providerReport.exit_code;
+  }
   const support = args.length === 1 && args[0] === '--support';
   if (args.length > 0 && !support) fail(`Unexpected arguments for doctor: ${args.join(' ')}`);
   const cleanEnv = buildCleanEnv();

@@ -6,7 +6,7 @@ import {
 } from './binary.mjs';
 import { DOCTOR_HINT, EXIT, fail } from './cli.mjs';
 import { getModelCatalog } from './cmd-models.mjs';
-import { acquireConversationLock, findLastRun } from './journal.mjs';
+import { acquireConversationLock, listRuns } from './journal.mjs';
 import { parseModelFamilyAlias, reconcileModelAndEffort, resolveModelAlias } from './models.mjs';
 import { loadClaudePermissions } from './permissions.mjs';
 import { collectGitDiffContext } from './review.mjs';
@@ -15,6 +15,13 @@ import { isTestIsolation } from './util.mjs';
 // Fills every run option the command line left unset from the layered plugin
 // configuration.
 export function applyPluginDefaults(opts, pluginCfg, preWarnings) {
+  if (!opts.explicit.provider && pluginCfg.resolved.default_provider) {
+    opts.provider = pluginCfg.resolved.default_provider;
+  }
+  if (opts.provider !== 'agy') {
+    applyNonAgyDefaults(opts, pluginCfg);
+    return;
+  }
   if (!opts.explicit.model && pluginCfg.resolved.default_model) {
     opts.model = pluginCfg.resolved.default_model;
   }
@@ -66,6 +73,66 @@ export function applyPluginDefaults(opts, pluginCfg, preWarnings) {
   }
   if (!opts.explicit.answerTimeout && Number.isInteger(pluginCfg.parsed.permission_answer_timeout)) {
     opts.answerTimeout = pluginCfg.parsed.permission_answer_timeout;
+  }
+}
+
+// default_model, default_effort, default_agent and default_transport name AGY
+// models, agents and transports, so they configure AGY runs only. The policy
+// options still apply, so that a configured permission sync or client
+// enforcement is refused by applyProviderPolicy instead of silently dropped.
+function applyNonAgyDefaults(opts, pluginCfg) {
+  if (!opts.explicit.timeout && pluginCfg.parsed.timeout) opts.timeout = pluginCfg.parsed.timeout;
+  if (!opts.explicit.stallTimeout) opts.stallTimeout = pluginCfg.parsed.stall_timeout;
+  if (!opts.explicit.digestWarnChars) opts.digestWarnChars = pluginCfg.parsed.digest_warn_chars;
+  if (!opts.explicit.redact) opts.redact = pluginCfg.resolved.default_redact;
+  if (!opts.explicit.noJournal) opts.noJournal = !pluginCfg.resolved.default_journal;
+  if (!opts.explicit.syncClaudePermissions) opts.syncClaudePermissions = pluginCfg.resolved.sync_claude_permissions;
+  if (!opts.explicit.enforce) opts.enforce = pluginCfg.resolved.enforcement ?? 'agy';
+}
+
+// Refuses every option a non-AGY provider cannot honour. Options that would
+// tighten a run (permission sync, client enforcement) are refused rather than
+// dropped, whether they came from a flag or from configuration, because
+// running without them would widen what the delegated agent may do.
+export function applyProviderPolicy(opts, adapter, preWarnings) {
+  if (adapter.id === 'agy') return;
+  const name = adapter.displayName;
+  const usage = (/** @type {string} */ msg) => fail(msg, EXIT.USAGE_ERROR, 'USAGE_ERROR');
+  if (!adapter.transports.includes(opts.transport)) {
+    usage(`Provider ${adapter.id} supports only the ${adapter.transports.join(', ')} transport; --transport ${opts.transport} is not available for it.`);
+  }
+  if (opts.syncClaudePermissions !== 'off') {
+    usage(`Provider ${adapter.id} cannot apply synced Claude Code permission rules, and running without them would widen the run. Hint: Set sync_claude_permissions to off for ${name} runs, or use --provider agy.`);
+  }
+  if (opts.enforce === 'client') {
+    if (!opts.readOnly) {
+      usage(`Provider ${adapter.id} cannot run under client enforcement (it needs AGY's ACP permission requests). Hint: Set enforcement to agy for ${name} runs, or use --provider agy.`);
+    }
+    opts.enforce = 'agy';
+  }
+  if (opts.agent && !adapter.features.agent) usage(`Provider ${adapter.id} does not support --agent.`);
+  if (opts.effort && !adapter.features.effort) usage(`Provider ${adapter.id} does not support --effort.`);
+  if (opts.addDirs.length > 0 && !adapter.features.addDir) usage(`Provider ${adapter.id} does not support --add-dir.`);
+  if (opts.allowUrl && !adapter.features.allowUrl) usage(`Provider ${adapter.id} cannot allow URL fetches in read-only mode; drop --allow-url.`);
+  if ((opts.resume || opts.resumeLast) && !adapter.features.resume) usage(`Provider ${adapter.id} does not support resuming a session.`);
+  const mode = opts.readOnly ? 'read-only' : 'workspace-write';
+  const support = adapter.modes[mode];
+  if (!support.supported) {
+    fail(
+      `Provider ${adapter.id} cannot enforce ${mode} mode: ${support.enforcement}. The run was refused rather than started without that protection.`,
+      mode === 'read-only' ? EXIT.USAGE_ERROR : EXIT.AUTO_UNAVAILABLE,
+      mode === 'read-only' ? 'USAGE_ERROR' : 'AUTO_UNAVAILABLE',
+    );
+  }
+  if (opts.allowUnsandboxed) {
+    preWarnings.push('--allow-unsandboxed applies only to AGY client enforcement and was ignored');
+    opts.allowUnsandboxed = false;
+  }
+  if (opts.explicit.autoRoute) preWarnings.push(`--auto-route applies only to AGY and was ignored for ${adapter.id}`);
+  if (opts.answerDir !== null) opts.answerDir = null;
+  if (opts.allowSlashCommands) {
+    preWarnings.push(`--allow-slash-commands applies only to AGY and was ignored for ${adapter.id}`);
+    opts.allowSlashCommands = false;
   }
 }
 
@@ -154,7 +221,15 @@ export function reconcileRequestedEffort(opts, preWarnings) {
 // Returns the provenance label for the envelope, or null when not requested.
 export function resolveResumeLast(opts, cacheDir, absCwd, preWarnings) {
   if (!opts.resumeLast) return null;
-  const lastEntry = cacheDir ? findLastRun(cacheDir, absCwd) : null;
+  const provider = opts.provider ?? 'agy';
+  // A session id only means something to the CLI that created it; entries
+  // written before providers existed are AGY runs.
+  const lastEntry = cacheDir
+    ? listRuns(cacheDir, { cwd: absCwd, limit: Infinity }).find((e) => {
+      const cid = e.conversation_id ?? e.conversationId;
+      return (e.provider ?? 'agy') === provider && typeof cid === 'string' && cid.trim().length > 0;
+    }) ?? null
+    : null;
   const lastId = lastEntry?.conversation_id ?? lastEntry?.conversationId ?? null;
   if (!lastId) {
     fail(

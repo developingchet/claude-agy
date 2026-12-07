@@ -294,6 +294,19 @@ async function runAcpServer() {
           status: allowed ? 'completed' : 'failed',
           rawOutput: allowed ? { output: 'ok', exit_code: 0 } : { error: 'user denied permission' },
         });
+      } else if (step.type === 'mcp') {
+        // A session MCP server tool, named as AGY names it: mcp_<server>_<tool>.
+        // `server: "attached"` stands for the first server given in session/new.
+        const server = step.server === 'attached' ? (acpState.mcpServerNames?.[0] ?? 'none') : step.server;
+        const input = step.path !== undefined ? { path: step.path } : {};
+        const toolCall = { toolCallId, name: `mcp_${server}_${step.tool}`, kind: 'other', title: `${server}/${step.tool}`, args: input, rawInput: input };
+        sessionUpdate(sessionId, { sessionUpdate: 'tool_call', ...toolCall, status: 'in_progress' });
+        const outcome = await askClientPermission(sessionId, toolCall);
+        acpState.permissionDecisions.push(outcome);
+        persist();
+        const allowed = outcome?.optionId === 'allow';
+        outcomes.push(`${step.tool}=${allowed ? 'allowed' : 'denied'}`);
+        sessionUpdate(sessionId, { sessionUpdate: 'tool_call_update', ...toolCall, status: allowed ? 'completed' : 'failed' });
       } else if (step.type === 'unasked_command') {
         const toolCall = { toolCallId, name: 'run_command', kind: 'execute', title: step.command, rawInput: { CommandLine: step.command, ...(step.bypass ? { BypassSandbox: true } : {}) } };
         sessionUpdate(sessionId, { sessionUpdate: 'tool_call', ...toolCall, status: 'in_progress' });
@@ -479,6 +492,7 @@ async function runAcpServer() {
     if (method === 'session/new') {
       sessionCounter += 1;
       acpState.sessionCwd = params.cwd ?? null;
+      acpState.mcpServerNames = Array.isArray(params.mcpServers) ? params.mcpServers.map((s) => s?.name) : null;
       acpState.sessionId = `acp-sess-${sessionCounter}`;
       acpState.sessionIds.push(acpState.sessionId);
       if (scenario === 'acp_empty_modes') {

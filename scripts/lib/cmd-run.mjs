@@ -16,6 +16,9 @@ import {
 import { loadAndValidateJsonSchema, loadPluginUserConfig } from './plugin-config.mjs';
 import { killProcessTree } from './process-tree.mjs';
 import { createProgressTracker, createStreamProgressEmitter } from './progress.mjs';
+import { getProvider } from './providers/index.mjs';
+import { classifyProviderOutcome } from './providers/classify.mjs';
+import { prepareProvider, runProviderTransport } from './providers/run.mjs';
 import { createIsolatedSnapshot } from './review.mjs';
 import { buildAgyArgs, loadPromptText, parseRunArgs } from './run-args.mjs';
 import {
@@ -30,6 +33,7 @@ import {
 import {
   acquireResumeLock,
   applyPluginDefaults,
+  applyProviderPolicy,
   assertAcpTransportPolicy,
   buildDiffPrompt,
   checkAutoPreflight,
@@ -41,6 +45,7 @@ import {
   resolveRequestedModel,
   resolveResumeLast,
 } from './run-preflight.mjs';
+import { externalizeLongSettings } from './settings-file.mjs';
 import { runAgyTurn } from './turn.mjs';
 
 async function runAcpTransport(ctx) {
@@ -108,23 +113,28 @@ async function runAcpTransport(ctx) {
   return run;
 }
 
-function runStreamJsonTransport(ctx) {
+async function runStreamJsonTransport(ctx) {
   const { opts, resolved, execCwd, effectivePrompt, cleanEnv, absCancelFile, absAddDirs, validatedSchema } = ctx;
   const { syncedPerms, progressTracker, streamProgress, journal } = ctx;
-  const agyArgs = buildAgyArgs(opts, execCwd, absAddDirs, validatedSchema, syncedPerms);
-  return runAgyTurn(resolved, agyArgs, effectivePrompt, opts, execCwd, cleanEnv, {
-    cancelFile: absCancelFile,
-    onChildPid: (pid, startedAtMs) => streamProgress?.emitChildPid(pid, startedAtMs),
-    onInit: (cid) => journal.recordInit(cid),
-    onEvent: (ev, stepsSeen) => {
-      progressTracker?.onStreamEvent(ev, stepsSeen);
-      streamProgress?.onStreamEvent(ev, stepsSeen);
-    },
-  });
+  const settings = externalizeLongSettings(buildAgyArgs(opts, execCwd, absAddDirs, validatedSchema, syncedPerms));
+  try {
+    return await runAgyTurn(resolved, settings.args, effectivePrompt, opts, execCwd, cleanEnv, {
+      cancelFile: absCancelFile,
+      onChildPid: (pid, startedAtMs) => streamProgress?.emitChildPid(pid, startedAtMs),
+      onInit: (cid) => journal.recordInit(cid),
+      onEvent: (ev, stepsSeen) => {
+        progressTracker?.onStreamEvent(ev, stepsSeen);
+        streamProgress?.onStreamEvent(ev, stepsSeen);
+      },
+    });
+  } finally {
+    settings.cleanup();
+  }
 }
 
 function progressMeta(opts) {
   return {
+    provider: opts.provider ?? 'agy',
     mode: runModeLabel(opts),
     transport: opts.transport,
     conversationId: opts.resume,
@@ -180,10 +190,16 @@ export async function cmdRun(argv) {
     preWarnings.push(...pluginCfg.warnings);
   }
   applyPluginDefaults(opts, pluginCfg, preWarnings);
-  resolveEnforcement(opts, preWarnings);
-  assertAcpTransportPolicy(opts);
-  const syncedPerms = loadSyncedPermissions(opts, absCwd, homeDir, preWarnings);
-  reconcileRequestedEffort(opts, preWarnings);
+  const adapter = getProvider(opts.provider);
+  const isAgy = adapter.id === 'agy';
+  applyProviderPolicy(opts, adapter, preWarnings);
+  let syncedPerms = null;
+  if (isAgy) {
+    resolveEnforcement(opts, preWarnings);
+    assertAcpTransportPolicy(opts);
+    syncedPerms = loadSyncedPermissions(opts, absCwd, homeDir, preWarnings);
+    reconcileRequestedEffort(opts, preWarnings);
+  }
 
   const promptText = await loadPromptText(opts);
   const cacheDir = resolveCacheDirForIo();
@@ -197,20 +213,29 @@ export async function cmdRun(argv) {
   let streamProgress = null;
 
   try {
-    const resolved = resolveAgyBinary();
-    const cleanEnv = buildCleanEnv();
     const absCancelFile = opts.cancelFile !== null ? validateFilePath(opts.cancelFile, '--cancel-file') : null;
-    const probeCtx = { resolved, cleanEnv, cacheDir, homeDir };
-
-    if (opts.model) resolveRequestedModel(opts, probeCtx, preWarnings);
-    const sandboxNeed = opts.enforce === 'client' ? (opts.allowUnsandboxed ? 'optional' : 'required') : null;
-    const agyVersion = opts.readOnly ? null : checkAutoPreflight(probeCtx, preWarnings, { sandbox: sandboxNeed });
-    const sandbox = sandboxNeed
-      ? { flag: checkSandboxCapability(probeCtx, sandboxNeed, preWarnings), required: sandboxNeed === 'required' }
-      : null;
-    const generatesSettings = opts.readOnly || opts.syncClaudePermissions !== 'off'
-      || (opts.transport !== 'acp' && opts.autoRoute === 'settings');
-    if (generatesSettings) checkSettingsCapability(probeCtx);
+    let resolved = null;
+    let cleanEnv = null;
+    let agyVersion = null;
+    let sandbox = null;
+    let prepared = null;
+    if (isAgy) {
+      resolved = resolveAgyBinary();
+      cleanEnv = buildCleanEnv();
+      const probeCtx = { resolved, cleanEnv, cacheDir, homeDir };
+      if (opts.model) resolveRequestedModel(opts, probeCtx, preWarnings);
+      const sandboxNeed = opts.enforce === 'client' ? (opts.allowUnsandboxed ? 'optional' : 'required') : null;
+      agyVersion = opts.readOnly ? null : checkAutoPreflight(probeCtx, preWarnings, { sandbox: sandboxNeed });
+      sandbox = sandboxNeed
+        ? { flag: checkSandboxCapability(probeCtx, sandboxNeed, preWarnings), required: sandboxNeed === 'required' }
+        : null;
+      const generatesSettings = opts.readOnly || opts.syncClaudePermissions !== 'off'
+        || (opts.transport !== 'acp' && opts.autoRoute === 'settings');
+      if (generatesSettings) checkSettingsCapability(probeCtx);
+    } else {
+      prepared = prepareProvider(adapter, opts, cacheDir);
+      cleanEnv = prepared.cleanEnv;
+    }
 
     const { effectivePrompt, diffSummary } = opts.diff
       ? buildDiffPrompt(opts, absCwd, cleanEnv, promptText, preWarnings)
@@ -237,15 +262,32 @@ export async function cmdRun(argv) {
       opts, resolved, execCwd, effectivePrompt, cleanEnv, absCancelFile, absAddDirs, parsedSchema, validatedSchema,
       syncedPerms, preWarnings, progressTracker, streamProgress, journal, homeDir, sandbox,
     };
-    const run = opts.transport === 'acp'
-      ? await runAcpTransport(turnCtx)
-      : await runStreamJsonTransport(turnCtx);
+    let run;
+    if (!isAgy) {
+      run = await runProviderTransport({
+        adapter, prepared, opts, execCwd, absAddDirs, effectivePrompt, absCancelFile, parsedSchema, preWarnings,
+        hooks: {
+          onChildPid: (pid, startedAtMs) => streamProgress?.emitChildPid(pid, startedAtMs),
+          onInit: (cid) => journal.recordInit(cid),
+          onEvent: (ev, stepsSeen) => {
+            progressTracker?.onStreamEvent(ev, stepsSeen);
+            streamProgress?.onStreamEvent(ev, stepsSeen);
+          },
+        },
+      });
+    } else if (opts.transport === 'acp') {
+      run = await runAcpTransport(turnCtx);
+    } else {
+      run = await runStreamJsonTransport(turnCtx);
+    }
 
     const changedFiles = opts.noGitDiff ? null : collectChangedFiles(isolatedSnap, preGit, absCwd, opts.readOnly);
-    const outcome = applyClientOutcome(
-      classifyOutcome({ ...run, parsedSchema, readOnly: opts.readOnly }),
-      run.clientPolicy ?? null,
-    );
+    const outcome = isAgy
+      ? applyClientOutcome(
+        classifyOutcome({ ...run, parsedSchema, readOnly: opts.readOnly }),
+        run.clientPolicy ?? null,
+      )
+      : classifyProviderOutcome(adapter, run, { parsedSchema, readOnly: opts.readOnly });
     const { output, responseNonce } = prepareRunOutput(run, outcome, opts, preWarnings);
 
     const durationMs = Date.now() - startedAt;
@@ -256,6 +298,8 @@ export async function cmdRun(argv) {
     const envelope = buildRunEnvelope({
       opts, run, outcome, output, changedFiles, responseNonce, modeLabel, finalConvId, finalModel,
       agyVersion, resumedFrom, diffSummary, syncedPerms, absCwd, durationMs,
+      providerVersion: prepared?.version ?? null,
+      providerModeEnforcement: isAgy ? null : adapter.modes[prepared?.mode ?? 'read-only'].enforcement,
     });
 
     journal.recordResult(envelope, { finalConvId, finalModel, modeLabel, durationMs, dispatched: run.dispatched });

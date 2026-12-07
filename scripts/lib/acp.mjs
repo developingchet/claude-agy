@@ -15,8 +15,14 @@ import {
   MAX_STDERR_TAIL_BYTES,
   MAX_STDOUT_BYTES,
 } from './util.mjs';
+import { contextMcpToolName, sessionMcpServers } from './context/mcp-launch.mjs';
 
 const CANCEL_GRACE_MS = 2000;
+
+// Context-server tools that return only what the run was given (the task and
+// the workspace's agent rules); the others read workspace files and are
+// judged as reads under client enforcement.
+const CONTEXT_TOOLS_WITHOUT_FILES = new Set(['get_task_context', 'get_project_rules']);
 const POST_PROMPT_EXIT_GRACE_MS = 500;
 
 function readPluginVersion() {
@@ -213,6 +219,14 @@ export async function runAgyAcpTurn({
   sandbox = null,
 } = {}) {
   const startedAt = Date.now();
+  // The workspace context server the `task` command asked for; a resumed
+  // session keeps the servers it was created with.
+  /** @type {import('./context/mcp-launch.mjs').AcpStdioMcpServer[]} */
+  let attachedMcpServers = [];
+  if (!resumeId) {
+    attachedMcpServers = sessionMcpServers({ cwd, env });
+    if (attachedMcpServers.length === 0 && env !== process.env) attachedMcpServers = sessionMcpServers({ cwd, env: process.env });
+  }
   const targetMode = policyBroker ? 'default' : 'auto';
   const brokerAbort = new AbortController();
   let brokerPending = 0;
@@ -460,6 +474,26 @@ export async function runAgyAcpTurn({
     const toolCall = params?.toolCall && typeof params.toolCall === 'object' ? params.toolCall : {};
     const toolName = String(toolCall.title || toolCall.name || toolCall.kind || params?.tool || 'unknown_tool');
     const options = Array.isArray(params?.options) ? params.options : [];
+    // The run's own context server is read-only and confined to the
+    // workspace, with credential files refused; AGY still asks before each
+    // of its calls. Auto mode allows them once. Client enforcement judges a
+    // file read by the read rules and leaves search and diff to the broker.
+    const contextTool = contextMcpToolName(toolCall, attachedMcpServers);
+    if (contextTool !== null) {
+      const allowOnce = options.find((o) => o && o.kind === 'allow_once');
+      if (!policyBroker || CONTEXT_TOOLS_WITHOUT_FILES.has(contextTool)) {
+        if (allowOnce && !st.policyStopped) {
+          replyPermission(id, allowOnce);
+          return;
+        }
+      } else if (contextTool === 'read_file') {
+        const input = { ...(toolCall.args && typeof toolCall.args === 'object' ? toolCall.args : {}), ...(toolCall.rawInput && typeof toolCall.rawInput === 'object' ? toolCall.rawInput : {}) };
+        const rel = typeof input.path === 'string' ? input.path : '';
+        const asRead = { toolCallId: toolCall.toolCallId, name: 'read_file', kind: 'read', title: toolName, rawInput: { path: rel ? path.resolve(cwd, rel) : cwd } };
+        brokerPermission(id, { ...params, toolCall: asRead }, toolName, options);
+        return;
+      }
+    }
     if (policyBroker) {
       brokerPermission(id, params, toolName, options);
       return;
@@ -790,7 +824,7 @@ export async function runAgyAcpTurn({
     // 2. Open or resume session
     const sessionRes = resumeId
       ? await sendRequest('session/resume', { sessionId: resumeId, cwd })
-      : await sendRequest('session/new', { cwd, mcpServers: [] });
+      : await sendRequest('session/new', { cwd, mcpServers: attachedMcpServers });
 
     sessionId = sessionRes?.sessionId || resumeId || null;
     st.conversationId = sessionId;

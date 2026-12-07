@@ -62,7 +62,39 @@ function isAutoRole(role) {
   return role === 'general' || role === 'worker';
 }
 
-const MODEL_HINT = 'If the request names an AGY model, start the Agent task prompt with "AGY model: <name>" on its own line, followed by the task.';
+const MODEL_HINT = 'If the request names an AGY model, start the Agent task prompt with "AGY model: <name>" on its own line, followed by the task. To run the task on another coding CLI, add a line "AGY provider: <codex|gemini|copilot|opencode>" in the same place.';
+
+// Provider CLIs the wrapper can drive; "agy" is the default.
+const PROVIDER_IDS = ['agy', 'codex', 'gemini', 'copilot', 'opencode'];
+
+// Leading "AGY model:" and "AGY provider:" lines, in either order.
+const TASK_HEADER_RE = /^(?:[ \t]*\r?\n)*[ \t]*AGY (model|provider):[ \t]*([^\r\n]+)(?:\r?\n|$)/i;
+
+function parseTaskHeaders(task) {
+  let rest = String(task ?? '');
+  let model = null;
+  let provider = null;
+  for (let i = 0; i < 2; i += 1) {
+    const m = TASK_HEADER_RE.exec(rest);
+    if (!m) break;
+    const key = m[1].toLowerCase();
+    if ((key === 'model' && model !== null) || (key === 'provider' && provider !== null)) break;
+    if (key === 'model') model = m[2].trim();
+    else provider = m[2].trim().toLowerCase();
+    rest = rest.slice(m[0].length);
+  }
+  return { model, provider, rest };
+}
+
+function normalizeProvider(value) {
+  const id = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return id && PROVIDER_IDS.includes(id) ? id : 'agy';
+}
+
+function runTitle(run) {
+  const role = run.role || 'worker';
+  return run.provider && run.provider !== 'agy' ? `AGY ${role} via ${run.provider}` : `AGY ${role}`;
+}
 
 // Steps whose next(e) already ran, so a later hook error must not run it twice.
 const NEXTED_STEP_EVENTS = new WeakSet();
@@ -92,8 +124,8 @@ const COMMAND_TO_SUBCOMMAND = {
 };
 
 const COMMAND_HELP = {
-  'agy-doctor': 'Usage: /agy-doctor [--support] - run diagnostics or generate shareable support JSON.',
-  'agy-models': 'Usage: /agy-models [--refresh] - list available AGY models.',
+  'agy-doctor': 'Usage: /agy-doctor [--support] [--provider <id>] - run diagnostics or generate shareable support JSON; --provider checks codex, gemini, copilot or opencode.',
+  'agy-models': 'Usage: /agy-models [--refresh] [--provider <id>] - list available AGY models, or the models of codex or opencode.',
   'agy-quota': 'Usage: /agy-quota - check AGY /usage, /credits, and /quota without spending quota.',
   'agy-runs': 'Usage: /agy-runs [--limit N] [--cwd <dir>] [--status <STATE>] - list the AGY run journal.',
   'agy-agents': 'Usage: /agy-agents - list native AGY agents.',
@@ -104,11 +136,31 @@ const COMMAND_HELP = {
 
 const OWNER_ORIGINS = new Set(['composer', 'bridge', 'sdk']);
 
+// AGY's bypass flags and those of the other provider CLIs. The wrapper sets
+// every safety flag itself; none of these is forwarded from a slash command.
 const FORBIDDEN_ARG_FLAGS = new Set([
   '--dangerously-skip-permissions',
   '--yolo',
   '--settings',
   '--mode',
+  '--dangerously-bypass-approvals-and-sandbox',
+  '--full-auto',
+  '--sandbox',
+  '--ask-for-approval',
+  '--config',
+  '--profile',
+  '--approval-mode',
+  '--allowed-tools',
+  '--policy',
+  '--admin-policy',
+  '--allow-all-tools',
+  '--allow-all-paths',
+  '--allow-all-urls',
+  '--allow-all',
+  '--allow-tool',
+  '--available-tools',
+  '--autopilot',
+  '--auto',
 ]);
 
 function joinPath(base, rel) {
@@ -159,6 +211,14 @@ function modelNamesEffort(model) {
   return /(?:^|[-\s])(?:low|medium|high|xhigh|max)$/.test(value) || /\((?:low|medium|high|xhigh|max)\)$/.test(value);
 }
 
+// The configured default model belongs to AGY; another provider runs its own
+// default unless the task names a model.
+function runOptionsFor(pluginOptions, provider, requestedModel) {
+  const base = { ...pluginOptions, provider };
+  if (provider !== 'agy') return { ...base, default_model: requestedModel || '' };
+  return requestedModel ? { ...base, default_model: requestedModel } : base;
+}
+
 function buildRunArgv(scriptPath, activeCwd, cancelPath, role, conversationId, options, answerDir = '') {
   const argv = [
     'node',
@@ -185,12 +245,19 @@ function buildRunArgv(scriptPath, activeCwd, cancelPath, role, conversationId, o
   }
 
   const opts = options && typeof options === 'object' ? options : {};
+  // Model, effort, agent, transport, answer files and the Auto route are AGY
+  // settings; another provider gets only its requested model.
+  const provider = normalizeProvider(opts.provider);
+  const agy = provider === 'agy';
+  if (!agy) {
+    argv.push('--provider', provider);
+  }
 
   const model = typeof opts.default_model === 'string' ? opts.default_model.trim() : '';
   if (model) {
     argv.push('--model', model);
   }
-  const effort = typeof opts.default_effort === 'string' ? opts.default_effort.trim() : '';
+  const effort = agy && typeof opts.default_effort === 'string' ? opts.default_effort.trim() : '';
   if (effort && !modelNamesEffort(model)) {
     argv.push('--effort', effort);
   }
@@ -205,20 +272,20 @@ function buildRunArgv(scriptPath, activeCwd, cancelPath, role, conversationId, o
     argv.push('--transport', 'stream-json');
   } else if (clientEnforced) {
     argv.push('--enforce', 'client');
-  } else if (opts.default_transport === 'acp') {
+  } else if (agy && opts.default_transport === 'acp') {
     argv.push('--transport', wantsSync ? 'stream-json' : 'acp');
   }
-  if (isAutoRole(role) && answerDir) {
+  if (agy && isAutoRole(role) && answerDir) {
     argv.push('--answer-dir', answerDir);
   }
   const answerTimeout = String(opts.permission_answer_timeout ?? '').trim();
   if (clientEnforced && answerTimeout && answerTimeout !== '120') {
     argv.push('--answer-timeout', answerTimeout);
   }
-  if (isAutoRole(role) && !clientEnforced && opts.auto_route === 'settings') {
+  if (agy && isAutoRole(role) && !clientEnforced && opts.auto_route === 'settings') {
     argv.push('--auto-route', 'settings');
   }
-  if (typeof opts.default_agent === 'string' && opts.default_agent.trim()) {
+  if (agy && typeof opts.default_agent === 'string' && opts.default_agent.trim()) {
     argv.push('--agent', opts.default_agent.trim());
   }
   if (wantsSync) {
@@ -617,7 +684,7 @@ function approvalTarget(approval) {
 }
 
 function buildToolUseBadge(run) {
-  const parts = [`AGY ${run.role || 'worker'}`];
+  const parts = [runTitle(run)];
   if (run.mode) parts.push(run.mode);
   if (run.model) parts.push(run.model);
   if (Number.isFinite(run.steps) && run.steps > 0) parts.push(`${run.steps} step${run.steps === 1 ? '' : 's'}`);
@@ -632,25 +699,25 @@ function buildToolUseBadge(run) {
 }
 
 function buildSpinnerMessage(run) {
-  const roleLabel = run.role || 'worker';
+  const title = runTitle(run);
   if (run.pendingApproval) {
-    return `AGY ${roleLabel}: awaiting approval for ${approvalTarget(run.pendingApproval)}`;
+    return `${title}: awaiting approval for ${approvalTarget(run.pendingApproval)}`;
   }
   if (run.activeTool) {
     const stepSuffix = Number.isFinite(run.steps) && run.steps > 0 ? ` (step ${run.steps})` : '';
-    return `AGY ${roleLabel}: ${run.activeTool}${stepSuffix}`;
+    return `${title}: ${run.activeTool}${stepSuffix}`;
   }
   if (run.subagentActive > 0) {
-    return `AGY ${roleLabel}: ${run.subagentActive}/${run.subagentCount} subagent(s)`;
+    return `${title}: ${run.subagentActive}/${run.subagentCount} subagent(s)`;
   }
   if (run.model) {
-    return `AGY ${roleLabel} [${run.model}]`;
+    return `${title} [${run.model}]`;
   }
-  return `AGY ${roleLabel}: working`;
+  return `${title}: working`;
 }
 
 function buildToolResultFooter(run) {
-  const parts = [`AGY ${run.role || 'worker'}`];
+  const parts = [runTitle(run)];
   if (run.status === 'error') {
     parts.push(Number.isInteger(run.exitCode) ? `FAILED (exit ${run.exitCode})` : 'FAILED');
   } else if (run.status === 'aborted') {
@@ -1115,6 +1182,7 @@ function formatTrackedRunLine(run) {
   const id = run.agentId || run.toolUseId || 'unknown';
   const parts = [run.status || 'unknown'];
   if (run.role) parts.push(run.role);
+  if (run.provider && run.provider !== 'agy') parts.push(run.provider);
   if (run.mode) parts.push(run.mode);
   if (run.model) parts.push(run.model);
   if (run.transport) parts.push(run.transport);
@@ -1381,6 +1449,7 @@ export function register(on, options) {
               phase: 'init',
               model: existing?.model || null,
               requestedModel: existing?.requestedModel || null,
+              provider: existing?.provider || null,
               transport: existing?.transport || null,
               mode: isAutoRole(role) ? 'auto' : 'read-only',
               conversationId: existing?.conversationId || null,
@@ -1529,9 +1598,14 @@ export function register(on, options) {
 
     const activeCwd = await resolveActiveCwd($, run);
     const task = await resolvePromptForStep($, run, e.agentId);
-    const modelHeader = /^(?:[ \t]*\r?\n)*[ \t]*AGY model:[ \t]*([^\r\n]+)(?:\r?\n|$)/i.exec(task);
-    const requestedModel = modelHeader ? modelHeader[1].trim() : run.requestedModel;
-    const promptText = modelHeader ? task.slice(modelHeader[0].length) : task;
+    const headers = parseTaskHeaders(task);
+    const requestedModel = headers.model ?? run.requestedModel;
+    const promptText = headers.rest;
+    if (headers.provider !== null && !PROVIDER_IDS.includes(headers.provider)) {
+      const answer = `AGY provider "${headers.provider}" is not supported; use one of ${PROVIDER_IDS.join(', ')}. No provider was launched.`;
+      return yield* deliverReport(e, answer, null);
+    }
+    const provider = normalizeProvider(headers.provider ?? run.provider ?? pluginOptions.default_provider);
     if (!promptText.trim()) {
       const answer = 'AGY subagent received an empty prompt.';
       return yield* deliverReport(e, answer, null);
@@ -1582,7 +1656,7 @@ export function register(on, options) {
       cancelPath,
       run.role,
       run.conversationId,
-      requestedModel ? { ...pluginOptions, default_model: requestedModel } : pluginOptions,
+      runOptionsFor(pluginOptions, provider, requestedModel),
       answerDir,
     );
 
@@ -1595,6 +1669,7 @@ export function register(on, options) {
           ...cur,
           cwd: activeCwd,
           requestedModel: requestedModel || null,
+          provider,
           cancelFile: cancelPath,
           status: 'running',
           phase: 'init',
@@ -1816,12 +1891,11 @@ export function register(on, options) {
       children.push(elements.Text({ dimColor: true, children: 'No tracked AGY runs.' }));
     }
     for (const run of shown) {
-      const role = run.role || 'worker';
       const model = run.model ? ` [${run.model}]` : '';
       const activity = run.activeTool ? ` - ${run.activeTool}` : '';
       children.push(elements.Text({
         bold: true,
-        children: `AGY ${role}${model} - ${run.status || 'starting'}${activity}`,
+        children: `${runTitle(run)}${model} - ${run.status || 'starting'}${activity}`,
       }));
       const lines = Array.isArray(run.transcript) ? run.transcript.slice(-PANE_TRANSCRIPT_LINES) : [];
       for (const line of lines) {

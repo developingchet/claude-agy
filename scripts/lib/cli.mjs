@@ -21,6 +21,7 @@ export class CliError extends Error {
   }
 }
 
+/** @type {(msg: string, code?: number, status?: string) => never} */
 export const fail = (msg, code = EXIT.USAGE_ERROR, status = 'USAGE_ERROR') => { throw new CliError(msg, code, status); };
 export const emitJson = (obj, pretty = false) => {
   process.stdout.write(`${pretty ? JSON.stringify(obj, null, 2) : JSON.stringify(obj)}\n`);

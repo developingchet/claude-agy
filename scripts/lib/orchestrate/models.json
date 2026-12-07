@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "default_provider": "agy",
+  "families": [
+    {
+      "id": "hydrogen",
+      "provider": "agy",
+      "quota_group": "gemini",
+      "cost_tier": 1,
+      "slug": "gemini-4-hydrogen-{effort}",
+      "efforts": ["low", "medium", "high", "xhigh"]
+    },
+    {
+      "id": "carbon",
+      "provider": "agy",
+      "quota_group": "gemini",
+      "cost_tier": 2,
+      "slug": "gemini-4-carbon-{effort}",
+      "efforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "neon",
+      "provider": "agy",
+      "quota_group": "gemini",
+      "cost_tier": 3,
+      "slug": "gemini-4-neon-{effort}",
+      "efforts": ["low", "medium", "high", "xhigh"]
+    },
+    {
+      "id": "sonnet",
+      "provider": "agy",
+      "quota_group": "claude",
+      "cost_tier": 3,
+      "slug": "claude-sonnet-5-5-{effort}",
+      "efforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "opus",
+      "provider": "agy",
+      "quota_group": "claude",
+      "cost_tier": 5,
+      "slug": "claude-opus-5-5-{effort}",
+      "efforts": ["low", "medium", "high"]
+    }
+  ],
+  "task_types": {
+    "review": { "mode": "read-only", "effort": "high", "prefer": ["neon", "sonnet", "opus"] },
+    "research": { "mode": "read-only", "effort": "medium", "allow_url": true, "prefer": ["hydrogen", "carbon", "neon"] },
+    "implement": { "mode": "write", "effort": "medium", "prefer": ["carbon", "neon", "sonnet"] },
+    "refactor": { "mode": "write", "effort": "high", "prefer": ["neon", "sonnet", "carbon"] },
+    "test-fix": { "mode": "write", "effort": "medium", "prefer": ["carbon", "hydrogen", "neon"] },
+    "docs": { "mode": "write", "effort": "low", "prefer": ["hydrogen", "carbon"] }
+  },
+  "quota": {
+    "low_fraction": 0.2,
+    "exhausted_fraction": 0.02,
+    "cache_seconds": 600
+  }
+}

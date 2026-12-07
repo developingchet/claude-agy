@@ -57,15 +57,19 @@ export { cmdDoctor } from './lib/doctor.mjs';
 
 const DIAGNOSTIC_SUBCOMMANDS = new Set(['doctor', 'models', 'quota', 'runs', 'agents']);
 
-const ALL_SUBCOMMANDS = ['run', 'models', 'agents', 'conversations', 'quota', 'runs', 'doctor', 'kill-pid', 'kill-pids'];
+const ALL_SUBCOMMANDS = [
+  'run', 'task', 'fanout', 'review', 'route',
+  'models', 'agents', 'conversations', 'quota', 'runs', 'doctor', 'kill-pid', 'kill-pids',
+];
 
 export function usageText() {
   return [
-    'Usage: node agy.mjs <run|models|agents|conversations|quota|runs|doctor|kill-pid|kill-pids> [options]',
+    'Usage: node agy.mjs <run|task|fanout|review|route|models|agents|conversations|quota|runs|doctor|kill-pid|kill-pids> [options]',
     '  Global flags: --help (-h), --version (-v), --json (with --help/--version), --pretty, --compact',
     '  run --prompt-file <path> | --stdin | --prompt <text> | --diff [base-ref] [options]',
     '    (--prompt-file is preferred for long or untrusted text; --prompt is for short direct terminal invocations)',
-    '    Options: --cwd <dir> --add-dir <dir> --read-only --allow-url --diff [base-ref] --isolated',
+    '    Options: --provider <agy|codex|gemini|copilot|opencode>',
+    '             --cwd <dir> --add-dir <dir> --read-only --allow-url --diff [base-ref] --isolated',
     '             --model <name> --effort <level> --agent <name> --resume <id> --resume-last',
     '             --sync-claude-permissions <off|deny-ask|all>',
     '             --json-schema <json-or-file> --output-file <path> --progress <path>',
@@ -73,12 +77,19 @@ export function usageText() {
     '             --digest-warn-chars <N> --redact --no-redact --nonce-fence --transport <stream-json|acp>',
     '             --timeout <duration> --stall-timeout <sec> --no-git-diff --journal --no-journal',
     '             --allow-slash-commands --disable-slash-commands --pretty --compact',
-    '  models [--refresh]                         List available agy models (24h local cache)',
+    '  task (--prompt-file <path> | --prompt <text>) [--verify <cmd>]... [--retries N] [-- run flags]',
+    '                                             Run with handed-over context, verify, retry, roll back',
+    '  fanout --tasks <tasks.json> [--concurrency N] [--merge-plan] [--keep]',
+    '                                             Run independent tasks in their own git worktrees',
+    '  review --diff <base> [--reviewers <provider:model,...>]',
+    '                                             Read-only review by several reviewers, with agreement report',
+    '  route --task <text> [--json]               Recommend provider, model, effort and mode for a task',
+    '  models [--refresh] [--provider <id>]       List available models (agy: 24h local cache)',
     '  agents                                     List native agy agents',
     '  conversations <list|compact|clean> [args]  Manage agy conversations',
     '  quota                                      Run zero-quota /usage, /credits, and /quota checks',
     '  runs [--cwd <dir>] [--status <S>] [--limit N]  List recent delegation journal entries',
-    '  doctor [--support]                         Run diagnostics or emit shareable support JSON',
+    '  doctor [--support] [--provider <id>]       Run diagnostics or emit shareable support JSON',
     '  kill-pid <pid> [--started-at <ms>]         Internal process-tree cleanup for a spawned agy PID',
     '  kill-pids [--trusted] <pid[@ms]...>        Batch process-tree cleanup for aborted runs',
   ].join('\n');
@@ -87,6 +98,7 @@ export function usageText() {
 const SUBCOMMAND_USAGE = Object.freeze({
   run: [
     'Usage: node agy.mjs run (--prompt-file <path> | --stdin | --prompt <text> | --diff [base-ref]) [options]',
+    '  --provider <id>                      agy (default) | codex | gemini | copilot | opencode',
     '  --cwd <dir>                          Workspace root directory (default: cwd)',
     '  --add-dir <dir>                      Additional directory grant (repeatable)',
     '  --read-only                          Plan mode + request-review write/command gating',
@@ -109,12 +121,50 @@ const SUBCOMMAND_USAGE = Object.freeze({
     '  --no-git-diff --journal --no-journal --allow-slash-commands --disable-slash-commands',
     '  --pretty | --compact                 Pretty-print or compact JSON output',
   ].join('\n'),
-  models: 'Usage: node agy.mjs models [--refresh] [--pretty | --compact]\n  List available agy models (24h fingerprinted local cache).',
+  task: [
+    'Usage: node agy.mjs task (--prompt-file <path> | --prompt <text>) [options] [-- <run flags>]',
+    '  --cwd <dir>                          Workspace (default: cwd)',
+    '  --files <a,b>                        Add these workspace files to the context bundle (repeatable)',
+    '  --diff-files                         Add the files the current git diff touches',
+    '  --with-diff [--diff-base <ref>]      Add the current diff (against HEAD, or <ref>...HEAD)',
+    '  --summary-file <path>                Add a conversation summary written by the caller',
+    '  --budget-chars <N> --no-rules        Bundle size budget; leave out project instruction files',
+    '  --verify <command>                   Check to run after each attempt (repeatable; one program, no shell syntax)',
+    '  --verify-timeout <sec>               Per-check time limit (default 600)',
+    '  --retries <N>                        Resume the conversation with the failures up to N times (0-5, default 1)',
+    '  --rollback-on-fail [--allow-dirty]   Restore the pre-task workspace when the task does not pass',
+    '  --context-mcp                        Attach the read-only workspace context MCP server (ACP)',
+    '  --route auto | --provider <p> --model <m> --effort <e>',
+    '  --review-diff-chars <N> --keep-bundle --dry-run --pretty | --compact',
+  ].join('\n'),
+  fanout: [
+    'Usage: node agy.mjs fanout --tasks <tasks.json> [options] [-- <run flags>]',
+    '  tasks.json: [{"id", "prompt" | "prompt_file", "files"?, "verify"?, "provider"?, "model"?, "effort"?, "retries"?}]',
+    '  --cwd <dir>                          Repository (default: cwd); worktrees start from HEAD',
+    '  --concurrency <N>                    Tasks at a time (1-8, default 2)',
+    '  --retries <N> --route auto --context-mcp',
+    '  --merge-plan                         Report a merge order and conflicts (git merge-tree); never merges',
+    '  --keep                               Keep the worktrees of tasks that passed (failed ones are always kept)',
+  ].join('\n'),
+  review: [
+    'Usage: node agy.mjs review --diff <base> [options] [-- <run flags>]',
+    '  --reviewers <provider:model,...>     One read-only review per reviewer (default: one, default model)',
+    '  --cwd <dir> --focus <text> --max-diff-chars <N> --concurrency <N>',
+  ].join('\n'),
+  route: [
+    'Usage: node agy.mjs route (--task <text> | --task-file <path>) [options]',
+    '  --type <review|research|implement|refactor|test-fix|docs>  Skip classification',
+    '  --read-only --verify <cmd>           Hints for classification',
+    '  --no-quota                           Do not call quota',
+    '  --config <models.json>               Cost table (default scripts/lib/orchestrate/models.json)',
+    '  --json                               JSON envelope (default when stdout is not a terminal)',
+  ].join('\n'),
+  models: 'Usage: node agy.mjs models [--refresh] [--provider <id>] [--pretty | --compact]\n  List available models: agy (24h fingerprinted local cache), codex or opencode.',
   agents: 'Usage: node agy.mjs agents [--pretty | --compact]\n  List native agy agents.',
   conversations: 'Usage: node agy.mjs conversations <list|compact|clean> [args...] [--pretty | --compact]\n  Manage agy conversations.',
   quota: 'Usage: node agy.mjs quota [--pretty | --compact]\n  Run zero-quota /usage, /credits, and /quota checks.',
   runs: 'Usage: node agy.mjs runs [--cwd <dir>] [--status <STATUS>] [--limit <N>] [--pretty | --compact]\n  List recent delegation journal entries.',
-  doctor: 'Usage: node agy.mjs doctor [--support] [--pretty | --compact]\n  Run zero-quota diagnostics & configuration audits.',
+  doctor: 'Usage: node agy.mjs doctor [--support] [--provider <id>] [--pretty | --compact]\n  Run zero-quota diagnostics & configuration audits; --provider checks another provider CLI.',
   'kill-pid': 'Usage: node agy.mjs kill-pid <pid> [--started-at <epoch-ms>] [--pretty | --compact]\n  Terminate a verified agy or node process tree. With --started-at, refuse a PID whose process start time differs from the recorded one (PID reuse).',
   'kill-pids': 'Usage: node agy.mjs kill-pids [--trusted] <pid[@started-at-ms]...> [--pretty | --compact]\n  Batch process-tree cleanup for aborted runs. A PID given as <pid>@<epoch-ms> is skipped as "pid-reused" when its process start time differs from the recorded one.',
 });
@@ -124,6 +174,9 @@ const HELP_VALUE_FLAGS = new Set([
   '--sync-claude-permissions', '--resume', '--conversation', '--progress', '--cancel-file',
   '--digest-warn-chars', '--transport', '--timeout', '--stall-timeout', '--json-schema',
   '--output-file', '--limit', '--status', '--mode', '--settings',
+  '--files', '--diff-base', '--summary-file', '--budget-chars', '--verify', '--verify-timeout', '--retries',
+  '--route', '--provider', '--review-diff-chars', '--tasks', '--concurrency', '--reviewers', '--focus',
+  '--max-diff-chars', '--task', '--task-file', '--type', '--config',
 ]);
 
 function extractSubcommandHelpFlags(rest) {
@@ -220,6 +273,10 @@ export async function main(argv = process.argv.slice(2)) {
     }
 
     if (sub === 'run') return await cmdRun(rest);
+    if (sub === 'task') return await (await import('./lib/orchestrate/task.mjs')).cmdTask(rest);
+    if (sub === 'fanout') return await (await import('./lib/orchestrate/fanout.mjs')).cmdFanout(rest);
+    if (sub === 'review') return await (await import('./lib/orchestrate/second-opinion.mjs')).cmdReview(rest);
+    if (sub === 'route') return await (await import('./lib/orchestrate/router.mjs')).cmdRoute(rest);
     if (sub === 'models') return await cmdModels(rest);
     if (sub === 'agents') return await cmdAgents(rest);
     if (sub === 'conversations') return await cmdConversations(rest);

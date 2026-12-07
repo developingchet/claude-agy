@@ -25,6 +25,19 @@
     "wsl"
   ],
   "userConfig": {
+    "default_provider": {
+      "type": "string",
+      "title": "Default provider CLI",
+      "description": "Coding CLI that runs delegated tasks when neither --provider nor an \"AGY provider:\" line names one: agy (default), codex, gemini, copilot or opencode. Each provider runs in its own read-only or sandboxed write mode, and a mode the CLI cannot enforce is refused. The model, effort, agent and transport defaults below apply to agy only. Project settings cannot change it.",
+      "options": [
+        "agy",
+        "codex",
+        "gemini",
+        "copilot",
+        "opencode"
+      ],
+      "default": "agy"
+    },
     "default_model": {
       "type": "string",
       "title": "Default AGY model",

@@ -68,6 +68,7 @@ export function createProgressTracker(progressPath, meta, env = process.env) {
   const subagents = new Map();
   const state = {
     status: 'running',
+    ...(meta.provider && meta.provider !== 'agy' ? { provider: meta.provider } : {}),
     mode: meta.mode,
     transport: meta.transport,
     conversation_id: meta.conversationId ?? null,
@@ -311,6 +312,7 @@ export function createStreamProgressEmitter(enabled, meta, env = process.env) {
     initEmitted = true;
     emitLine({
       event: 'init',
+      ...(meta.provider && meta.provider !== 'agy' ? { provider: meta.provider } : {}),
       model: model ?? meta.model ?? null,
       conversation_id: conversation_id ?? meta.conversationId ?? null,
       transport: transport ?? meta.transport ?? null,

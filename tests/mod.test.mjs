@@ -1501,3 +1501,45 @@ test('Mod 9. badges show a pending approval; read-only roles and auto_route are 
     assert.match(rendered.props.message, /awaiting approval for run_command: npm run build/);
   });
 });
+
+test('Mod 10. an "AGY provider:" header selects the provider CLI and keeps AGY-only defaults out of its run', async () => {
+  await withTempDir(async (dir) => {
+    const h = createModHarness({
+      cwd: dir,
+      tempDir: dir,
+      options: { default_model: 'neon', default_effort: 'high', default_transport: 'acp', default_agent: 'helper' },
+      extraEnv: { CODEX_BIN: path.join(THIS_DIR, 'fakes', 'fake-codex.mjs'), CLAUDE_AGY_CACHE_DIR: path.join(dir, 'cache') },
+    });
+    const task = 'AGY provider: codex\nAGY model: gpt-5.4-mini\nReview README.md.';
+    await h.dispatch('session.start', { cwd: dir, surface: 'terminal', isInteractive: true }, async (e) => e);
+    await h.dispatch('agent.spawn', { subagentType: 'agy:reviewer', prompt: task, cwd: dir }, async () => ({ agentId: 'codex-agent' }));
+    await h.dispatch('turn.start', { agentId: 'codex-agent', turnId: 'codex-turn', text: task }, async (e) => e);
+    const step = await h.dispatchStream('turn.step', { agentId: 'codex-agent', turnId: 'codex-turn', index: 0, model: 'test' }, async function* () { throw new Error('core'); });
+    const argv = h.processSpawns.at(-1).argv;
+    assert.equal(argv[argv.indexOf('--provider') + 1], 'codex');
+    assert.equal(argv[argv.indexOf('--model') + 1], 'gpt-5.4-mini');
+    assert.ok(argv.includes('--read-only'));
+    assert.equal(argv.includes('--effort'), false);
+    assert.equal(argv.includes('--agent'), false);
+    assert.equal(argv.includes('--answer-dir'), false);
+    assert.equal(h.processSpawns.at(-1).input, 'Review README.md.');
+    assert.match(step.result.answer, /OK/);
+    const runs = (await h.$.state.get({ plugin: 'agy', key: 'runs' })).value;
+    assert.equal(runs['codex-agent'].provider, 'codex');
+
+    const spinnerHook = h.hooks.find((x) => x.eventName === 'ui.render' && x.filter?.component === 'Spinner');
+    await h.$.state.set({ plugin: 'agy', key: 'runs' }, {
+      'p-1': { agentId: 'p-1', role: 'reviewer', provider: 'gemini', status: 'running', toolUseId: 'tu-p-1', steps: 1, activeTool: 'read_file' },
+    });
+    const rendered = await spinnerHook.handler(h.$, { requestId: 'p-1', props: {} }, async (e) => e);
+    assert.match(rendered.props.message, /AGY reviewer via gemini: read_file/);
+
+    const bad = 'AGY provider: claude\nReview.';
+    await h.dispatch('agent.spawn', { subagentType: 'agy:reviewer', prompt: bad, cwd: dir }, async () => ({ agentId: 'bad-agent' }));
+    await h.dispatch('turn.start', { agentId: 'bad-agent', turnId: 'bad-turn', text: bad }, async (e) => e);
+    const launches = h.processSpawns.length;
+    const refused = await h.dispatchStream('turn.step', { agentId: 'bad-agent', turnId: 'bad-turn', index: 0, model: 'test' }, async function* () { throw new Error('core'); });
+    assert.match(refused.result.answer, /not supported/);
+    assert.equal(h.processSpawns.length, launches);
+  });
+});

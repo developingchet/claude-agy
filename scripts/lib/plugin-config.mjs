@@ -4,15 +4,18 @@ import { EXIT, fail } from './cli.mjs';
 import { getEffectiveHomeDir, validateFilePath } from './host-env.mjs';
 import { validateSchemaSupport } from './schema-validate.mjs';
 import { getEnvCaseInsensitive, isTestIsolation, normPath, readJsonSafe } from './util.mjs';
+import { DEFAULT_PROVIDER, PROVIDER_IDS } from './providers/forbidden-flags.mjs';
 
 export const EFFORT_LEVELS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 export const TRANSPORT_LEVELS = new Set(['stream-json', 'acp']);
 export const SYNC_PERMISSIONS_LEVELS = new Set(['off', 'deny-ask', 'all']);
 export const ENFORCEMENT_LEVELS = new Set(['agy', 'client']);
 export const AUTO_ROUTE_LEVELS = new Set(['flag', 'settings']);
+export const PROVIDER_LEVELS = new Set(PROVIDER_IDS);
 export const DEFAULT_ANSWER_TIMEOUT_SECONDS = 120;
 export const MAX_ANSWER_TIMEOUT_SECONDS = 3600;
 const PLUGIN_CONFIG_DEFAULTS = Object.freeze({
+  default_provider: DEFAULT_PROVIDER,
   default_model: '',
   default_effort: '',
   default_transport: 'stream-json',
@@ -28,6 +31,7 @@ const PLUGIN_CONFIG_DEFAULTS = Object.freeze({
   permission_answer_timeout: String(DEFAULT_ANSWER_TIMEOUT_SECONDS),
 });
 const PLUGIN_CONFIG_ENV_MAP = Object.freeze([
+  ['default_provider', 'CLAUDE_PLUGIN_OPTION_DEFAULT_PROVIDER'],
   ['default_model', 'CLAUDE_PLUGIN_OPTION_DEFAULT_MODEL'],
   ['default_effort', 'CLAUDE_PLUGIN_OPTION_DEFAULT_EFFORT'],
   ['default_transport', 'CLAUDE_PLUGIN_OPTION_DEFAULT_TRANSPORT'],
@@ -48,14 +52,20 @@ const FORBIDDEN_PLUGIN_CONFIG_KEYS = new Set([
   'yolo',
   'mode',
   'settings',
+  'full_auto',
+  'approval_mode',
+  'sandbox',
+  'allow_all',
+  'allow_all_tools',
+  'auto_approve',
 ]);
 
 // A cloned repository's .claude/settings*.json may not loosen enforcement.
-// These options decide which permission rules reach AGY, which transport and
-// which side enforce them, and how Auto mode is requested, so only user
-// settings and CLAUDE_PLUGIN_OPTION_* set them.
+// These options decide which CLI runs the task, which permission rules reach
+// it, which transport and which side enforce them, and how Auto mode is
+// requested, so only user settings and CLAUDE_PLUGIN_OPTION_* set them.
 const PROJECT_IGNORED_PLUGIN_CONFIG_KEYS = new Set([
-  'sync_claude_permissions', 'default_transport', 'enforcement', 'auto_route',
+  'default_provider', 'sync_claude_permissions', 'default_transport', 'enforcement', 'auto_route',
 ]);
 
 // Project settings may switch these on (more redaction, a fuller run record)
@@ -67,6 +77,12 @@ const FORBIDDEN_PLUGIN_CONFIG_ENV_KEYS = Object.freeze([
   'CLAUDE_PLUGIN_OPTION_YOLO',
   'CLAUDE_PLUGIN_OPTION_MODE',
   'CLAUDE_PLUGIN_OPTION_SETTINGS',
+  'CLAUDE_PLUGIN_OPTION_FULL_AUTO',
+  'CLAUDE_PLUGIN_OPTION_APPROVAL_MODE',
+  'CLAUDE_PLUGIN_OPTION_SANDBOX',
+  'CLAUDE_PLUGIN_OPTION_ALLOW_ALL',
+  'CLAUDE_PLUGIN_OPTION_ALLOW_ALL_TOOLS',
+  'CLAUDE_PLUGIN_OPTION_AUTO_APPROVE',
 ]);
 export const MAX_TIMEOUT_SECONDS = 86400;
 
@@ -235,7 +251,12 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
         warnings.push(`Ignored plugin config "${key}": false from project settings (${sourceLabel}); project settings can only enable it`);
         continue;
       }
-      if (key === 'default_model') {
+      if (key === 'default_provider') {
+        resolved.default_provider = validateEnumOption(val, label, PROVIDER_LEVELS, {
+          lowerCase: true,
+          hint: `Hint: Expected one of ${PROVIDER_IDS.join(', ')}.`,
+        });
+      } else if (key === 'default_model') {
         resolved.default_model = validateNonFlagString(val, label, { allowEmpty: true });
       } else if (key === 'default_effort') {
         resolved.default_effort = validateEnumOption(val, label, EFFORT_LEVELS, {

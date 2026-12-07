@@ -1,0 +1,151 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+
+import { loadFanoutTasks } from '../scripts/lib/orchestrate/fanout.mjs';
+import { captureRepoGuard } from '../scripts/lib/orchestrate/git-ops.mjs';
+import { computeMergePlan } from '../scripts/lib/orchestrate/merge-plan.mjs';
+import { initGitRepo, makeTempDir, removeTempDir, runGit, runWrapperAsync } from './helpers/agy-harness.mjs';
+
+async function withFanoutRepo(fn) {
+  const dir = makeTempDir('claude-agy-fanout-');
+  try {
+    const repo = path.join(dir, 'repo');
+    fs.mkdirSync(repo);
+    initGitRepo(repo, { 'a.txt': 'line 1\nline 2\n', 'AGENTS.md': 'Be careful.\n' });
+    const cache = path.join(dir, 'cache');
+    return await fn({ dir, repo, cache });
+  } finally {
+    removeTempDir(dir);
+  }
+}
+
+function writeTasks(dir, tasks) {
+  const file = path.join(dir, 'tasks.json');
+  fs.writeFileSync(file, JSON.stringify(tasks));
+  return file;
+}
+
+test('fanout runs each task in its own worktree and commits it to its own branch', async () => {
+  await withFanoutRepo(async ({ dir, repo, cache }) => {
+    fs.writeFileSync(path.join(dir, 'two.md'), 'Second task from a file.');
+    const tasks = writeTasks(dir, [
+      { id: 'one', prompt: 'First task', verify: ['git --version'] },
+      { id: 'two', prompt_file: 'two.md', model: 'gemini-4-hydrogen-low' },
+    ]);
+    const res = await runWrapperAsync(['fanout', '--tasks', tasks, '--cwd', repo, '--merge-plan', '--compact'], {
+      env: {
+        CLAUDE_AGY_CACHE_DIR: cache,
+        FAKE_AGY_MUTATE_JSON: JSON.stringify([{ op: 'write', path: 'added.txt', content: 'from the agent\n' }]),
+      },
+      timeoutMs: 180000,
+    });
+    assert.equal(res.code, 0, res.stdout + res.stderr);
+    const env = res.json;
+    assert.equal(env.status, 'SUCCESS');
+    assert.match(env.run_id, /^\d{14}-[0-9a-f]{6}$/);
+    const head = runGit(repo, ['rev-parse', 'HEAD']).trim();
+    assert.equal(env.base, head);
+    for (const t of env.tasks) {
+      assert.equal(t.ok, true, JSON.stringify(t));
+      assert.equal(t.branch, `agy/fanout/${env.run_id}/${t.id}`);
+      assert.match(t.commit, /^[0-9a-f]{40}$/);
+      assert.deepEqual(t.changed_files, { added: ['added.txt'], modified: [], deleted: [] });
+      assert.equal(t.worktree, null);
+      assert.equal(runGit(repo, ['show', `${t.branch}:added.txt`]), 'from the agent\n');
+    }
+    assert.deepEqual(env.tasks.find((t) => t.id === 'one').verification, [{ command: 'git --version', ok: true, exit_code: 0 }]);
+    assert.equal(runGit(repo, ['rev-parse', 'HEAD']).trim(), head, 'nothing was merged');
+    assert.ok(!fs.existsSync(path.join(repo, 'added.txt')));
+    assert.equal(runGit(repo, ['worktree', 'list', '--porcelain']).match(/^worktree /gm).length, 1);
+    assert.deepEqual(env.merge_plan.order, ['one', 'two']);
+    assert.equal(env.merge_plan.steps[0].merges_cleanly, true);
+    assert.equal(env.review_request.branches.length, 2);
+  });
+});
+
+test('fanout keeps the worktree of a failed task and with --keep', async () => {
+  await withFanoutRepo(async ({ dir, repo, cache }) => {
+    const fail = path.join(dir, 'fail.mjs');
+    fs.writeFileSync(fail, 'process.exit(1);\n');
+    const tasks = writeTasks(dir, [
+      { id: 'bad', prompt: 'Will fail', verify: [`node '${fail.replace(/\\/g, '/')}'`], retries: 0 },
+      { id: 'good', prompt: 'Will pass' },
+    ]);
+    const res = await runWrapperAsync(['fanout', '--tasks', tasks, '--cwd', repo, '--concurrency', '1', '--keep', '--compact'], {
+      env: { CLAUDE_AGY_CACHE_DIR: cache, FAKE_AGY_MUTATE_JSON: JSON.stringify([{ op: 'append', path: 'a.txt', content: 'more\n' }]) },
+      timeoutMs: 180000,
+    });
+    assert.equal(res.code, 2, res.stdout + res.stderr);
+    assert.equal(res.json.status, 'PARTIAL');
+    const bad = res.json.tasks.find((t) => t.id === 'bad');
+    const good = res.json.tasks.find((t) => t.id === 'good');
+    assert.equal(bad.status, 'VERIFY_FAILED');
+    assert.ok(fs.existsSync(bad.worktree));
+    assert.ok(fs.existsSync(good.worktree));
+    assert.ok(good.worktree.startsWith(path.join(cache, 'fanout', res.json.run_id)));
+  });
+});
+
+test('the merge plan reports pairwise conflicts and skips a conflicting step', async () => {
+  await withFanoutRepo(async ({ repo }) => {
+    const base = runGit(repo, ['rev-parse', 'HEAD']).trim();
+    const branch = (name, file, content) => {
+      runGit(repo, ['checkout', '-q', '-b', name, base]);
+      fs.writeFileSync(path.join(repo, file), content);
+      runGit(repo, ['add', '-A']);
+      runGit(repo, ['commit', '-qm', name]);
+    };
+    branch('b-one', 'a.txt', 'one\nline 2\n');
+    branch('b-two', 'a.txt', 'two\nline 2\n');
+    branch('b-three', 'c.txt', 'three\n');
+    runGit(repo, ['checkout', '-q', base]);
+    const before = runGit(repo, ['for-each-ref']);
+    const plan = computeMergePlan(repo, base, [
+      { id: 'one', ref: 'b-one', changed: 1 },
+      { id: 'two', ref: 'b-two', changed: 1 },
+      { id: 'three', ref: 'b-three', changed: 1 },
+    ], { repo: captureRepoGuard(repo) });
+    assert.deepEqual(plan.order, ['one', 'three', 'two']);
+    assert.deepEqual(plan.pairwise_conflicts, [{ a: 'one', b: 'two', conflicts: ['a.txt'] }]);
+    assert.deepEqual(plan.steps.map((s) => [s.id, s.merges_cleanly]), [['one', true], ['three', true], ['two', false]]);
+    assert.deepEqual(plan.steps[2].conflicts, ['a.txt']);
+    assert.equal(plan.all_merge_cleanly, false);
+    assert.deepEqual(plan.suggested_commands, ['git merge --no-ff b-one', 'git merge --no-ff b-three']);
+    assert.equal(runGit(repo, ['for-each-ref']), before, 'no ref changed');
+  });
+});
+
+test('the tasks file is validated before any worktree is made', () => {
+  const dir = makeTempDir('claude-agy-fanout-tasks-');
+  try {
+    const bad = (tasks, pattern) => assert.throws(() => loadFanoutTasks(writeTasks(dir, tasks)), pattern);
+    bad([], /non-empty array/);
+    bad([{ id: 'a', prompt: 'x' }, { id: 'A', prompt: 'y' }], /duplicate task id/);
+    bad([{ id: '../escape', prompt: 'x' }], /id must match/);
+    bad([{ id: 'a', prompt: 'x', prompt_file: 'p.md' }], /exactly one of prompt and prompt_file/);
+    bad([{ id: 'a', prompt: 'x', verify: ['npm test && rm -rf /'] }], /Refused --verify/);
+    bad([{ id: 'a', prompt: 'x', retries: 9 }], /retries/);
+    bad(Array.from({ length: 17 }, (_, i) => ({ id: `t${i}`, prompt: 'x' })), /more than 16/);
+    const ok = loadFanoutTasks(writeTasks(dir, { tasks: [{ id: 'a', prompt_file: 'p.md', files: ['x.js'] }] }));
+    assert.equal(ok.tasks[0].promptFile, path.join(dir, 'p.md'));
+    assert.deepEqual(ok.tasks[0].files, ['x.js']);
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+test('fanout refuses a directory outside git', async () => {
+  const dir = makeTempDir('claude-agy-fanout-nogit-');
+  try {
+    const tasks = writeTasks(dir, [{ id: 'a', prompt: 'x' }]);
+    const plain = path.join(dir, 'plain');
+    fs.mkdirSync(plain);
+    const res = await runWrapperAsync(['fanout', '--tasks', tasks, '--cwd', plain, '--compact'], { timeoutMs: 30000 });
+    assert.equal(res.code, 1);
+    assert.match(res.json.error, /git repository/);
+  } finally {
+    removeTempDir(dir);
+  }
+});

@@ -179,7 +179,7 @@ export async function killProcessTree(child, platform = process.platform) {
   }
 }
 
-export const KILL_PID_ALLOWED_NAME_RE = /^(?:agy(?:\.exe)?|node(?:\.exe)?|nodejs)$/i;
+export const KILL_PID_ALLOWED_NAME_RE = /^(?:(?:agy|codex|gemini|copilot|opencode)(?:\.exe)?|node(?:\.exe)?|nodejs)$/i;
 
 export function getProcessImageName(pid, platform = process.platform) {
   if (!Number.isSafeInteger(pid) || pid <= 1) return null;

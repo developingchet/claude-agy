@@ -12,6 +12,8 @@ export interface AgyRunRecord {
   phase: 'init' | 'tool' | 'subagent' | 'done' | 'aborted' | 'orphaned' | 'budget_capped';
   model: string | null;
   requestedModel?: string | null;
+  /** Provider CLI of the run: agy (default), codex, gemini, copilot or opencode. */
+  provider?: string | null;
   transport: string | null;
   mode: string | null;
   conversationId: string | null;

@@ -16,7 +16,7 @@ All PR checks run completely offline with zero network calls and zero paid `agy`
 node scripts/check-syntax.mjs
 node scripts/validate-manifest.mjs
 node scripts/check-docs.mjs
-node --test --test-concurrency=1 tests/agy-*.test.mjs tests/migrate-*.test.mjs tests/policy*.test.mjs tests/mod.test.mjs
+node --test --test-concurrency=1 tests/agy-*.test.mjs tests/migrate-*.test.mjs tests/policy*.test.mjs tests/providers-*.test.mjs tests/orchestrate-*.test.mjs tests/context-*.test.mjs tests/mod.test.mjs
 ```
 
 `npm run check` and `npm test` run the same checks without installing anything.
