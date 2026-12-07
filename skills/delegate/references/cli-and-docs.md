@@ -106,7 +106,7 @@ These start `node agy.mjs run` as child processes, so every `run` rule applies. 
   - The envelope holds `reviewers[{id, ok, status, finding_count, findings, error}]`, `agreements`, `single_reviewer` and `severity_conflicts`.
   - `NO_CHANGES` when the diff is empty. Exit `2` when a reviewer fails. With a shared budget, reviewers it cannot fund are `NOT_STARTED`; the review exits `18` (`BUDGET_EXCEEDED`) only when no reviewer answered.
 - **`route`** `--task <text> | --task-file <file> [--type <type>] [--read-only] [--verify] [--no-quota] [--config <models.json>] [--json]`.
-  - Returns `{ task_type, provider, family, model, effort, mode, cost_tier, quota_state, quota, alternatives, run_args, reasons }`.
+  - Returns `{ task_type, provider, family, model, effort, mode, cost_tier, quota_state, quota, alternatives, run_args, reasons }`. `cost_tier` ranks the family by its list price for a million input plus a million output tokens (1 is cheapest; families at the same price share a tier, and an unpriced family ranks last); it is derived from the prices in `models.json`, never set by hand.
   - Exit `10` when every preferred family is exhausted.
 - **Context MCP server** (`scripts/context-mcp.mjs --workspace <dir> [--task-context <file> --task-context-sha256 <hex>]`): newline-delimited JSON-RPC over stdio.
   - Speaks MCP `2026-07-28` (per-request `_meta`, `server/discover`) and the `initialize` handshake of `2025-11-25` and earlier.

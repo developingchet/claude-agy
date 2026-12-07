@@ -52,6 +52,7 @@ const TIE_ORDER = ['test-fix', 'review', 'refactor', 'docs', 'research', 'implem
 /**
  * @typedef {{input: number, output: number, thinking?: number, cache_read?: number}} FamilyPrice USD per million tokens
  * @typedef {{id: string, provider: string, quota_group: string, cost_tier: number, slug: string, efforts: string[], price_usd_per_mtok?: FamilyPrice}} Family
+ * `cost_tier` is derived from the price when the load runs; it is never read from the file.
  * @typedef {{mode: 'read-only'|'write', effort: string, allow_url?: boolean, prefer: string[]}} TaskTypeRule
  * @typedef {{version: number, default_provider: string, families: Family[], task_types: Record<string, TaskTypeRule>, quota: {low_fraction: number, exhausted_fraction: number, cache_seconds: number, budget_cache_seconds: number}}} RouterConfig
  * @typedef {{source: 'live'|'cache'|'skipped'|'unavailable', groups: Record<string, {name: string, remaining: number}>, error?: string|null}} QuotaInfo
@@ -73,6 +74,22 @@ function checkPrice(f) {
 }
 
 /**
+ * The cheaper of two families is the one with the lower list price for a
+ * million input plus a million output tokens. Tiers are dense ranks from 1,
+ * so families at the same price share a tier; a family without a price
+ * ranks after every priced family.
+ * @param {Family[]} families
+ */
+function assignCostTiers(families) {
+  const blended = (/** @type {Family} */ f) => (f.price_usd_per_mtok ? f.price_usd_per_mtok.input + f.price_usd_per_mtok.output : null);
+  const prices = [...new Set(families.map(blended).filter((v) => v !== null))].sort((a, b) => a - b);
+  for (const f of families) {
+    const price = blended(f);
+    f.cost_tier = price === null ? prices.length + 1 : prices.indexOf(price) + 1;
+  }
+}
+
+/**
  * Load and check the cost table.
  * @param {string} [file]
  * @returns {RouterConfig}
@@ -87,11 +104,11 @@ export function loadRouterConfig(file = ROUTER_CONFIG_FILE) {
     if (!f || typeof f.id !== 'string' || typeof f.slug !== 'string' || !Array.isArray(f.efforts) || f.efforts.length === 0) {
       fail('Each router family needs id, slug and a non-empty efforts list');
     }
-    if (typeof f.cost_tier !== 'number' || f.cost_tier < 0) fail(`Router family ${f.id} needs a numeric cost_tier`);
     if (f.efforts.some((e) => !EFFORT_ORDER.includes(e))) fail(`Router family ${f.id} lists an unknown effort`);
     if (f.price_usd_per_mtok !== undefined) checkPrice(f);
     ids.add(f.id);
   }
+  assignCostTiers(cfg.families);
   if (!cfg.task_types || typeof cfg.task_types !== 'object') fail('Router config needs "task_types"');
   for (const type of TASK_TYPES) {
     const rule = cfg.task_types[type];

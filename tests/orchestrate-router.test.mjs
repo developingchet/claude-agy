@@ -6,6 +6,7 @@ import test from 'node:test';
 import {
   classifyTask,
   decideRoute,
+  ROUTER_CONFIG_FILE,
   loadRouterConfig,
   parseQuotaGroups,
 } from '../scripts/lib/orchestrate/router.mjs';
@@ -137,6 +138,31 @@ test('task --route auto applies the routed model unless one is given', async () 
     assert.equal(eargs.filter((a) => a === '--model').length, 1);
     assert.equal(eargs[eargs.indexOf('--model') + 1], 'gemini-4-hydrogen-low');
     for (const r of [routed, explicit]) fs.rmSync(path.dirname(r.json.bundle.prompt_file), { recursive: true, force: true });
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+test('cost tiers follow list prices, so hydrogen is cheaper than neon and neon cheaper than carbon', () => {
+  const config = loadRouterConfig();
+  const tier = Object.fromEntries(config.families.map((f) => [f.id, f.cost_tier]));
+  assert.ok(tier.hydrogen < tier.neon, JSON.stringify(tier));
+  assert.ok(tier.neon < tier.carbon, JSON.stringify(tier));
+  assert.ok(tier.sonnet < tier.opus, JSON.stringify(tier));
+});
+
+test('a cost tier written in the table is ignored, and a family without a price ranks after every priced one', () => {
+  const dir = makeTempDir();
+  try {
+    const shipped = JSON.parse(fs.readFileSync(ROUTER_CONFIG_FILE, 'utf8'));
+    const families = shipped.families.map((f) => (f.id === 'carbon' ? { ...f, cost_tier: 0 } : f));
+    families.push({ id: 'unpriced', provider: 'agy', quota_group: 'gemini', slug: 'unpriced-{effort}', efforts: ['low'] });
+    const file = path.join(dir, 'models.json');
+    fs.writeFileSync(file, JSON.stringify({ ...shipped, families }));
+    const tier = Object.fromEntries(loadRouterConfig(file).families.map((f) => [f.id, f.cost_tier]));
+    assert.ok(tier.carbon > tier.hydrogen, JSON.stringify(tier));
+    assert.equal(tier.unpriced, Math.max(...Object.values(tier)));
+    assert.ok(tier.unpriced > tier.carbon && tier.unpriced > tier.opus, JSON.stringify(tier));
   } finally {
     removeTempDir(dir);
   }
