@@ -18,6 +18,7 @@ const DRAIN_AFTER_EXIT_MS = 500;
  * @property {(pid: number, startedAtMs: number) => void} [onChildPid]
  * @property {(conversationId: string) => void} [onInit]
  * @property {(ev: Record<string, unknown>, stepsSeen: number) => void} [onEvent]
+ * @property {import('../budget/usage.mjs').BudgetMeter | null} [budget]  Token budget; passing a limit stops the tree.
  */
 
 /**
@@ -37,6 +38,7 @@ const DRAIN_AFTER_EXIT_MS = 500;
  * @property {boolean} timedOut
  * @property {'stall' | 'wall' | null} timeoutKind
  * @property {boolean} stdoutCapped
+ * @property {boolean} budgetStopped  The run passed a token or cost budget and was stopped.
  * @property {boolean} dispatched
  * @property {boolean} promptDispatched
  * @property {number | null} childExitCode
@@ -51,8 +53,8 @@ const DRAIN_AFTER_EXIT_MS = 500;
 /**
  * Runs one headless turn of a provider CLI and folds its event stream into
  * the state the shared classifier and envelope read. Every stop (cancel file,
- * signal, stall or wall timeout, stdout cap, a write tool in a read-only run)
- * kills the whole process tree.
+ * signal, stall or wall timeout, stdout cap, a write tool in a read-only run,
+ * a passed token or cost budget) kills the whole process tree.
  *
  * @param {object} input
  * @param {import('./interface.mjs').ProviderAdapter} input.adapter
@@ -73,7 +75,7 @@ export function runProviderTurn({ adapter, resolved, invocation, cwd, env, opts,
       provider: adapter.id,
       conversationId: null, model: null, stepsSeen: 0, toolActionsSeen: 0, result: null,
       streamErrors: [], readOnlyViolation: null, resumeMismatch: null, guardTripped: null, loginPrompt: null,
-      canceled: false, timedOut: false, timeoutKind: null, stdoutCapped: false,
+      canceled: false, timedOut: false, timeoutKind: null, stdoutCapped: false, budgetStopped: false,
       dispatched: false, promptDispatched: false,
       childExitCode: null, childSignal: null, spawnError: null,
       stderr: '', nonJsonStdout: '', warnings: [], agyError: null,
@@ -189,6 +191,13 @@ export function runProviderTurn({ adapter, resolved, invocation, cwd, env, opts,
 
     /** @param {import('./interface.mjs').StreamEvent} ev */
     const forward = (ev) => {
+      if (ev.kind === 'usage') {
+        if (hooks.budget?.observeDelta(ev.usage) && !st.budgetStopped) {
+          st.budgetStopped = true;
+          void triggerKill();
+        }
+        return;
+      }
       if (ev.kind === 'init') {
         // A CLI that cannot find the session to resume may start a new one
         // instead; that run is stopped before the task can act.

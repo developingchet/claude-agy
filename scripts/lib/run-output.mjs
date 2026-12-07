@@ -3,7 +3,7 @@ import { EXIT } from './cli.mjs';
 import { makeEnvelope, redactAuthUrl, redactValueDeep } from './envelope.mjs';
 import { diffGitSnapshots, snapshotGitWorkspace } from './git-snapshot.mjs';
 import { isWsl, isWslWindowsMount } from './host-env.mjs';
-import { appendRunEntry, atomicWriteFile, updateRunEntry } from './journal.mjs';
+import { appendRunEntry, atomicWriteFile, journalResultFields, updateRunEntry } from './journal.mjs';
 import { extractAvailableModels } from './models.mjs';
 import { redactSecrets, wrapWithNonce } from './review.mjs';
 
@@ -48,6 +48,7 @@ export function createRunJournal(journalCacheDir, runId, absCwd, opts) {
           exit_code: envelope.exit_code,
           duration_ms: durationMs,
           ...(journalError !== null ? { error: journalError } : {}),
+          ...journalResultFields(envelope),
         });
       } else if (finalConvId || dispatched) {
         appendRunEntry(journalCacheDir, {
@@ -62,6 +63,7 @@ export function createRunJournal(journalCacheDir, runId, absCwd, opts) {
           exit_code: envelope.exit_code,
           duration_ms: durationMs,
           ...(journalError !== null ? { error: journalError } : {}),
+          ...journalResultFields(envelope),
         });
       }
     } catch {}
@@ -234,6 +236,7 @@ export function buildRunEnvelope(ctx) {
     denied_actions: output.deniedActions,
     finished_reason: run.result?.finished_reason ?? null,
     usage: run.result?.usage ?? null,
+    ...(ctx.budget ? { budget: ctx.budget } : {}),
     duration_ms: durationMs,
     dispatched: Boolean(run.dispatched),
     prompt_dispatched: Boolean(run.promptDispatched),

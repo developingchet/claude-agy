@@ -12,7 +12,7 @@ metadata:
 
 Use when the current task calls for AGY or Gemini delegation or diagnostics. A natural-language request from the user or a coordinating Claude agent is sufficient.
 
-Read [references/cli-and-docs.md](references/cli-and-docs.md) for all 25+ flags, the 13-code exit table, envelope schema, Mod internals, ACP details, and official doc links.
+Read [references/cli-and-docs.md](references/cli-and-docs.md) for all 25+ flags, the 14-code exit table, envelope schema, Mod internals, ACP details, and official doc links.
 
 Official docs: [Antigravity](https://antigravity.google/docs), [Claude Code plugins](https://code.claude.com/docs/en/plugins/overview), and the [Agent Skills specification](https://agentskills.io/specification).
 
@@ -32,6 +32,7 @@ Official docs: [Antigravity](https://antigravity.google/docs), [Claude Code plug
 - **Options:** `--cwd`, `--add-dir`, `--model`, `--effort <low|medium|high|xhigh|max>`, `--agent`, `--sync-claude-permissions <off|deny-ask|all>`, `--json-schema`, `--redact`/`--no-redact`, `--nonce-fence`, `--timeout`, `--stall-timeout`.
 - **Transport & resume:** `--transport <stream-json|acp>` (`acp` is Auto-only; refuses `--read-only`, `--isolated`, `--diff`, and permission sync). `--enforce client` runs ACP under the Claude Code rules instead, with commands in AGY's terminal sandbox (exit `15` with `policy_violations` when a write is refused, `17` without a sandbox unless `--allow-unsandboxed`); `--auto-route settings` requests stream-json Auto through `--settings`. Reserve `--resume <id>`/`--resume-last` for timeouts or coupled state.
 - **Native turn budget:** The optional `userConfig.native_turn_limit` caps provider turns per Claude session. Each new or resumed `(agentId, turnId)` counts once; replayed steps and concurrent reservation retries do not double-count. A cap response reports local `used/limit` and `provider: not_launched`; this local budget is independent of provider quota.
+- **Run budgets:** `--max-tokens <N>` and `--max-cost <usd>` stop the run once reported usage passes the limit (best-effort: the last step overshoots; cost needs a priced model in `models.json`); `--min-quota <percent>` refuses to start below the cached quota, `--require-quota` also when quota is unknown. Codex, Gemini and ACP runs (client enforcement included) refuse token and cost budgets. `task`, `fanout` and `review` share one budget across their children with `--budget-tokens`/`--budget-cost`.
 - **Background:** Use the Agent tool's background option for native subagents. For direct CLI jobs, use the shell tool's background option. Never pass `--background` to the wrapper.
 
 ## 3. Write a Prompt File for Direct CLI Runs
@@ -78,6 +79,7 @@ Parse stdout JSON (`ok`, `status`, `exit_code`, `response`, `structured_output`,
 - **`12` (`TIMEOUT`):** Keep partial `response` / `conversation_id`; offer `--resume <id>` or larger `--timeout`.
 - **`15` (`PERMISSION_DENIED`):** Report `denied_actions`; never bypass—narrow scope or policy.
 - **`17` (`AUTO_UNAVAILABLE`):** Fail closed; suggest `--read-only` or OS/WSL2/`agy` upgrade.
+- **`18` (`BUDGET_EXCEEDED`):** Report `budget.used` against `budget.limits`; do not raise the budget or resume without the user's say.
 - **`130` (`CANCELED`):** Report cancellation cleanly.
 
 See [references/cli-and-docs.md](references/cli-and-docs.md) for `1`, `2`, `3`, `13`, `14`, `16`.

@@ -7,6 +7,7 @@ import { cmdKillPid, cmdKillPids } from './lib/cmd-kill.mjs';
 import { cmdModels, cmdQuota } from './lib/cmd-models.mjs';
 import { cmdRun } from './lib/cmd-run.mjs';
 import { cmdRuns } from './lib/cmd-runs.mjs';
+import { cmdStats } from './lib/cmd-stats.mjs';
 import { cmdDoctor } from './lib/doctor.mjs';
 import { makeEnvelope } from './lib/envelope.mjs';
 import { realPathSafe } from './lib/util.mjs';
@@ -52,19 +53,20 @@ export { runAgyTurn } from './lib/turn.mjs';
 export { cmdRun } from './lib/cmd-run.mjs';
 export { cmdModels, cmdQuota, parseModelsOutput } from './lib/cmd-models.mjs';
 export { cmdRuns } from './lib/cmd-runs.mjs';
+export { cmdStats } from './lib/cmd-stats.mjs';
 export { cmdAgents, cmdConversations, parseAgentsOutput } from './lib/cmd-agents.mjs';
 export { cmdDoctor } from './lib/doctor.mjs';
 
-const DIAGNOSTIC_SUBCOMMANDS = new Set(['doctor', 'models', 'quota', 'runs', 'agents']);
+const DIAGNOSTIC_SUBCOMMANDS = new Set(['doctor', 'models', 'quota', 'runs', 'stats', 'agents']);
 
 const ALL_SUBCOMMANDS = [
   'run', 'task', 'fanout', 'review', 'route',
-  'models', 'agents', 'conversations', 'quota', 'runs', 'doctor', 'kill-pid', 'kill-pids',
+  'models', 'agents', 'conversations', 'quota', 'runs', 'stats', 'doctor', 'kill-pid', 'kill-pids',
 ];
 
 export function usageText() {
   return [
-    'Usage: node agy.mjs <run|task|fanout|review|route|models|agents|conversations|quota|runs|doctor|kill-pid|kill-pids> [options]',
+    'Usage: node agy.mjs <run|task|fanout|review|route|models|agents|conversations|quota|runs|stats|doctor|kill-pid|kill-pids> [options]',
     '  Global flags: --help (-h), --version (-v), --json (with --help/--version), --pretty, --compact',
     '  run --prompt-file <path> | --stdin | --prompt <text> | --diff [base-ref] [options]',
     '    (--prompt-file is preferred for long or untrusted text; --prompt is for short direct terminal invocations)',
@@ -76,6 +78,7 @@ export function usageText() {
     '             --stream-progress --cancel-file <path>',
     '             --digest-warn-chars <N> --redact --no-redact --nonce-fence --transport <stream-json|acp>',
     '             --timeout <duration> --stall-timeout <sec> --no-git-diff --journal --no-journal',
+    '             --max-tokens <N> --max-cost <usd> --min-quota <percent> --require-quota',
     '             --allow-slash-commands --disable-slash-commands --pretty --compact',
     '  task (--prompt-file <path> | --prompt <text>) [--verify <cmd>]... [--retries N] [-- run flags]',
     '                                             Run with handed-over context, verify, retry, roll back',
@@ -89,6 +92,8 @@ export function usageText() {
     '  conversations <list|compact|clean> [args]  Manage agy conversations',
     '  quota                                      Run zero-quota /usage, /credits, and /quota checks',
     '  runs [--cwd <dir>] [--status <S>] [--limit N]  List recent delegation journal entries',
+    '  stats [--since <window>] [--cwd <dir>] [--failures N] [--json]',
+    '                                             Summarize the run journal: outcomes, durations, tokens, policy',
     '  doctor [--support] [--provider <id>]       Run diagnostics or emit shareable support JSON',
     '  kill-pid <pid> [--started-at <ms>]         Internal process-tree cleanup for a spawned agy PID',
     '  kill-pids [--trusted] <pid[@ms]...>        Batch process-tree cleanup for aborted runs',
@@ -118,6 +123,9 @@ const SUBCOMMAND_USAGE = Object.freeze({
     '  --nonce-fence                        Wrap response with UUID begin/end markers',
     '  --transport <stream-json|acp>        Select agy transport (stream-json default)',
     '  --timeout <dur> --stall-timeout <s>  Hard wall-clock / stall watchdog limits',
+    '  --max-tokens <N>                     Stop the run once input + output + thinking tokens pass N (exit 18)',
+    '  --max-cost <usd>                     Stop the run once its estimated cost passes <usd> (needs a priced model)',
+    '  --min-quota <percent> [--require-quota]  Refuse to start below this cached quota (unknown quota warns)',
     '  --no-git-diff --journal --no-journal --allow-slash-commands --disable-slash-commands',
     '  --pretty | --compact                 Pretty-print or compact JSON output',
   ].join('\n'),
@@ -135,6 +143,7 @@ const SUBCOMMAND_USAGE = Object.freeze({
     '  --rollback-on-fail [--allow-dirty]   Restore the pre-task workspace when the task does not pass',
     '  --context-mcp                        Attach the read-only workspace context MCP server (ACP)',
     '  --route auto | --provider <p> --model <m> --effort <e>',
+    '  --budget-tokens <N> --budget-cost <usd>  Budget shared by every attempt; none starts once it is spent',
     '  --review-diff-chars <N> --keep-bundle --dry-run --pretty | --compact',
   ].join('\n'),
   fanout: [
@@ -143,6 +152,7 @@ const SUBCOMMAND_USAGE = Object.freeze({
     '  --cwd <dir>                          Repository (default: cwd); worktrees start from HEAD',
     '  --concurrency <N>                    Tasks at a time (1-8, default 2)',
     '  --retries <N> --route auto --context-mcp',
+    '  --budget-tokens <N> --budget-cost <usd>  Budget shared by every task; no task starts once it is spent',
     '  --merge-plan                         Report a merge order and conflicts (git merge-tree); never merges',
     '  --keep                               Keep the worktrees of tasks that passed (failed ones are always kept)',
   ].join('\n'),
@@ -150,6 +160,7 @@ const SUBCOMMAND_USAGE = Object.freeze({
     'Usage: node agy.mjs review --diff <base> [options] [-- <run flags>]',
     '  --reviewers <provider:model,...>     One read-only review per reviewer (default: one, default model)',
     '  --cwd <dir> --focus <text> --max-diff-chars <N> --concurrency <N>',
+    '  --budget-tokens <N> --budget-cost <usd>  Budget shared by every reviewer; none starts once it is spent',
   ].join('\n'),
   route: [
     'Usage: node agy.mjs route (--task <text> | --task-file <path>) [options]',
@@ -164,6 +175,14 @@ const SUBCOMMAND_USAGE = Object.freeze({
   conversations: 'Usage: node agy.mjs conversations <list|compact|clean> [args...] [--pretty | --compact]\n  Manage agy conversations.',
   quota: 'Usage: node agy.mjs quota [--pretty | --compact]\n  Run zero-quota /usage, /credits, and /quota checks.',
   runs: 'Usage: node agy.mjs runs [--cwd <dir>] [--status <STATUS>] [--limit <N>] [--pretty | --compact]\n  List recent delegation journal entries.',
+  stats: [
+    'Usage: node agy.mjs stats [--since <window>] [--cwd <dir>] [--failures <N>] [--json] [--pretty | --compact]',
+    '  Summarize the run journal: counts by status, exit code, provider, model, mode and transport,',
+    '  median and p95 duration, token usage and policy denials where recorded, and the latest failures.',
+    '  --since <window>                     <N>m, <N>h, <N>d or <N>w, or an ISO 8601 date (default: every retained entry)',
+    '  --cwd <dir>                          Only runs in this workspace',
+    '  --failures <N>                       Failures to list (0-50, default 10)',
+  ].join('\n'),
   doctor: 'Usage: node agy.mjs doctor [--support] [--provider <id>] [--pretty | --compact]\n  Run zero-quota diagnostics & configuration audits; --provider checks another provider CLI.',
   'kill-pid': 'Usage: node agy.mjs kill-pid <pid> [--started-at <epoch-ms>] [--pretty | --compact]\n  Terminate a verified agy or node process tree. With --started-at, refuse a PID whose process start time differs from the recorded one (PID reuse).',
   'kill-pids': 'Usage: node agy.mjs kill-pids [--trusted] <pid[@started-at-ms]...> [--pretty | --compact]\n  Batch process-tree cleanup for aborted runs. A PID given as <pid>@<epoch-ms> is skipped as "pid-reused" when its process start time differs from the recorded one.',
@@ -176,7 +195,8 @@ const HELP_VALUE_FLAGS = new Set([
   '--output-file', '--limit', '--status', '--mode', '--settings',
   '--files', '--diff-base', '--summary-file', '--budget-chars', '--verify', '--verify-timeout', '--retries',
   '--route', '--provider', '--review-diff-chars', '--tasks', '--concurrency', '--reviewers', '--focus',
-  '--max-diff-chars', '--task', '--task-file', '--type', '--config',
+  '--max-diff-chars', '--task', '--task-file', '--type', '--config', '--since', '--failures',
+  '--max-tokens', '--max-cost', '--min-quota', '--budget-tokens', '--budget-cost',
 ]);
 
 function extractSubcommandHelpFlags(rest) {
@@ -282,6 +302,7 @@ export async function main(argv = process.argv.slice(2)) {
     if (sub === 'conversations') return await cmdConversations(rest);
     if (sub === 'quota') return await cmdQuota(rest);
     if (sub === 'runs') return await cmdRuns(rest);
+    if (sub === 'stats') return await cmdStats(rest);
     if (sub === 'doctor') return await cmdDoctor(rest);
     if (sub === 'kill-pid') return await cmdKillPid(rest);
     if (sub === 'kill-pids') return await cmdKillPids(rest);
@@ -303,7 +324,8 @@ export async function main(argv = process.argv.slice(2)) {
     if (sub === 'doctor' && argv.includes('--support')) {
       emitJson({ support_report: true, ok: false, status, exit_code: exitCode }, errPretty);
     } else {
-      emitJson(makeEnvelope({ status, exit_code: exitCode, error: err?.message || String(err) }), errPretty);
+      const details = err instanceof CliError && err.details ? err.details : {};
+      emitJson(makeEnvelope({ ...details, status, exit_code: exitCode, error: err?.message || String(err) }), errPretty);
     }
     return exitCode;
   }

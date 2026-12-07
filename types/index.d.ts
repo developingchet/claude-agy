@@ -45,6 +45,48 @@ export interface AgyRunRecord {
   };
   startedAt?: number;
   updatedAt: number;
+  /** When Cancel was pressed in the run pane; the next press force-stops the child. */
+  cancelRequestedAt?: number | null;
+  /** The wrapper's token and cost budget while the run streams. */
+  liveBudget?: AgyBudgetSummary | null;
+  /** What the pane keeps of the finished run's envelope, every list bounded. */
+  detail?: AgyRunDetail | null;
+}
+
+export type AgyScalars = Record<string, string | number | boolean>;
+
+export interface AgyBudgetSummary {
+  limits: AgyScalars | null;
+  used: AgyScalars | null;
+  exceeded: string | null;
+}
+
+export interface AgyRunDetail {
+  status: string | null;
+  error: string | null;
+  usage: Record<string, number> | null;
+  budget: AgyBudgetSummary | null;
+  warnings: string[];
+  moreWarnings: number;
+  deniedActions: string[];
+  moreDeniedActions: number;
+  policyDecisions: { tool: string; target: string; decision: string; source: string; rule: string }[];
+  moreDecisions: number;
+  policyViolations: { tool: string; access: string; target: string; decision: string; reason: string; reverted: boolean }[];
+  moreViolations: number;
+  changedFiles: {
+    added: string[];
+    modified: string[];
+    deleted: string[];
+    total: number;
+    skipped: boolean;
+    error: string | null;
+  } | null;
+  /** Whole hunks of files no policy refused, at most 6000 characters. */
+  diff: string | null;
+  diffFiles: number;
+  diffOmitted: number;
+  diffTruncated: boolean;
 }
 
 export interface AgyRunsState {
@@ -56,6 +98,8 @@ declare module 'claude-code' {
     agy: {
       runs: AgyRunsState;
       pane_hidden?: boolean;
+      /** The run the pane shows in detail; null or absent shows every run. */
+      pane_selected?: string | null;
       native_dispatch_budget?: {
         limit: number;
         keys: string[];

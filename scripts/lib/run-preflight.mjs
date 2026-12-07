@@ -9,6 +9,7 @@ import { getModelCatalog } from './cmd-models.mjs';
 import { acquireConversationLock, listRuns } from './journal.mjs';
 import { parseModelFamilyAlias, reconcileModelAndEffort, resolveModelAlias } from './models.mjs';
 import { loadClaudePermissions } from './permissions.mjs';
+import { tighterBudget } from './plugin-config.mjs';
 import { collectGitDiffContext } from './review.mjs';
 import { isTestIsolation } from './util.mjs';
 
@@ -19,6 +20,7 @@ export function applyPluginDefaults(opts, pluginCfg, preWarnings) {
     opts.provider = pluginCfg.resolved.default_provider;
   }
   applyContainmentDefault(opts, pluginCfg);
+  applyBudgetDefaults(opts, pluginCfg, preWarnings);
   if (opts.provider !== 'agy') {
     applyNonAgyDefaults(opts, pluginCfg);
     return;
@@ -94,6 +96,30 @@ function applyContainmentDefault(opts, pluginCfg) {
   }
 }
 
+// Configured budgets are ceilings (max_tokens, max_cost) and a floor
+// (min_quota) for every provider. A flag can tighten them but not loosen
+// them, so the agent that starts a run cannot raise a budget the user set.
+function applyBudgetDefaults(opts, pluginCfg, preWarnings) {
+  /** @type {Array<[string, string, string, 'min' | 'max']>} */
+  const pairs = [
+    ['maxTokens', 'max_tokens', '--max-tokens', 'min'],
+    ['maxCost', 'max_cost', '--max-cost', 'min'],
+    ['minQuota', 'min_quota', '--min-quota', 'max'],
+  ];
+  for (const [optKey, cfgKey, flag, direction] of pairs) {
+    const configured = pluginCfg.parsed?.[cfgKey] ?? null;
+    const requested = opts[optKey];
+    const effective = tighterBudget(requested, configured, direction);
+    if (requested !== null && configured !== null && effective !== requested) {
+      preWarnings.push(`${flag} ${requested} is looser than the configured ${cfgKey} ${configured}; the configured budget applies`);
+    }
+    opts[optKey] = effective;
+  }
+  if (opts.requireQuota && opts.minQuota === null) {
+    fail('--require-quota needs a quota minimum: pass --min-quota <percent> or set min_quota in the plugin configuration.', EXIT.USAGE_ERROR, 'USAGE_ERROR');
+  }
+}
+
 // default_model, default_effort, default_agent and default_transport name AGY
 // models, agents and transports, so they configure AGY runs only. The policy
 // options still apply, so that a configured permission sync or client
@@ -127,6 +153,10 @@ export function applyProviderPolicy(opts, adapter, preWarnings) {
       usage(`Provider ${adapter.id} cannot run under client enforcement (it needs AGY's ACP permission requests). Hint: Set enforcement to agy for ${name} runs, or use --provider agy.`);
     }
     opts.enforce = 'agy';
+  }
+  if ((opts.maxTokens !== null || opts.maxCost !== null) && !adapter.liveUsage) {
+    const which = [opts.maxTokens !== null ? `--max-tokens ${opts.maxTokens}` : null, opts.maxCost !== null ? `--max-cost ${opts.maxCost}` : null].filter(Boolean).join(' and ');
+    usage(`Provider ${adapter.id} reports token usage only after the turn has ended, so ${which} could not stop the run; it was refused rather than run without the budget. Hint: Run it without a token or cost budget (clear max_tokens and max_cost in the plugin configuration if they are set there), or use --provider agy, copilot or opencode.`);
   }
   if (opts.agent && !adapter.features.agent) usage(`Provider ${adapter.id} does not support --agent.`);
   if (opts.effort && !adapter.features.effort) usage(`Provider ${adapter.id} does not support --effort.`);
@@ -204,6 +234,24 @@ export function assertAcpTransportPolicy(opts) {
       'USAGE_ERROR',
     );
   }
+}
+
+// AGY's ACP session reports token usage only in the prompt result, after
+// the turn has ended (agy 1.5.25 sent no usage update during the turn), so
+// a token or cost budget could not stop an ACP run. Checked once the
+// transport is final, so a configured default_transport or client
+// enforcement cannot carry a budget into ACP.
+export function assertBudgetTransport(opts) {
+  if (opts.transport !== 'acp' || (opts.maxTokens === null && opts.maxCost === null)) return;
+  const which = [opts.maxTokens !== null ? `--max-tokens ${opts.maxTokens}` : null, opts.maxCost !== null ? `--max-cost ${opts.maxCost}` : null].filter(Boolean).join(' and ');
+  const hint = opts.enforce === 'client'
+    ? 'Client enforcement runs over ACP, so it cannot be combined with a token or cost budget; clear max_tokens and max_cost, or use enforcement agy for budgeted runs.'
+    : 'Hint: Use --transport stream-json, which reports usage after every step.';
+  fail(
+    `AGY reports ACP token usage only when the turn has ended, so ${which} could not stop the run; it was refused rather than run without the budget. ${hint}`,
+    EXIT.USAGE_ERROR,
+    'USAGE_ERROR',
+  );
 }
 
 export function loadSyncedPermissions(opts, absCwd, homeDir, preWarnings) {

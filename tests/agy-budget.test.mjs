@@ -1,0 +1,414 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+
+import { CliError, EXIT } from '../scripts/lib/cli.mjs';
+import { applyBudgetOutcome, resolveBudgetPlan } from '../scripts/lib/budget/plan.mjs';
+import { familyForModel, loadCostTable, ratesForFamily } from '../scripts/lib/budget/pricing.mjs';
+import { createBudgetMeter, estimateCostUsd, normalizeUsage } from '../scripts/lib/budget/usage.mjs';
+import { loadRouterConfig } from '../scripts/lib/orchestrate/router.mjs';
+import { loadPluginUserConfig } from '../scripts/lib/plugin-config.mjs';
+import {
+  REPO_ROOT,
+  isPidAlive,
+  runWrapperAsync,
+  waitForCondition,
+  withTempDir,
+  writePromptFile,
+} from './helpers/agy-harness.mjs';
+
+const NO_LIMITS = { tokens: null, cost_usd: null, min_quota_percent: null };
+
+// Two agent steps as AGY stream-json reports them: 470 and 670 counted tokens.
+const TWO_STEPS = JSON.stringify([
+  { input_tokens: 400, output_tokens: 50, thinking_tokens: 20, cache_read_tokens: 0, total_tokens: 450 },
+  { input_tokens: 600, output_tokens: 60, thinking_tokens: 10, cache_read_tokens: 3000, total_tokens: 660 },
+]);
+
+// A copy of the shipped cost table with prices for the hydrogen family.
+function pricedModelsFile(dir) {
+  const table = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'lib', 'orchestrate', 'models.json'), 'utf8'));
+  const hydrogen = table.families.find((f) => f.id === 'hydrogen');
+  hydrogen.price_usd_per_mtok = { input: 1, output: 10, cache_read: 0.1 };
+  const file = path.join(dir, 'models-priced.json');
+  fs.writeFileSync(file, JSON.stringify(table));
+  return file;
+}
+
+function writeQuotaCache(cacheDir, groups, fetchedAt = Date.now()) {
+  fs.mkdirSync(cacheDir, { recursive: true });
+  fs.writeFileSync(path.join(cacheDir, 'router-quota.json'), JSON.stringify({ fetched_at: fetchedAt, groups }));
+}
+
+function progressLines(stderr, event) {
+  return stderr.split(/\r?\n/)
+    .filter((l) => l.startsWith('AGY_PROGRESS: '))
+    .map((l) => JSON.parse(l.slice('AGY_PROGRESS: '.length)))
+    .filter((ev) => ev.event === event);
+}
+
+test('usage reports from AGY, ACP and provider CLIs normalise to input, output and thinking tokens', () => {
+  assert.deepEqual(
+    normalizeUsage({ input_tokens: 2296, output_tokens: 25, thinking_tokens: 21, cache_read_tokens: 30894, total_tokens: 2321 }),
+    { input: 2296, output: 25, thinking: 21, cache_read: 30894, tokens: 2342 },
+  );
+  assert.deepEqual(
+    normalizeUsage({ inputTokens: 10, outputTokens: 4, thoughtTokens: 2, cachedReadTokens: 7 }),
+    { input: 10, output: 4, thinking: 2, cache_read: 7, tokens: 16 },
+  );
+  assert.deepEqual(
+    normalizeUsage({ input: 300, output: 40, reasoning: 10, cache: { read: 200, write: 0 } }),
+    { input: 300, output: 40, thinking: 10, cache_read: 200, tokens: 350 },
+  );
+  assert.equal(normalizeUsage({ total_tokens: 99 }).tokens, 99);
+  assert.equal(normalizeUsage({ used: 5000, size: 1000000 }), null, 'a context-size update is not spend');
+  assert.equal(normalizeUsage(null), null);
+  assert.equal(normalizeUsage({ input_tokens: -5 }), null);
+});
+
+test('the meter counts each step once, keeps the larger of steps and totals, and passes a limit only above it', () => {
+  const meter = createBudgetMeter({ limits: { ...NO_LIMITS, tokens: 1000 } });
+  assert.equal(meter.observeStep(1, { input_tokens: 400, output_tokens: 100 }), null);
+  assert.equal(meter.observeStep(1, { input_tokens: 400, output_tokens: 100 }), null, 'a repeated step replaces its figure');
+  assert.equal(meter.snapshot().used.tokens, 500);
+  assert.equal(meter.observeStep(3, { input_tokens: 450, output_tokens: 50 }), null, 'exactly at the limit is not over it');
+  assert.equal(meter.snapshot().used.tokens, 1000);
+  assert.equal(meter.observeTotal({ input_tokens: 900, output_tokens: 50 }, { final: true }), null, 'a smaller total does not lower usage');
+  assert.equal(meter.observeStep(5, { output_tokens: 1 }), 'tokens');
+  const snap = meter.snapshot();
+  assert.equal(snap.exceeded, 'tokens');
+  assert.equal(snap.used.tokens, 1001);
+  assert.equal(snap.live, true);
+  assert.equal(snap.used.cost_usd, null, 'no price, no cost');
+
+  const finalOnly = createBudgetMeter({ limits: { ...NO_LIMITS, tokens: 10 } });
+  assert.equal(finalOnly.observeTotal({ input_tokens: 20 }, { final: true }), 'tokens');
+  assert.equal(finalOnly.snapshot().live, false, 'a final result is not live usage');
+
+  const deltas = createBudgetMeter({ limits: { ...NO_LIMITS, tokens: 500 } });
+  deltas.observeDelta({ inputTokens: 300, outputTokens: 40 });
+  assert.equal(deltas.observeDelta({ inputTokens: 100, outputTokens: 20 }), null);
+  assert.equal(deltas.observeDelta({ inputTokens: 50 }), 'tokens');
+});
+
+test('cost is estimated per million tokens and a cost limit stops the meter', () => {
+  const rates = { input: 1, output: 10, thinking: 10, cache_read: 0.1 };
+  assert.equal(estimateCostUsd({ input: 1_000_000, output: 0, thinking: 0, cache_read: 0, tokens: 0 }, rates), 1);
+  assert.equal(estimateCostUsd({ input: 400, output: 50, thinking: 20, cache_read: 3000, tokens: 470 }, rates), 0.0014);
+  const meter = createBudgetMeter({ limits: { ...NO_LIMITS, cost_usd: 0.001 }, rates });
+  assert.equal(meter.observeStep(1, { input_tokens: 400, output_tokens: 50 }), null);
+  assert.equal(meter.observeStep(2, { thinking_tokens: 20 }), 'cost');
+  assert.equal(meter.snapshot().used.cost_usd, 0.0011);
+});
+
+test('models map to cost-table families by slug and effort; missing rates fall back to output and input', () => {
+  const config = loadRouterConfig();
+  assert.equal(familyForModel(config, 'gemini-4-hydrogen-low', 'agy')?.id, 'hydrogen');
+  assert.equal(familyForModel(config, 'GEMINI-4-NEON-XHIGH', 'agy')?.id, 'neon');
+  assert.equal(familyForModel(config, 'carbon', 'agy')?.id, 'carbon');
+  assert.equal(familyForModel(config, 'gemini-4-carbon-xhigh', 'agy'), null, 'an effort the family lacks does not match');
+  assert.equal(familyForModel(config, 'gemini-4-hydrogen-low', 'codex'), null, 'families belong to one provider');
+  assert.equal(familyForModel(config, null, 'agy'), null);
+  assert.deepEqual(
+    ratesForFamily({ id: 'x', provider: 'agy', quota_group: 'g', cost_tier: 1, slug: 'x', efforts: ['low'], price_usd_per_mtok: { input: 2, output: 8 } }),
+    { input: 2, output: 8, thinking: 8, cache_read: 2 },
+  );
+  assert.equal(ratesForFamily(null), null);
+});
+
+test('the cost table refuses malformed prices', async () => {
+  await withTempDir(async (dir) => {
+    const table = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'lib', 'orchestrate', 'models.json'), 'utf8'));
+    for (const price of [{ input: -1, output: 2 }, { input: 1 }, { input: 1, output: 2, surcharge: 3 }, 'free']) {
+      table.families[0].price_usd_per_mtok = price;
+      const file = path.join(dir, 'models.json');
+      fs.writeFileSync(file, JSON.stringify(table));
+      assert.throws(() => loadRouterConfig(file), /price/, JSON.stringify(price));
+    }
+    assert.throws(
+      () => loadCostTable({ CLAUDE_AGY_TEST_ISOLATED: '1', AGY_TEST_MODELS_FILE: path.join(dir, 'models.json') }),
+      /price/,
+      'the test override is honoured under isolation',
+    );
+  });
+});
+
+test('configured budgets can be tightened by later layers but never loosened or cleared', async () => {
+  await withTempDir(async (dir) => {
+    const home = path.join(dir, 'home');
+    const project = path.join(dir, 'proj');
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(project, '.claude'), { recursive: true });
+    const write = (file, options) => fs.writeFileSync(file, JSON.stringify({ pluginConfigs: { agy: { options } } }));
+    write(path.join(home, '.claude', 'settings.json'), { max_tokens: 5000, max_cost: 2, min_quota: 10 });
+    write(path.join(project, '.claude', 'settings.json'), { max_tokens: 9000, max_cost: 0, min_quota: 30 });
+    write(path.join(project, '.claude', 'settings.local.json'), { max_tokens: 3000 });
+    const env = { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_AGY_HOME: home, CLAUDE_PLUGIN_OPTION_MAX_COST: '5', CLAUDE_PLUGIN_OPTION_MIN_QUOTA: '20' };
+    const cfg = loadPluginUserConfig({ cwd: project, env, homeDir: home });
+    assert.equal(cfg.parsed.max_tokens, 3000, 'project-local settings tighten');
+    assert.equal(cfg.parsed.max_cost, 2, 'neither 0 from a project nor a larger value from the environment loosens it');
+    assert.equal(cfg.parsed.min_quota, 30, 'a quota floor can only rise');
+    assert.equal(cfg.resolved.max_tokens, '3000');
+    assert.ok(cfg.warnings.some((w) => /"max_tokens": 9000 .* looser than 5000/.test(w)), JSON.stringify(cfg.warnings));
+    assert.ok(cfg.warnings.some((w) => /"max_cost" clearing the budget/.test(w)));
+    assert.ok(cfg.warnings.some((w) => /"max_cost": 5 \(env\) is looser than 2/.test(w)));
+    assert.ok(cfg.warnings.some((w) => /"min_quota": 20 \(env\) is looser than 30/.test(w)));
+
+    assert.throws(
+      () => loadPluginUserConfig({ cwd: project, env: { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_AGY_HOME: home, CLAUDE_PLUGIN_OPTION_MIN_QUOTA: '120' }, homeDir: home }),
+      /min_quota/,
+    );
+  });
+});
+
+test('a quota minimum is checked against the cached quota of the model\'s group', async () => {
+  await withTempDir(async (dir) => {
+    const cacheDir = path.join(dir, 'cache');
+    const env = { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_AGY_CACHE_DIR: cacheDir };
+    const opts = (extra) => ({ model: 'gemini-4-hydrogen-low', maxTokens: null, maxCost: null, minQuota: 25, requireQuota: false, ...extra });
+
+    const unknown = [];
+    const noCache = resolveBudgetPlan({ opts: opts(), providerId: 'agy', env, warnings: unknown });
+    assert.equal(noCache.quota.source, 'unknown');
+    assert.match(unknown[0], /Quota is unknown \(no quota has been cached yet\)/);
+    assert.throws(() => resolveBudgetPlan({ opts: opts({ requireQuota: true }), providerId: 'agy', env, warnings: [] }), (err) => {
+      assert.ok(err instanceof CliError);
+      assert.equal(err.exitCode, EXIT.BUDGET_EXCEEDED);
+      assert.equal(err.details.budget.exceeded, 'min_quota');
+      return true;
+    });
+
+    writeQuotaCache(cacheDir, { gemini: { name: 'Gemini Models', remaining: 0.1 }, claude: { name: 'Claude', remaining: 0.9 } });
+    assert.throws(() => resolveBudgetPlan({ opts: opts(), providerId: 'agy', env, warnings: [] }), (err) => {
+      assert.equal(err.exitCode, EXIT.BUDGET_EXCEEDED);
+      assert.match(err.message, /gemini quota has 10% left, below the --min-quota minimum of 25%/);
+      assert.equal(err.details.budget.quota.remaining_percent, 10);
+      return true;
+    });
+    const claude = resolveBudgetPlan({ opts: opts({ model: 'claude-opus-5-5-high' }), providerId: 'agy', env, warnings: [] });
+    assert.deepEqual({ ...claude.quota, age_seconds: 0 }, { group: 'claude', remaining_percent: 90, source: 'cache', age_seconds: 0 });
+
+    writeQuotaCache(cacheDir, { gemini: { name: 'Gemini Models', remaining: 0.1 } }, Date.now() - 2 * 3600 * 1000);
+    const stale = [];
+    assert.equal(resolveBudgetPlan({ opts: opts(), providerId: 'agy', env, warnings: stale }).quota.source, 'unknown');
+    assert.match(stale[0], /cached quota is 120 minutes old/);
+  });
+});
+
+test('a cost budget needs a priced model and is not guessed', async () => {
+  await withTempDir(async (dir) => {
+    const env = { CLAUDE_AGY_TEST_ISOLATED: '1', AGY_TEST_MODELS_FILE: pricedModelsFile(dir) };
+    const base = { maxTokens: null, maxCost: 0.5, minQuota: null, requireQuota: false };
+    assert.throws(() => resolveBudgetPlan({ opts: { ...base, model: null }, providerId: 'agy', env, warnings: [] }), /the default model .* has none/);
+    assert.throws(() => resolveBudgetPlan({ opts: { ...base, model: 'gemini-4-neon-high' }, providerId: 'agy', env, warnings: [] }), /family "neon" has no price_usd_per_mtok/);
+    assert.throws(() => resolveBudgetPlan({ opts: { ...base, model: 'mystery-model' }, providerId: 'agy', env, warnings: [] }), /matches no family/);
+    const plan = resolveBudgetPlan({ opts: { ...base, model: 'gemini-4-hydrogen-low' }, providerId: 'agy', env, warnings: [] });
+    assert.deepEqual(plan.price, {
+      model: 'gemini-4-hydrogen-low',
+      family: 'hydrogen',
+      usd_per_mtok: { input: 1, output: 10, thinking: 10, cache_read: 0.1 },
+      source: 'models.json',
+    });
+    assert.equal(resolveBudgetPlan({ opts: { ...base, maxCost: null }, providerId: 'agy', env, warnings: [] }), null);
+  });
+});
+
+test('a passed budget overrides the outcome except a cancel, a refused Auto mode or a policy stop', () => {
+  const plan = resolveBudgetPlan({ opts: { maxTokens: 10, maxCost: null, minQuota: null }, providerId: 'agy', warnings: [] });
+  plan.meter.observeStep(1, { input_tokens: 11 });
+  const success = { status: 'SUCCESS', exitCode: EXIT.SUCCESS, error: null };
+  const out = applyBudgetOutcome(success, plan, { budgetStopped: true, conversationId: 'c-1' });
+  assert.equal(out.status, 'BUDGET_EXCEEDED');
+  assert.equal(out.exitCode, EXIT.BUDGET_EXCEEDED);
+  assert.match(out.error, /11 tokens .* --max-tokens 10\. The process tree was stopped/);
+  assert.match(out.error, /--resume c-1/);
+  for (const status of ['CANCELED', 'AUTO_UNAVAILABLE', 'PERMISSION_DENIED']) {
+    const kept = { status, exitCode: 99, error: 'x' };
+    assert.equal(applyBudgetOutcome(kept, plan, { budgetStopped: true }), kept);
+  }
+  assert.equal(applyBudgetOutcome(success, null, {}), success);
+});
+
+test('a stream-json run that passes --max-tokens is stopped with its process tree and reports the budget', async () => {
+  await withTempDir(async (dir) => {
+    const promptPath = writePromptFile(dir, 'Do a long task');
+    const progressFile = path.join(dir, 'progress.json');
+    const childPidFile = path.join(dir, 'child.pid');
+    const grandchildPidFile = path.join(dir, 'grandchild.pid');
+    const res = await runWrapperAsync(
+      ['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff', '--max-tokens', '800', '--stream-progress', '--progress', progressFile],
+      {
+        env: {
+          FAKE_AGY_SCENARIO: 'usage_steps_hang',
+          FAKE_AGY_STEP_USAGE_JSON: TWO_STEPS,
+          FAKE_AGY_CHILD_PID_FILE: childPidFile,
+          FAKE_AGY_GRANDCHILD_PID_FILE: grandchildPidFile,
+        },
+      },
+    );
+    assert.equal(res.code, EXIT.BUDGET_EXCEEDED, res.stdout + res.stderr);
+    assert.ok(res.durationMs < 20000, `the budget, not the fake's hang, ended the run (${res.durationMs}ms)`);
+    const env = res.json;
+    assert.equal(env.status, 'BUDGET_EXCEEDED');
+    assert.equal(env.ok, false);
+    assert.equal(env.conversation_id, 'conv-usage-1');
+    assert.deepEqual(env.budget.limits, { tokens: 800, cost_usd: null, min_quota_percent: null });
+    assert.deepEqual(env.budget.used, {
+      tokens: 1140, input_tokens: 1000, output_tokens: 110, thinking_tokens: 30, cache_read_tokens: 3000, cost_usd: null,
+    });
+    assert.equal(env.budget.exceeded, 'tokens');
+    assert.equal(env.budget.live, true);
+    assert.match(env.error, /1140 tokens .* --max-tokens 800\. The process tree was stopped/);
+
+    const childPid = Number(fs.readFileSync(childPidFile, 'utf8'));
+    const grandchildPid = Number(fs.readFileSync(grandchildPidFile, 'utf8'));
+    const dead = await waitForCondition(() => !isPidAlive(childPid) && !isPidAlive(grandchildPid), 5000);
+    if (!dead) {
+      try { process.kill(grandchildPid, 'SIGKILL'); } catch {}
+      try { process.kill(childPid, 'SIGKILL'); } catch {}
+    }
+    assert.equal(dead, true, 'the CLI and its grandchild are gone');
+
+    const budgetEvents = progressLines(res.stderr, 'budget');
+    assert.equal(budgetEvents[0].used.tokens, 0, 'the limits are announced before any usage');
+    const last = budgetEvents[budgetEvents.length - 1];
+    assert.equal(last.exceeded, 'tokens');
+    assert.equal(last.used.tokens, 1140);
+    const done = progressLines(res.stderr, 'done')[0];
+    assert.equal(done.exit_code, EXIT.BUDGET_EXCEEDED);
+    const progress = JSON.parse(fs.readFileSync(progressFile, 'utf8'));
+    assert.equal(progress.budget.exceeded, 'tokens');
+    assert.equal(progress.budget.limits.tokens, 800);
+  });
+});
+
+test('a run within its budget succeeds and still reports usage per step', async () => {
+  await withTempDir(async (dir) => {
+    const promptPath = writePromptFile(dir, 'Small task');
+    const res = await runWrapperAsync(
+      ['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff', '--max-tokens', '5000'],
+      { env: { FAKE_AGY_STEP_USAGE_JSON: TWO_STEPS } },
+    );
+    assert.equal(res.code, EXIT.SUCCESS, res.stdout + res.stderr);
+    assert.equal(res.json.budget.used.tokens, 1140);
+    assert.equal(res.json.budget.exceeded, null);
+    assert.equal(res.json.budget.live, true);
+    assert.equal(res.json.warnings.some((w) => /reported no usage/.test(w)), false);
+
+    const noBudget = await runWrapperAsync(['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff'], {});
+    assert.equal(noBudget.code, EXIT.SUCCESS);
+    assert.equal('budget' in noBudget.json, false, 'an envelope without limits has no budget block');
+  });
+});
+
+test('ACP runs refuse token and cost budgets, which AGY could only check after the turn', async () => {
+  await withTempDir(async (dir) => {
+    const promptPath = writePromptFile(dir, 'ACP task');
+    const acp = ['run', '--transport', 'acp', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff'];
+
+    const flag = await runWrapperAsync([...acp, '--max-tokens', '500']);
+    assert.equal(flag.code, EXIT.USAGE_ERROR, flag.stdout + flag.stderr);
+    assert.match(flag.json.error, /--max-tokens 500 could not stop the run/);
+    assert.match(flag.json.error, /--transport stream-json/);
+    assert.equal(flag.json.dispatched, false);
+
+    const client = await runWrapperAsync(
+      ['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff'],
+      { env: { CLAUDE_PLUGIN_OPTION_ENFORCEMENT: 'client', CLAUDE_PLUGIN_OPTION_MAX_COST: '1' } },
+    );
+    assert.equal(client.code, EXIT.USAGE_ERROR, client.stdout + client.stderr);
+    assert.match(client.json.error, /Client enforcement runs over ACP/);
+
+    const quotaOnly = await runWrapperAsync([...acp, '--min-quota', '10']);
+    assert.equal(quotaOnly.code, EXIT.SUCCESS, quotaOnly.stdout + quotaOnly.stderr);
+    assert.equal(quotaOnly.json.budget.used.tokens, 22, 'the final ACP usage is still reported');
+    assert.equal(quotaOnly.json.budget.quota.source, 'unknown');
+  });
+});
+
+test('--max-cost estimates from the cost table and is refused for an unpriced model', async () => {
+  await withTempDir(async (dir) => {
+    const promptPath = writePromptFile(dir, 'Priced task');
+    const unpriced = await runWrapperAsync(
+      ['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff', '--max-cost', '0.5', '--model', 'gemini-4-hydrogen-low'],
+      { env: { FAKE_AGY_SCENARIO: 'usage_steps_hang', FAKE_AGY_STEP_USAGE_JSON: TWO_STEPS } },
+    );
+    assert.equal(unpriced.code, EXIT.USAGE_ERROR, unpriced.stdout);
+    assert.match(unpriced.json.error, /--max-cost needs a price .*models\.json/);
+
+    const priced = await runWrapperAsync(
+      ['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff', '--max-cost', '0.001', '--model', 'gemini-4-hydrogen-low'],
+      {
+        env: {
+          FAKE_AGY_SCENARIO: 'usage_steps_hang',
+          FAKE_AGY_STEP_USAGE_JSON: TWO_STEPS,
+          // Long enough for the stop to land before the second step.
+          FAKE_AGY_STEP_GAP_MS: '3000',
+          AGY_TEST_MODELS_FILE: pricedModelsFile(dir),
+        },
+      },
+    );
+    assert.equal(priced.code, EXIT.BUDGET_EXCEEDED, priced.stdout + priced.stderr);
+    assert.equal(priced.json.budget.exceeded, 'cost');
+    assert.equal(priced.json.budget.used.cost_usd, 0.0011, 'stopped after the first step');
+    assert.equal(priced.json.budget.price.family, 'hydrogen');
+    assert.match(priced.json.error, /Cost budget exceeded: an estimated \$0\.0011 .* --max-cost \$0\.001/);
+  });
+});
+
+test('a flag cannot raise a configured budget', async () => {
+  await withTempDir(async (dir) => {
+    const promptPath = writePromptFile(dir, 'Task');
+    const res = await runWrapperAsync(
+      ['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff', '--max-tokens', '100000'],
+      { env: { CLAUDE_PLUGIN_OPTION_MAX_TOKENS: '800', FAKE_AGY_SCENARIO: 'usage_steps_hang', FAKE_AGY_STEP_USAGE_JSON: TWO_STEPS } },
+    );
+    assert.equal(res.code, EXIT.BUDGET_EXCEEDED, res.stdout + res.stderr);
+    assert.equal(res.json.budget.limits.tokens, 800);
+    assert.ok(res.json.warnings.some((w) => /--max-tokens 100000 is looser than the configured max_tokens 800/.test(w)));
+
+    const tighter = await runWrapperAsync(
+      ['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff', '--max-tokens', '3000', '--max-tokens', '600'],
+      { env: { CLAUDE_PLUGIN_OPTION_MAX_TOKENS: '800', FAKE_AGY_STEP_USAGE_JSON: TWO_STEPS } },
+    );
+    assert.equal(tighter.json.budget.limits.tokens, 600, 'the tightest of repeated flags and configuration applies');
+
+    for (const bad of [['--max-tokens', '0'], ['--max-tokens', '1.5'], ['--max-cost', '-1'], ['--min-quota', '101'], ['--require-quota']]) {
+      const refused = await runWrapperAsync(['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff', ...bad], {});
+      assert.equal(refused.code, EXIT.USAGE_ERROR, `${bad.join(' ')}: ${refused.stdout}`);
+    }
+  });
+});
+
+test('--min-quota refuses to start below the cached quota and warns when quota is unknown', async () => {
+  await withTempDir(async (dir) => {
+    const promptPath = writePromptFile(dir, 'Task');
+    const cacheDir = path.join(dir, 'cache');
+    const record = path.join(dir, 'record.json');
+    const args = ['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff', '--min-quota', '25'];
+    const env = { CLAUDE_AGY_CACHE_DIR: cacheDir, FAKE_AGY_RECORD_FILE: record };
+
+    writeQuotaCache(cacheDir, { gemini: { name: 'Gemini Models', remaining: 0.1 } });
+    const low = await runWrapperAsync([...args, '--model', 'gemini-4-hydrogen-low'], { env });
+    assert.equal(low.code, EXIT.BUDGET_EXCEEDED, low.stdout + low.stderr);
+    assert.equal(low.json.status, 'BUDGET_EXCEEDED');
+    assert.equal(low.json.budget.exceeded, 'min_quota');
+    assert.equal(low.json.budget.quota.remaining_percent, 10);
+    assert.equal(fs.existsSync(record), false, 'the CLI never received the task');
+
+    writeQuotaCache(cacheDir, { gemini: { name: 'Gemini Models', remaining: 0.6 } });
+    const ok = await runWrapperAsync([...args, '--model', 'gemini-4-hydrogen-low'], { env });
+    assert.equal(ok.code, EXIT.SUCCESS, ok.stdout);
+    assert.deepEqual({ ...ok.json.budget.quota, age_seconds: 0 }, { group: 'gemini', remaining_percent: 60, source: 'cache', age_seconds: 0 });
+
+    const unknown = await runWrapperAsync(args, { env });
+    assert.equal(unknown.code, EXIT.SUCCESS, unknown.stdout);
+    assert.equal(unknown.json.budget.quota.source, 'unknown');
+    assert.ok(unknown.json.warnings.some((w) => /Quota is unknown .*--min-quota 25% was not checked/.test(w)));
+
+    const required = await runWrapperAsync([...args, '--require-quota'], { env });
+    assert.equal(required.code, EXIT.BUDGET_EXCEEDED, required.stdout);
+    assert.match(required.json.error, /--require-quota refuses to start/);
+  });
+});

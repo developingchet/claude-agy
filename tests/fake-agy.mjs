@@ -16,14 +16,28 @@ if (env.FAKE_AGY_SPAWN_MARKER) {
   fs.appendFileSync(env.FAKE_AGY_SPAWN_MARKER, `${JSON.stringify({ pid: process.pid, argv })}\n`, 'utf8');
 }
 
+// Concurrent runs (review reviewers, fanout tasks) can share one record
+// file. A plain write truncates and rewrites in place, so a shorter record
+// written over a longer one would keep the longer one's tail; each record
+// is written to its own file and renamed over the target instead, so a
+// reader sees one whole record (the last to land).
 function recordInvocation(extra = {}) {
   if (!env.FAKE_AGY_RECORD_FILE) return;
-  fs.mkdirSync(path.dirname(env.FAKE_AGY_RECORD_FILE), { recursive: true });
-  fs.writeFileSync(
-    env.FAKE_AGY_RECORD_FILE,
-    JSON.stringify({ pid: process.pid, argv, cwd: process.cwd(), ...extra }, null, 2),
-    'utf8',
-  );
+  const target = env.FAKE_AGY_RECORD_FILE;
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const tmp = `${target}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, argv, cwd: process.cwd(), ...extra }, null, 2), 'utf8');
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      fs.renameSync(tmp, target);
+      return;
+    } catch (err) {
+      // Windows refuses a rename while another process renames over or
+      // reads the same target; retry briefly.
+      if (attempt >= 50 || !['EPERM', 'EBUSY', 'EACCES'].includes(err?.code)) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
 }
 
 function applyMutations() {
@@ -685,6 +699,28 @@ async function runAcpServer() {
   });
 }
 
+// Agent steps that each report their own usage, in the nested stream-json
+// shape AGY writes: an agent_response step with input, output, thinking and
+// cache-read tokens, reported once more for the same step index, and a tool
+// step without usage in between. Returns the sum for the result event.
+async function emitUsageSteps(convId, usages) {
+  const sum = { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0 };
+  let index = 1;
+  for (const usage of usages) {
+    const step = { conversation_id: convId, step_index: index, state: 'DONE', step_type: 'agent_response', usage };
+    writeJsonLine({ event: 'step_update', step_update: step });
+    writeJsonLine({ event: 'step_update', step_update: step });
+    writeJsonLine({
+      event: 'step_update',
+      step_update: { conversation_id: convId, step_index: index + 1, state: 'DONE', step_type: 'tool', tool_name: 'read_file' },
+    });
+    for (const key of Object.keys(sum)) sum[key] += Number(usage[key] ?? 0);
+    index += 2;
+    await new Promise((r) => setTimeout(r, Number(env.FAKE_AGY_STEP_GAP_MS ?? 20)));
+  }
+  return { ...sum, total_tokens: sum.input_tokens + sum.output_tokens };
+}
+
 async function runScenario() {
   const scenario = env.FAKE_AGY_SCENARIO ?? 'success';
   const model = getArgValue('--model') ?? 'gemini-3-pro';
@@ -956,6 +992,20 @@ async function runScenario() {
     process.exit(3);
   }
 
+  // Usage steps from FAKE_AGY_STEP_USAGE_JSON, then a hang that only a kill
+  // ends; with FAKE_AGY_GRANDCHILD_PID_FILE a grandchild shares the hang.
+  if (scenario === 'usage_steps_hang') {
+    if (env.FAKE_AGY_GRANDCHILD_PID_FILE) {
+      const grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore', windowsHide: true });
+      fs.writeFileSync(env.FAKE_AGY_GRANDCHILD_PID_FILE, String(grandchild.pid), 'utf8');
+    }
+    if (env.FAKE_AGY_CHILD_PID_FILE) fs.writeFileSync(env.FAKE_AGY_CHILD_PID_FILE, String(process.pid), 'utf8');
+    writeJsonLine({ event: 'init', conversation_id: 'conv-usage-1', model });
+    await emitUsageSteps('conv-usage-1', JSON.parse(env.FAKE_AGY_STEP_USAGE_JSON ?? '[]'));
+    setTimeout(() => process.exit(0), 60000);
+    return;
+  }
+
   if (scenario === 'stall_hang') {
     writeJsonLine({ event: 'init', conversation_id: 'conv-stall-456', model });
     setTimeout(() => process.exit(0), 60000);
@@ -1220,11 +1270,13 @@ async function runScenario() {
     process.exit(0);
   }
 
-  // Default success scenario (supports optional workspace mutations)
+  // Default success scenario (supports optional workspace mutations and,
+  // with FAKE_AGY_STEP_USAGE_JSON, agent steps that report usage)
   applyMutations();
   const convId = env.FAKE_AGY_CONVERSATION_ID ?? 'conv-ok-1';
   writeJsonLine({ event: 'init', conversation_id: convId, model });
   writeJsonLine({ event: 'step_update', step: 1 });
+  const stepUsage = env.FAKE_AGY_STEP_USAGE_JSON ? await emitUsageSteps(convId, JSON.parse(env.FAKE_AGY_STEP_USAGE_JSON)) : null;
   writeJsonLine({
     event: 'result',
     status: 'SUCCESS',
@@ -1232,7 +1284,7 @@ async function runScenario() {
     model,
     response: env.FAKE_AGY_RESPONSE ?? 'Task completed successfully.',
     structured_output: env.FAKE_AGY_STRUCTURED_JSON ? JSON.parse(env.FAKE_AGY_STRUCTURED_JSON) : null,
-    usage: { input_tokens: 10, output_tokens: 5 },
+    usage: stepUsage ?? { input_tokens: 10, output_tokens: 5 },
   });
   process.exit(0);
 }

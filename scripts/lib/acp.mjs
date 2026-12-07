@@ -199,6 +199,9 @@ function extractAuthDetails(errObj, stderrText) {
  * flag where the sandbox is unavailable and then stops offering `auto`, so a
  * session without `auto` fails closed when the sandbox is required.
  * `wrapSpawn` turns the launch into a contained one (`run --contain`).
+ * `budget` records the session's usage for the run's budget report; token
+ * and cost limits are refused for ACP before launch, since AGY reports the
+ * usage only when the turn has ended.
  */
 export async function runAgyAcpTurn({
   agyInvocation,
@@ -219,6 +222,7 @@ export async function runAgyAcpTurn({
   policyBroker = null,
   sandbox = null,
   wrapSpawn = null,
+  budget = /** @type {import('./budget/usage.mjs').BudgetMeter | null} */ (null),
 } = {}) {
   const startedAt = Date.now();
   // The workspace context server the `task` command asked for; a resumed
@@ -556,6 +560,9 @@ export async function runAgyAcpTurn({
       }
     } else if (kind === 'usage_update') {
       latestUsage = update.usage ?? update;
+      // A usage update is the session's running total; one with only the
+      // context size carries no token counter and changes nothing.
+      budget?.observeTotal(latestUsage);
     } else if (kind === 'current_mode_update') {
       const updatedMode = update.currentModeId ?? update.modeId ?? update.mode ?? update.value ?? update.currentValue;
       // Under client enforcement a switch at any point would stop AGY from
@@ -989,6 +996,7 @@ export async function runAgyAcpTurn({
     }
 
     const responseText = responseParts.join('');
+    if (budget && promptRes?.usage) budget.observeTotal(promptRes.usage, { final: true });
     const stopReason = promptRes?.stopReason ?? promptRes?.stop_reason ?? null;
     const failedStopReason = typeof stopReason === 'string'
       && /^(?:error|cancelled|canceled|refusal)$/i.test(stopReason);

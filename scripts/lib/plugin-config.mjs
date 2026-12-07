@@ -32,6 +32,9 @@ const PLUGIN_CONFIG_DEFAULTS = Object.freeze({
   auto_route: 'flag',
   containment: 'off',
   permission_answer_timeout: String(DEFAULT_ANSWER_TIMEOUT_SECONDS),
+  max_tokens: '',
+  max_cost: '',
+  min_quota: '',
 });
 const PLUGIN_CONFIG_ENV_MAP = Object.freeze([
   ['default_provider', 'CLAUDE_PLUGIN_OPTION_DEFAULT_PROVIDER'],
@@ -49,6 +52,9 @@ const PLUGIN_CONFIG_ENV_MAP = Object.freeze([
   ['auto_route', 'CLAUDE_PLUGIN_OPTION_AUTO_ROUTE'],
   ['containment', 'CLAUDE_PLUGIN_OPTION_CONTAINMENT'],
   ['permission_answer_timeout', 'CLAUDE_PLUGIN_OPTION_PERMISSION_ANSWER_TIMEOUT'],
+  ['max_tokens', 'CLAUDE_PLUGIN_OPTION_MAX_TOKENS'],
+  ['max_cost', 'CLAUDE_PLUGIN_OPTION_MAX_COST'],
+  ['min_quota', 'CLAUDE_PLUGIN_OPTION_MIN_QUOTA'],
 ]);
 const FORBIDDEN_PLUGIN_CONFIG_KEYS = new Set([
   'skip_permissions',
@@ -76,6 +82,11 @@ const PROJECT_IGNORED_PLUGIN_CONFIG_KEYS = new Set([
 // Project settings may switch these on (more redaction, a fuller run record)
 // but not off.
 const PROJECT_ENABLE_ONLY_PLUGIN_CONFIG_KEYS = new Set(['default_redact', 'default_journal']);
+
+// Budgets only tighten: every layer (user settings, project settings, the
+// environment) may lower max_tokens and max_cost or raise min_quota, and none
+// can loosen or clear a budget an earlier layer set. 0 or empty sets nothing.
+const BUDGET_PLUGIN_CONFIG_KEYS = new Set(['max_tokens', 'max_cost', 'min_quota']);
 const FORBIDDEN_PLUGIN_CONFIG_ENV_KEYS = Object.freeze([
   'CLAUDE_PLUGIN_OPTION_SKIP_PERMISSIONS',
   'CLAUDE_PLUGIN_OPTION_DANGEROUSLY_SKIP_PERMISSIONS',
@@ -90,6 +101,8 @@ const FORBIDDEN_PLUGIN_CONFIG_ENV_KEYS = Object.freeze([
   'CLAUDE_PLUGIN_OPTION_AUTO_APPROVE',
 ]);
 export const MAX_TIMEOUT_SECONDS = 86400;
+export const MAX_TOKEN_BUDGET = 1_000_000_000;
+export const MAX_COST_BUDGET_USD = 100_000;
 
 export function normalizeTimeout(raw) {
   if (typeof raw !== 'string' || !raw.trim()) fail('Invalid --timeout value');
@@ -181,6 +194,80 @@ export function validateAnswerTimeout(raw, label) {
   return n;
 }
 
+/**
+ * A token budget: an integer 1..MAX_TOKEN_BUDGET, or null for 0 when
+ * `allowZero` (an unset configuration value).
+ * @param {unknown} raw
+ * @param {string} label
+ * @param {{allowZero?: boolean}} [opts]
+ * @returns {number | null}
+ */
+export function validateTokenBudget(raw, label, { allowZero = false } = {}) {
+  const range = `an integer ${allowZero ? '0' : '1'}..${MAX_TOKEN_BUDGET}`;
+  if (allowZero && typeof raw === 'string' && !raw.trim()) return null;
+  const n = validateNonNegInt(raw, label, { max: MAX_TOKEN_BUDGET, rangeDesc: range });
+  if (n === 0) {
+    if (allowZero) return null;
+    fail(`Invalid ${label} (must be ${range})`);
+  }
+  return n;
+}
+
+/**
+ * A decimal number in (0, max], or null for 0 or empty when `allowZero`.
+ * @param {unknown} raw
+ * @param {string} label
+ * @param {{max: number, unit: string, allowZero?: boolean}} opts
+ * @returns {number | null}
+ */
+function validateDecimalBudget(raw, label, { max, unit, allowZero = false }) {
+  const desc = `a number ${allowZero ? '>= 0' : '> 0'} and <= ${max}${unit}`;
+  let n = NaN;
+  if (typeof raw === 'number') n = raw;
+  else if (typeof raw === 'string') {
+    const t = raw.trim();
+    if (!t && allowZero) return null;
+    if (/^\d+(?:\.\d+)?$/.test(t)) n = Number(t);
+  }
+  if (!Number.isFinite(n) || n < 0 || n > max) fail(`Invalid ${label} (must be ${desc})`);
+  if (n === 0) {
+    if (allowZero) return null;
+    fail(`Invalid ${label} (must be ${desc})`);
+  }
+  return n;
+}
+
+/**
+ * @param {unknown} raw
+ * @param {string} label
+ * @param {{allowZero?: boolean}} [opts]
+ */
+export function validateCostBudget(raw, label, { allowZero = false } = {}) {
+  return validateDecimalBudget(raw, label, { max: MAX_COST_BUDGET_USD, unit: ' USD', allowZero });
+}
+
+/**
+ * @param {unknown} raw
+ * @param {string} label
+ * @param {{allowZero?: boolean}} [opts]
+ */
+export function validateQuotaPercent(raw, label, { allowZero = false } = {}) {
+  return validateDecimalBudget(raw, label, { max: 100, unit: ' percent', allowZero });
+}
+
+/**
+ * The tighter of two budgets; null is no budget.
+ * @param {number | null} a
+ * @param {number | null} b
+ * @param {'min' | 'max'} direction min for ceilings (tokens, cost), max for floors (quota)
+ * @returns {number | null}
+ */
+export function tighterBudget(a, b, direction) {
+  if (a === null || a === undefined) return b ?? null;
+  if (b === null || b === undefined) return a;
+  return direction === 'min' ? Math.min(a, b) : Math.max(a, b);
+}
+
 export function validateContainment(raw, label) {
   if (typeof raw === 'string' && raw.trim().toLowerCase() === 'docker') {
     fail(`Invalid ${label} "docker". ${DOCKER_CONTAINMENT_REFUSAL}`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
@@ -243,6 +330,26 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
     stall_timeout: Number(PLUGIN_CONFIG_DEFAULTS.stall_timeout),
     digest_warn_chars: Number(PLUGIN_CONFIG_DEFAULTS.digest_warn_chars),
     permission_answer_timeout: DEFAULT_ANSWER_TIMEOUT_SECONDS,
+    /** @type {number | null} */ max_tokens: null,
+    /** @type {number | null} */ max_cost: null,
+    /** @type {number | null} */ min_quota: null,
+  };
+
+  const applyBudgetOption = (key, val, label, sourceLabel) => {
+    const next = key === 'max_tokens'
+      ? validateTokenBudget(val, label, { allowZero: true })
+      : (key === 'max_cost' ? validateCostBudget(val, label, { allowZero: true }) : validateQuotaPercent(val, label, { allowZero: true }));
+    const current = parsed[key];
+    if (next === null) {
+      if (current !== null) warnings.push(`Ignored plugin config "${key}" clearing the budget (${sourceLabel}); a budget set by an earlier layer cannot be removed`);
+      return;
+    }
+    const tighter = tighterBudget(current, next, key === 'min_quota' ? 'max' : 'min');
+    if (current !== null && tighter !== next) {
+      warnings.push(`Ignored plugin config "${key}": ${next} (${sourceLabel}) is looser than ${current} set by an earlier layer; budgets can only be tightened`);
+    }
+    parsed[key] = tighter;
+    resolved[key] = tighter === null ? '' : String(tighter);
   };
 
   const applyOptionMap = (rawOptions, sourceLabel, { projectLayer = false, envLayer = false } = {}) => {
@@ -272,7 +379,9 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
         warnings.push(`Ignored plugin config "${key}": false from project settings (${sourceLabel}); project settings can only enable it`);
         continue;
       }
-      if (key === 'default_provider') {
+      if (BUDGET_PLUGIN_CONFIG_KEYS.has(key)) {
+        applyBudgetOption(key, val, label, sourceLabel);
+      } else if (key === 'default_provider') {
         resolved.default_provider = validateEnumOption(val, label, PROVIDER_LEVELS, {
           lowerCase: true,
           hint: `Hint: Expected one of ${PROVIDER_IDS.join(', ')}.`,

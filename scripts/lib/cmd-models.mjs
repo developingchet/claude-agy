@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { resolveAgyBinary, runQuickSync } from './binary.mjs';
+import { parseQuotaGroups, writeQuotaCache } from './budget/quota.mjs';
 import { QUOTA_RE } from './classify.mjs';
 import { ANSI_ESCAPE_RE, EXIT, emitJson, fail, stripFormatFlags } from './cli.mjs';
 import { buildCleanEnv, getEffectiveHomeDir, resolveCacheDirForIo } from './host-env.mjs';
@@ -173,6 +174,8 @@ export async function cmdQuota(rest = []) {
   const usage = stripMeta(usageProbe);
   const credits = stripMeta(creditsProbe);
   const quota = stripMeta(quotaProbe);
+  // Every reading refreshes the cache that `route` and `run --min-quota` use.
+  if (usageProbe.ok) writeQuotaCache(parseQuotaGroups({ usage }));
 
   if (probes.some(([, p]) => p._sandboxDenied)) {
     emitJson({

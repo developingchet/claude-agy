@@ -17,6 +17,7 @@ import { loadPluginUserConfig } from '../plugin-config.mjs';
 import { atomicWriteFile } from '../journal.mjs';
 import { redactSecrets } from '../review.mjs';
 import { inspectRunPassthrough, parseFlags, targetArgs } from './args.mjs';
+import { BUDGET_FLAG_SPECS, assertBudgetWithoutContextMcp, assertNoRunBudgetConflict, createSharedBudget } from './budget.mjs';
 import { runAgySubcommand, summarizeRun } from './child-run.mjs';
 import {
   GitIntegrityError,
@@ -65,6 +66,7 @@ export const TASK_FLAGS = Object.freeze({
   '--review-diff-chars': { type: 'int', key: 'reviewDiffChars', min: 1000, max: 1000000 },
   '--keep-bundle': { type: 'bool', key: 'keepBundle' },
   '--dry-run': { type: 'bool', key: 'dryRun' },
+  ...BUDGET_FLAG_SPECS,
 });
 
 /**
@@ -175,6 +177,9 @@ export async function runTask(opts, passthrough, { env = process.env } = {}) {
   if (opts.route !== null && opts.route !== 'auto' && opts.route !== 'off') fail('--route must be "auto" or "off"');
   const verifyArgv = opts.verify.map((/** @type {string} */ line) => parseVerifyCommand(line));
   const seen = inspectRunPassthrough(passthrough);
+  assertNoRunBudgetConflict(passthrough);
+  const budget = createSharedBudget(opts);
+  assertBudgetWithoutContextMcp(budget, opts, seen);
   const verifyWrap = verifyArgv.length > 0 ? verifyContainment(cwd, seen, env) : null;
   const retries = opts.retries ?? TASK_LIMITS.defaultRetries;
   /** @type {string[]} */
@@ -256,6 +261,7 @@ export async function runTask(opts, passthrough, { env = process.env } = {}) {
       verify: verifyArgv,
       retries,
       rollback_on_fail: Boolean(opts.rollbackOnFail),
+      ...(budget.active ? { budget: budget.report() } : {}),
       warnings,
     };
   }
@@ -271,15 +277,32 @@ export async function runTask(opts, passthrough, { env = process.env } = {}) {
   try {
     for (let attempt = 0; attempt <= retries; attempt += 1) {
       const resumed = attempt > 0 && conversationId !== null;
+      // Each attempt runs with what is left of the task's budget.
+      const share = budget.reserve(1);
+      if (!share) {
+        budget.skip(`attempt-${attempt + 1}`);
+        warnings.push(`the task budget was spent after ${attempt} attempt(s); no further attempt was started`);
+        finalStatus = 'BUDGET_EXCEEDED';
+        exitCode = EXIT.BUDGET_EXCEEDED;
+        break;
+      }
       const res = await runAgySubcommand('run', [
         '--prompt-file', currentPrompt,
         ...(resumed && conversationId ? ['--resume', conversationId] : []),
         ...baseArgs,
+        ...budget.runArgs(share),
       ], { cwd, env: childEnv });
+      budget.settle(share, res.json);
       const run = summarizeRun(res);
       /** @type {Attempt} */
       const record = { attempt: attempt + 1, resumed, run, verification: [] };
       attempts.push(record);
+      if (run.exit_code === EXIT.BUDGET_EXCEEDED) {
+        finalStatus = 'BUDGET_EXCEEDED';
+        exitCode = EXIT.BUDGET_EXCEEDED;
+        conversationId = run.conversation_id ?? conversationId;
+        break;
+      }
       if (!run.ok) {
         finalStatus = 'RUN_FAILED';
         exitCode = typeof run.exit_code === 'number' && run.exit_code !== 0 ? run.exit_code : EXIT.AGY_FAILED;
@@ -360,6 +383,7 @@ export async function runTask(opts, passthrough, { env = process.env } = {}) {
     ...(changes.head_moved ? { head_moved: true } : {}),
     ...(gitConfigChanged ? { git_config_changed: gitConfigChanged } : {}),
     rollback,
+    ...(budget.active ? { budget: budget.report() } : {}),
     review_request: {
       instructions: 'Review this diff before accepting the delegated work: check it against the task, the verification results and the project rules. '
         + (rollback.performed ? 'The workspace was rolled back; the diff shows the discarded attempt.' : 'The changes are in the working tree, not committed.')

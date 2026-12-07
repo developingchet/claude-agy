@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { resolveAgyBinary } from './binary.mjs';
+import { applyBudgetOutcome, budgetReport, resolveBudgetPlan } from './budget/plan.mjs';
 import { classifyOutcome } from './classify.mjs';
 import { applyClientOutcome, prepareClientEnforcement } from './client-enforcement.mjs';
 import { EXIT, emitJson, fail, readJsonFileSafe } from './cli.mjs';
@@ -30,6 +31,7 @@ import { classifyProviderOutcome } from './providers/classify.mjs';
 import { prepareProvider, runProviderTransport } from './providers/run.mjs';
 import { createIsolatedSnapshot } from './review.mjs';
 import { buildAgyArgs, loadPromptText, parseRunArgs } from './run-args.mjs';
+import { captureDiffGuard, withRunDiff } from './run-diff.mjs';
 import {
   buildRunEnvelope,
   collectChangedFiles,
@@ -44,6 +46,7 @@ import {
   applyPluginDefaults,
   applyProviderPolicy,
   assertAcpTransportPolicy,
+  assertBudgetTransport,
   buildDiffPrompt,
   checkAutoPreflight,
   checkSandboxCapability,
@@ -99,6 +102,7 @@ async function runAcpTransport(ctx) {
     policyBroker: client?.broker ?? null,
     sandbox: client ? ctx.sandbox : null,
     wrapSpawn: ctx.wrapSpawn,
+    budget: ctx.budgetPlan?.meter ?? null,
   };
   let run = null;
   try {
@@ -131,6 +135,7 @@ async function runStreamJsonTransport(ctx) {
     return await runAgyTurn(resolved, settings.args, effectivePrompt, opts, execCwd, cleanEnv, {
       cancelFile: absCancelFile,
       wrapSpawn: ctx.wrapSpawn,
+      budget: ctx.budgetPlan?.meter ?? null,
       readOnlyPaths: settings.settingsFile ? [path.dirname(settings.settingsFile)] : [],
       onChildPid: (pid, startedAtMs) => streamProgress?.emitChildPid(pid, startedAtMs),
       onInit: (cid) => journal.recordInit(cid),
@@ -144,12 +149,12 @@ async function runStreamJsonTransport(ctx) {
   }
 }
 
-// Under containment the repository's git controls are recorded before the
-// run, so host git after the run can refuse a tree the agent reconfigured.
-function prepareContainedGit(absCwd, opts, preWarnings) {
+// The repository's git controls are recorded before the run, so host git
+// after the run can refuse a tree the agent reconfigured.
+function prepareRunGit(absCwd, opts, preWarnings) {
   const captured = captureRunRepoGuard(absCwd);
   if (captured.error) {
-    preWarnings.push(`Could not record the repository's git configuration before the contained run (${captured.error}); changed files will not be collected.`);
+    preWarnings.push(`Could not record the repository's git configuration before the run (${captured.error}); changed files will not be collected.`);
   }
   return {
     guard: captured.guard,
@@ -223,6 +228,7 @@ export async function cmdRun(argv) {
   if (isAgy) {
     resolveEnforcement(opts, preWarnings);
     assertAcpTransportPolicy(opts);
+    assertBudgetTransport(opts);
     syncedPerms = loadSyncedPermissions(opts, absCwd, homeDir, preWarnings);
     reconcileRequestedEffort(opts, preWarnings);
   }
@@ -235,7 +241,9 @@ export async function cmdRun(argv) {
   const journal = createRunJournal(journalCacheDir, crypto.randomUUID(), absCwd, opts);
 
   let isolatedSnap = null;
+  /** @type {ReturnType<typeof createProgressTracker> | null} */
   let progressTracker = null;
+  /** @type {ReturnType<typeof createStreamProgressEmitter> | null} */
   let streamProgress = null;
 
   try {
@@ -262,6 +270,10 @@ export async function cmdRun(argv) {
       prepared = prepareProvider(adapter, opts, cacheDir);
       cleanEnv = prepared.cleanEnv;
     }
+    // Settled once the model is resolved and before anything is launched: a
+    // cost budget needs a priced model, and a quota below --min-quota
+    // refuses the run (exit 18).
+    const budgetPlan = resolveBudgetPlan({ opts, providerId: adapter.id, env: process.env, warnings: preWarnings });
     // Decided before any turn starts: a host that cannot contain the run
     // refuses it (exit 17) instead of running the CLI uncontained.
     const containPlan = prepareContainment({
@@ -282,12 +294,14 @@ export async function cmdRun(argv) {
     if (opts.isolated) {
       isolatedSnap = createIsolatedSnapshot({ cwd: absCwd, gitEnv: cleanEnv });
       execCwd = isolatedSnap.snapshotDir;
-    } else if (containPlan) {
-      gitCtx = prepareContainedGit(absCwd, opts, preWarnings);
+    } else if (containPlan || !opts.noGitDiff) {
+      // Every run that leaves the workspace writable may plant git filters,
+      // hooks or config; recording the guard first lets the post-run git
+      // calls refuse a reconfigured tree instead of running what it names.
+      gitCtx = prepareRunGit(absCwd, opts, preWarnings);
       if (gitCtx.guard && !opts.noGitDiff) preGit = snapshotGitWorkspace(absCwd, process.env, { runGit: gitCtx.runGit });
-    } else if (!opts.noGitDiff) {
-      preGit = snapshotGitWorkspace(absCwd);
     }
+    const diffGuard = preGit?.isGitRepo && !gitCtx ? captureDiffGuard(absCwd) : null;
 
     if (opts.progressFile !== null) {
       progressTracker = createProgressTracker(opts.progressFile, progressMeta(opts));
@@ -296,19 +310,28 @@ export async function cmdRun(argv) {
 
     streamProgress = createStreamProgressEmitter(opts.streamProgress, progressMeta(opts), process.env);
     streamProgress.start();
+    if (budgetPlan) {
+      budgetPlan.meter.onChange((snap) => {
+        progressTracker?.onBudget(snap);
+        streamProgress?.onBudget(snap);
+      });
+      progressTracker?.onBudget(budgetPlan.meter.snapshot());
+      streamProgress?.onBudget(budgetPlan.meter.snapshot());
+    }
 
     const wrapSpawn = createSpawnWrapper(containPlan, [execCwd, ...absAddDirs], {
       gitProtectPaths: gitCtx?.guard ? gitProtectPaths(gitCtx.guard) : [],
     });
     const turnCtx = {
       opts, resolved, execCwd, effectivePrompt, cleanEnv, absCancelFile, absAddDirs, parsedSchema, validatedSchema,
-      syncedPerms, preWarnings, progressTracker, streamProgress, journal, homeDir, sandbox, wrapSpawn,
+      syncedPerms, preWarnings, progressTracker, streamProgress, journal, homeDir, sandbox, wrapSpawn, budgetPlan,
     };
     let run;
     if (!isAgy) {
       run = await runProviderTransport({
         adapter, prepared, opts, execCwd, absAddDirs, effectivePrompt, absCancelFile, parsedSchema, preWarnings, wrapSpawn,
         hooks: {
+          budget: budgetPlan?.meter ?? null,
           onChildPid: (pid, startedAtMs) => streamProgress?.emitChildPid(pid, startedAtMs),
           onInit: (cid) => journal.recordInit(cid),
           onEvent: (ev, stepsSeen) => {
@@ -331,12 +354,20 @@ export async function cmdRun(argv) {
     if (createdConfigFiles.length > 0) {
       preWarnings.push(`UNPROTECTED CONFIGURATION CREATED: the contained run created ${createdConfigFiles.join(', ')}, which a later uncontained run of the CLI loads. Inspect or remove them before running the CLI without containment.`);
     }
-    const outcome = isAgy
+    const baseOutcome = isAgy
       ? applyClientOutcome(
         classifyOutcome({ ...run, parsedSchema, readOnly: opts.readOnly }),
         run.clientPolicy ?? null,
       )
       : classifyProviderOutcome(adapter, run, { parsedSchema, readOnly: opts.readOnly });
+    const outcome = applyBudgetOutcome(baseOutcome, budgetPlan, {
+      budgetStopped: Boolean(run.budgetStopped),
+      conversationId: run.result?.conversation_id ?? run.conversationId ?? null,
+    });
+    const budget = budgetPlan ? budgetReport(budgetPlan) : null;
+    if (budget && (budget.limits.tokens !== null || budget.limits.cost_usd !== null) && run.promptDispatched && !budget.live) {
+      preWarnings.push('The CLI reported no usage while the turn ran, so the token or cost budget was checked only against the final result.');
+    }
     const { output, responseNonce } = prepareRunOutput(run, outcome, opts, preWarnings);
 
     const durationMs = Date.now() - startedAt;
@@ -344,13 +375,27 @@ export async function cmdRun(argv) {
     const finalModel = run.result?.model ?? run.model ?? opts.model ?? null;
     const modeLabel = runModeLabel(opts);
 
-    const envelope = buildRunEnvelope({
+    const builtEnvelope = buildRunEnvelope({
       opts, run, outcome, output, changedFiles, responseNonce, modeLabel, finalConvId, finalModel,
       agyVersion, resumedFrom, diffSummary, syncedPerms, absCwd, durationMs,
       providerVersion: prepared?.version ?? null,
       providerModeEnforcement: isAgy ? null : adapter.modes[prepared?.mode ?? 'read-only'].enforcement,
       containment: containmentProvenance(containPlan, { createdConfigFiles }),
+      budget,
     });
+    // The diff is taken once the envelope names what a policy refused, so
+    // refused files stay out of it.
+    const envelope = changedFiles
+      ? {
+        ...builtEnvelope,
+        changed_files: withRunDiff(builtEnvelope.changed_files, builtEnvelope, {
+          repoRoot: preGit?.repoRoot ?? null,
+          baseHead: preGit?.head ?? null,
+          runGit: gitCtx?.runGit ?? null,
+          guard: diffGuard,
+        }),
+      }
+      : builtEnvelope;
 
     journal.recordResult(envelope, { finalConvId, finalModel, modeLabel, durationMs, dispatched: run.dispatched });
 

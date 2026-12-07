@@ -148,6 +148,24 @@
       "title": "Permission question timeout (seconds)",
       "description": "Under client enforcement, how long a permission question waits for your answer before it is denied (default 120, 1-3600).",
       "default": 120
+    },
+    "max_tokens": {
+      "type": "number",
+      "title": "Token budget per run",
+      "description": "Stop a run once its input, output and thinking tokens pass this many (0 disables, max 1000000000). Usage arrives after each step, so a run can end above the limit by one step. --max-tokens can lower it but not raise it; project settings can only lower it. Runs whose CLI reports usage only at the end (codex, gemini, and AGY over ACP, which client enforcement uses) are refused while it is set.",
+      "default": 0
+    },
+    "max_cost": {
+      "type": "number",
+      "title": "Estimated cost budget per run (USD)",
+      "description": "Stop a run once its estimated cost passes this many US dollars (0 disables). The estimate uses price_usd_per_mtok of the model's family in scripts/lib/orchestrate/models.json; a run on a model without a price is refused rather than guessed. --max-cost and project settings can only lower it. Refused like max_tokens where usage arrives only at the end.",
+      "default": 0
+    },
+    "min_quota": {
+      "type": "number",
+      "title": "Minimum remaining quota (percent)",
+      "description": "Refuse to start an AGY run when the cached quota of the model's group (from /agy-quota or route, at most an hour old) is below this percentage (0 disables, max 100). Unknown quota is a warning unless --require-quota is passed. --min-quota and project settings can only raise it.",
+      "default": 0
     }
   }
 }

@@ -12,6 +12,7 @@ import { validateDirectoryPath } from '../host-env.mjs';
 import { atomicWriteFile } from '../journal.mjs';
 import { collectGitDiffContext, redactSecrets } from '../review.mjs';
 import { inspectRunPassthrough, parseFlags, parseTarget, targetArgs } from './args.mjs';
+import { BUDGET_FLAG_SPECS, assertNoRunBudgetConflict, createSharedBudget } from './budget.mjs';
 import { runAgySubcommand, summarizeRun } from './child-run.mjs';
 import { isSafeRef } from './git-ops.mjs';
 
@@ -51,6 +52,7 @@ const REVIEW_FLAGS = {
   '--focus': { type: 'string', key: 'focus' },
   '--max-diff-chars': { type: 'int', key: 'maxDiffChars', min: 2000, max: 400000 },
   '--concurrency': { type: 'int', key: 'concurrency', min: 1, max: REVIEW_LIMITS.maxReviewers },
+  ...BUDGET_FLAG_SPECS,
 };
 
 /**
@@ -188,6 +190,8 @@ export async function runReview(opts, passthrough, { env = process.env } = {}) {
   if (!isSafeRef(opts.diff)) fail(`Invalid --diff base ref: ${opts.diff}`);
   const seen = inspectRunPassthrough(passthrough);
   if (seen.model || seen.provider) fail('Pass models and providers with --reviewers provider:model, not after "--"');
+  assertNoRunBudgetConflict(passthrough);
+  const budget = createSharedBudget(opts);
   const cwd = validateDirectoryPath(opts.cwd ?? process.cwd(), '--cwd');
   const targets = (opts.reviewers.length ? opts.reviewers : ['default']).map((/** @type {string} */ r) => (
     r === 'default' ? { provider: null, model: null } : parseTarget(r)
@@ -215,11 +219,24 @@ export async function runReview(opts, passthrough, { env = process.env } = {}) {
   /** @type {any[]} */
   const reviewers = new Array(targets.length);
   let next = 0;
+  let running = 0;
   try {
     await Promise.all(Array.from({ length: Math.min(limit, targets.length) }, async () => {
       while (next < targets.length) {
         const i = next;
         next += 1;
+        // Reviewers that start together split what is left of the budget.
+        const share = budget.reserve(Math.min(limit - running, targets.length - i));
+        if (!share) {
+          budget.skip(labels[i]);
+          reviewers[i] = {
+            id: labels[i], provider: targets[i].provider, model: targets[i].model, ok: false, status: 'NOT_STARTED',
+            exit_code: null, conversation_id: null, finding_count: 0, findings: [],
+            error: 'the review budget was spent before this reviewer started',
+          };
+          continue;
+        }
+        running += 1;
         const res = await runAgySubcommand('run', [
           '--read-only', '--no-git-diff', '--no-journal',
           '--prompt-file', promptFile,
@@ -227,7 +244,10 @@ export async function runReview(opts, passthrough, { env = process.env } = {}) {
           '--cwd', cwd,
           ...targetArgs(targets[i]),
           ...passthrough,
+          ...budget.runArgs(share),
         ], { cwd, env });
+        running -= 1;
+        budget.settle(share, res.json);
         const run = summarizeRun(res, 2000);
         const findings = run.ok ? normalizeFindings(run.structured_output) : null;
         reviewers[i] = {
@@ -241,6 +261,7 @@ export async function runReview(opts, passthrough, { env = process.env } = {}) {
           finding_count: findings ? findings.length : 0,
           findings: findings ?? [],
           error: run.ok && findings === null ? 'the reviewer did not return a findings array' : run.error,
+          ...(run.budget ? { budget: run.budget } : {}),
         };
       }
     }));
@@ -254,16 +275,18 @@ export async function runReview(opts, passthrough, { env = process.env } = {}) {
   const warnings = [];
   if (diff.truncated) warnings.push(`the diff was cut to ${maxChars} bytes; reviewers saw only part of it`);
   if (answered.length < reviewers.length) warnings.push(`${reviewers.length - answered.length} reviewer(s) returned no usable findings`);
+  if (budget.limited) warnings.push('the review budget stopped a reviewer or kept one from starting (see budget)');
   const ok = answered.length > 0;
   return {
     ok,
-    status: ok ? (answered.length === reviewers.length ? 'SUCCESS' : 'PARTIAL') : 'AGY_FAILED',
-    exit_code: ok ? EXIT.SUCCESS : EXIT.AGY_FAILED,
+    status: ok ? (answered.length === reviewers.length ? 'SUCCESS' : 'PARTIAL') : (budget.limited ? 'BUDGET_EXCEEDED' : 'AGY_FAILED'),
+    exit_code: ok ? EXIT.SUCCESS : (budget.limited ? EXIT.BUDGET_EXCEEDED : EXIT.AGY_FAILED),
     base: opts.diff,
     diff_bytes: diff.bytes,
     diff_truncated: diff.truncated,
     reviewers,
     ...aggregate,
+    ...(budget.active ? { budget: budget.report() } : {}),
     warnings,
   };
 }

@@ -108,5 +108,6 @@ export function summarizeRun(res, maxResponseChars = 4000) {
     warnings: Array.isArray(env?.warnings) ? env.warnings : [],
     denied_actions: Array.isArray(env?.denied_actions) ? env.denied_actions : [],
     changed_files: env?.changed_files ?? null,
+    ...(env?.budget ? { budget: env.budget } : {}),
   };
 }

@@ -11,6 +11,7 @@
 //   new-session        resumes report a different session id than requested
 //   guard              (gemini) the warning printed when --admin-policy is ignored
 //   login              (gemini) the manual sign-in flow, waiting for a code
+//   usage-hang         (copilot, opencode) two model requests' usage, then no output until killed
 //   hang               no output until killed
 //
 // FAKE_PROVIDER_LOG names a file that receives one JSON line per invocation:
@@ -161,6 +162,11 @@ function copilotRun(argv, scenario) {
     out({ type: 'tool.execution_start', data: { toolCallId: 'call-1', toolName: 'create', arguments: { path: 'a.txt' } } });
     return hang();
   }
+  if (scenario === 'usage-hang') {
+    out({ type: 'assistant.usage', data: { model: 'claude-sonnet-4.5', inputTokens: 300, outputTokens: 40 } });
+    out({ type: 'assistant.usage', data: { model: 'claude-sonnet-4.5', inputTokens: 400, outputTokens: 60 } });
+    return hang();
+  }
   if (scenario === 'denied') {
     out({ type: 'tool.execution_start', data: { toolCallId: 'call-1', toolName: 'bash', arguments: { command: 'rm -rf build' } } });
     out({ type: 'tool.execution_complete', data: { toolCallId: 'call-1', success: false, error: { message: 'Permission denied and could not request permission from user' } } });
@@ -190,6 +196,11 @@ function opencodeRun(argv, scenario) {
   }
   if (scenario === 'write-tool') {
     out({ ...base(), type: 'tool_use', part: { id: 'prt_1', tool: 'write', state: { status: 'completed', input: { filePath: 'a.txt' } } } });
+    return hang();
+  }
+  if (scenario === 'usage-hang') {
+    out({ ...base(), type: 'step_finish', part: { tokens: { input: 300, output: 40, reasoning: 10, cache: { read: 0, write: 0 } }, cost: 0 } });
+    out({ ...base(), type: 'step_finish', part: { tokens: { input: 400, output: 60, reasoning: 0, cache: { read: 200, write: 0 } }, cost: 0 } });
     return hang();
   }
   if (scenario === 'denied') {

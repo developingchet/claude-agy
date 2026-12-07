@@ -54,6 +54,7 @@
   "quota": {
     "low_fraction": 0.2,
     "exhausted_fraction": 0.02,
-    "cache_seconds": 600
+    "cache_seconds": 600,
+    "budget_cache_seconds": 3600
   }
 }

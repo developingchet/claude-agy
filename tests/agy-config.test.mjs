@@ -339,6 +339,9 @@ test('33. userConfig loader precedence (user < project < project.local < CLAUDE_
       containment: 'off',
       permission_answer_timeout: '120',
       default_provider: 'agy',
+      max_tokens: '',
+      max_cost: '',
+      min_quota: '',
     });
     const sourceKinds = (docRes.json?.plugin_config?.sources ?? []).map((s) => s.kind);
     assert.deepEqual(sourceKinds, ['user', 'project', 'project_local', 'env']);

@@ -7,11 +7,19 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { register } from '../hooks/register.mjs';
+import {
+  boundDiff,
+  formatStatsReport,
+  refusedTargets,
+  resumeInstruction,
+  summarizeEnvelope,
+} from '../hooks/run-detail.mjs';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(THIS_DIR, '..');
 const FAKE_AGY = path.join(THIS_DIR, 'fake-agy.mjs');
 const REGISTER_PATH = path.join(REPO_ROOT, 'hooks', 'register.mjs');
+const RUN_DETAIL_PATH = path.join(REPO_ROOT, 'hooks', 'run-detail.mjs');
 const HOOKS_JSON_PATH = path.join(REPO_ROOT, 'hooks', 'hooks.json');
 
 function makeTempDir(prefix = 'claude-agy-mod-test-') {
@@ -106,6 +114,12 @@ function createModHarness({
   const uiLogs = [];
   const paneCloses = [];
   const uiAsks = [];
+  const toasts = [];
+  const promptFills = [];
+  const copies = [];
+  let promptBox = { text: '', cursor: 0 };
+  let promptFillResult = { isFilled: true };
+  let copyResult = { isCopied: true };
   let askAnswer = async () => { throw new Error('dismissed'); };
   let paneOpenResult = { isPlaced: true };
 
@@ -149,6 +163,13 @@ function createModHarness({
       const flat = children === undefined ? [] : (Array.isArray(children) ? children.flat(Infinity) : [children]);
       return { type: 'Text', props: rest, children: flat.filter((c) => c !== null && c !== undefined && c !== false) };
     },
+    Button(props = {}) {
+      assert.equal(typeof props.onPress, 'function', 'a Button needs an onPress closure');
+      return { type: 'Button', props, children: [] };
+    },
+    Code(props = {}) {
+      return { type: 'Code', props, children: [] };
+    },
   };
 
   const $ = {
@@ -186,6 +207,15 @@ function createModHarness({
         fs.writeFileSync(filePath, text, 'utf8');
       },
     },
+    prompt: {
+      async read() {
+        return promptBox;
+      },
+      async fill(request) {
+        promptFills.push(request);
+        return promptFillResult;
+      },
+    },
     state: {
       async get(ref) {
         const k = stateKey(ref);
@@ -221,7 +251,13 @@ function createModHarness({
       log(text, opts) {
         uiLogs.push({ text, to: opts?.to || 'transcript' });
       },
-      toast() {},
+      toast(text, opts) {
+        toasts.push({ text, opts });
+      },
+      async copy(request) {
+        copies.push(request);
+        return copyResult;
+      },
       status() {},
       async ask(question, opts) {
         uiAsks.push({ question, opts });
@@ -379,6 +415,12 @@ function createModHarness({
     uiLogs,
     paneCloses,
     uiAsks,
+    toasts,
+    promptFills,
+    copies,
+    setPromptBox(box) { promptBox = box; },
+    setPromptFillResult(result) { promptFillResult = result; },
+    setCopyResult(result) { copyResult = result; },
     setAskAnswer(fn) { askAnswer = fn; },
     setPaneOpenResult(result) { paneOpenResult = result; },
     setCwd(nextCwd) { currentCwd = nextCwd; },
@@ -461,6 +503,20 @@ test('Mod 1. Static VM compliance audit (zero Node globals, zero timers, zero ha
     );
   }
   assert.equal(/\bconst\s+onAbort\b/.test(src), false, 'Must not declare nested onAbort closure capturing $');
+
+  // The hooks module imports only plugin files, and those hold to the same
+  // rules with no engine access of their own.
+  const imports = [...src.matchAll(/^import\s[\s\S]*?from\s+['"]([^'"]+)['"]/gm)].map((m) => m[1]);
+  assert.deepEqual(imports, ['./run-detail.mjs']);
+  const helperSrc = fs.readFileSync(RUN_DETAIL_PATH, 'utf8');
+  assert.equal(/^\s*import\s/m.test(helperSrc), false, 'run-detail.mjs imports nothing');
+  assert.equal(/\bimport\s*\(|\brequire\s*\(|\bBuffer\b|\beval\s*\(|\bnew\s+Function\b/.test(helperSrc), false);
+  assert.equal(/\b(?:setTimeout|setInterval|clearTimeout|clearInterval)\b/.test(helperSrc), false);
+  assert.equal(/\bprocess\b/.test(helperSrc), false, 'run-detail.mjs has no process references');
+  assert.equal(/\$\./.test(helperSrc), false, 'run-detail.mjs makes no engine calls');
+  for (const [name, text] of [['register.mjs', src], ['run-detail.mjs', helperSrc]]) {
+    assert.equal(/[^\x00-\x7e]/.test(text), false, `${name} spells every non-ASCII character as an escape`);
+  }
 
   // Gating hooks carry .catch
   assert.match(src, /'agent\.spawn'[\s\S]*?\.catch\(/);
@@ -571,7 +627,7 @@ test('Mod 3. Registers the four AGY roles (model: inherit, omitClaudeMd: true) a
 
     assert.deepEqual(
       h.registeredCommands.map((c) => c.name),
-      ['agy-doctor', 'agy-models', 'agy-quota', 'agy-runs', 'agy-agents', 'agy-conversations', 'agy-status', 'agy-pane'],
+      ['agy-doctor', 'agy-models', 'agy-quota', 'agy-runs', 'agy-agents', 'agy-conversations', 'agy-status', 'agy-pane', 'agy-stats'],
     );
 
     const origin = { kind: 'composer' };
@@ -1521,6 +1577,17 @@ test('Mod 9b. configured containment is forwarded to every role; off adds nothin
   });
 });
 
+test('Mod 9c. configured budgets are forwarded as run flags; zero means none', async () => {
+  await withTempDir(async (dir) => {
+    const h = createModHarness({ cwd: dir, tempDir: dir, options: { max_tokens: 5000, max_cost: '0.25', min_quota: 0 } });
+    await runClientEnforcedTurn(h, dir, 'budget-agent', 'budget-turn');
+    const argv = h.processSpawns.at(-1).argv;
+    assert.equal(argv[argv.indexOf('--max-tokens') + 1], '5000');
+    assert.equal(argv[argv.indexOf('--max-cost') + 1], '0.25');
+    assert.equal(argv.includes('--min-quota'), false);
+  });
+});
+
 test('Mod 10. an "AGY provider:" header selects the provider CLI and keeps AGY-only defaults out of its run', async () => {
   await withTempDir(async (dir) => {
     const h = createModHarness({
@@ -1560,5 +1627,253 @@ test('Mod 10. an "AGY provider:" header selects the provider CLI and keeps AGY-o
     const refused = await h.dispatchStream('turn.step', { agentId: 'bad-agent', turnId: 'bad-turn', index: 0, model: 'test' }, async function* () { throw new Error('core'); });
     assert.match(refused.result.answer, /not supported/);
     assert.equal(h.processSpawns.length, launches);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 11. Run pane actions, drill-down and the diff it draws
+// ---------------------------------------------------------------------------
+const SAMPLE_DIFF = [
+  'diff --git a/src/app.js b/src/app.js',
+  'index 1111111..2222222 100644',
+  '--- a/src/app.js',
+  '+++ b/src/app.js',
+  '@@ -1,2 +1,2 @@',
+  ' const a = 1;',
+  '-const b = 2;',
+  '+const b = 3;',
+  'diff --git a/secrets/.env b/secrets/.env',
+  '--- a/secrets/.env',
+  '+++ b/secrets/.env',
+  '@@ -1 +1 @@',
+  '-TOKEN=old',
+  '+TOKEN=new',
+  'diff --git a/docs/notes.md b/docs/notes.md',
+  '--- a/docs/notes.md',
+  '+++ b/docs/notes.md',
+  '@@ -1,3 +1,3 @@',
+  ' one',
+  '-two',
+].join('\n');
+
+function sampleEnvelope(cwd) {
+  return {
+    ok: false,
+    status: 'PERMISSION_DENIED',
+    exit_code: 15,
+    error: 'A write the client policy refused stopped the run.',
+    usage: { input_tokens: 1200, output_tokens: 345 },
+    denied_actions: [],
+    warnings: ['NOT REVERTED: 1 change(s) refused by the client policy remain in place'],
+    policy_decisions: [{ tool: 'Read', target: 'README.md', decision: 'allow', source: 'rule', rule: 'Read(*)' }],
+    policy_violations: [{ tool: 'write_file', access: 'write', path: path.join(cwd, 'secrets', '.env'), decision: 'deny', rule: 'Edit(secrets/**)', reason: 'refused write', reverted: false }],
+    changed_files: { is_git_repo: true, added: [], modified: ['src/app.js', 'secrets/.env', 'docs/notes.md'], deleted: [], diff: SAMPLE_DIFF },
+  };
+}
+
+function treeText(node) {
+  if (node === null || node === undefined) return '';
+  if (typeof node === 'string') return node;
+  if (node.type === 'Text') return node.children.map(treeText).join('');
+  if (node.type === 'Button' || node.type === 'Code') return '';
+  return (node.children || []).map(treeText).filter(Boolean).join('\n');
+}
+
+function findAll(node, pred, out = []) {
+  if (!node || typeof node !== 'object') return out;
+  if (pred(node)) out.push(node);
+  for (const child of node.children || []) findAll(child, pred, out);
+  return out;
+}
+
+test('Mod 11a. the run detail keeps whole hunks of files no policy refused, within its bounds', () => {
+  const env = sampleEnvelope('/work/repo');
+  const refused = refusedTargets(env);
+  assert.deepEqual(refused, { paths: ['/work/repo/secrets/.env'], all: false });
+  const diff = boundDiff(SAMPLE_DIFF, refused);
+  assert.equal(diff.omitted, 1, 'the refused file is left out');
+  assert.equal(diff.files, 1, 'the cut-short hunk of docs/notes.md is dropped, not drawn half');
+  assert.match(diff.text, /^--- a\/src\/app\.js\n\+\+\+ b\/src\/app\.js\n@@ -1,2 \+1,2 @@/);
+  assert.doesNotMatch(diff.text, /TOKEN|two/);
+
+  const tight = boundDiff(SAMPLE_DIFF, { paths: [], all: false }, { maxChars: 60 });
+  assert.equal(tight.truncated, true);
+  assert.equal(tight.text, '', 'a hunk that does not fit is left out whole');
+
+  const pathless = boundDiff(SAMPLE_DIFF, { paths: [], all: true });
+  assert.equal(pathless.text, '', 'a refused write without a path clears no file');
+
+  const detail = summarizeEnvelope(env);
+  assert.deepEqual(detail.usage, { input_tokens: 1200, output_tokens: 345 });
+  assert.equal(detail.policyViolations[0].decision, 'deny');
+  assert.equal(detail.diffOmitted, 1);
+  assert.equal(summarizeEnvelope({ ok: true, warnings: ['bidi \u202e text\u0007'] }).warnings[0], 'bidi text');
+  assert.equal(summarizeEnvelope(null), null);
+
+  assert.match(resumeInstruction({ conversationId: 'conv-9', subagentType: 'agy:reviewer', provider: 'codex' }), /agy:reviewer.*"AGY resume: conv-9" and "AGY provider: codex"/);
+  assert.equal(resumeInstruction({ conversationId: 'bad id; rm -rf' }), null);
+});
+
+test('Mod 11b. the run pane cancels, force-stops, resumes and drills into a run', async () => {
+  await withTempDir(async (dir) => {
+    const h = createModHarness({ cwd: dir, tempDir: dir });
+    const renderPane = (props = {}) => h.dispatch('ui.render', { component: 'Pane', requestId: 'agy-run-transcript', props }, async () => ({ core: true }));
+    const press = (element) => h.dispatch('ui.press', { plugin: 'agy', element, component: 'Pane', requestId: 'agy-run-transcript', surface: 'terminal' }, async (e) => ({ element: e.element, passed: true }));
+    const buttonKeys = (tree) => findAll(tree, (n) => n.type === 'Button').map((b) => b.props.key);
+    const cancelFile = path.join(dir, 'agy-cancel-live.flag');
+    const now = Date.now();
+    await h.$.state.set({ plugin: 'agy', key: 'runs' }, {
+      live: {
+        agentId: 'live', role: 'worker', subagentType: 'agy:worker', status: 'running', cancelFile, agyPid: null,
+        startedAt: now - 5000, updatedAt: now, steps: 2, elapsedMs: 4200, transcript: ['[AGY step 2] edit_file (ACTIVE)'],
+      },
+      done: {
+        agentId: 'done', role: 'worker', subagentType: 'agy:worker', provider: 'agy', status: 'error', exitCode: 15,
+        conversationId: 'conv-done', model: 'flash', mode: 'client', transport: 'acp', updatedAt: now - 100,
+        durationMs: 9100, transcript: ['[AGY step 1] write_file (DONE)'], detail: summarizeEnvelope(sampleEnvelope(dir)),
+      },
+    });
+
+    let tree = await renderPane({ bodyColumns: 100, placement: 'dock' });
+    assert.deepEqual(buttonKeys(tree), ['agy-details:live', 'agy-cancel:live', 'agy-details:done', 'agy-resume:done']);
+    assert.match(treeText(tree), /tokens in 1,200 \| out 345 \| total 1,545/);
+    assert.match(treeText(tree), /4\.2s/);
+
+    // Cancel writes the cancel file; force stop needs the recorded PID.
+    assert.deepEqual(await press('agy-cancel:live'), { element: 'agy-cancel:live' });
+    assert.equal(fs.readFileSync(cancelFile, 'utf8'), 'aborted\n');
+    let runs = (await h.$.state.get({ plugin: 'agy', key: 'runs' })).value;
+    assert.ok(Number.isFinite(runs.live.cancelRequestedAt));
+    assert.match(runs.live.transcript.at(-1), /cancel\] requested/);
+    tree = await renderPane({ bodyColumns: 100 });
+    assert.match(treeText(tree), /AGY worker - running \(cancel requested\)/);
+    assert.deepEqual(buttonKeys(tree).filter((k) => k.endsWith(':live')), ['agy-details:live']);
+
+    const goneChild = spawnSync(process.execPath, ['-e', '0']);
+    await h.$.state.set({ plugin: 'agy', key: 'runs' }, { ...runs, live: { ...runs.live, agyPid: goneChild.pid } });
+    tree = await renderPane({ bodyColumns: 100 });
+    assert.ok(buttonKeys(tree).includes('agy-stop:live'));
+    await press('agy-stop:live');
+    const killCall = h.processRuns.find((r) => r.argv.includes('kill-pids'));
+    assert.ok(killCall && killCall.argv.includes('--trusted'));
+    runs = (await h.$.state.get({ plugin: 'agy', key: 'runs' })).value;
+    assert.equal(runs.live.status, 'aborted');
+
+    // Resume fills the prompt box, appending to a draft the person has typed.
+    await press('agy-resume:done');
+    assert.equal(h.promptFills.at(-1).mode, 'replace');
+    assert.match(h.promptFills.at(-1).text, /^Continue AGY conversation conv-done with the agy:worker subagent: .*"AGY resume: conv-done"/);
+    h.setPromptBox({ text: 'draft', cursor: 5 });
+    await press('agy-resume:done');
+    assert.equal(h.promptFills.at(-1).mode, 'append');
+    h.setPromptFillResult({ isFilled: false, refusal: 'no_composer' });
+    await press('agy-resume:done');
+    assert.match(h.copies.at(-1).text, /AGY resume: conv-done/);
+    assert.equal(h.copies.at(-1).surface, 'terminal');
+    h.setCopyResult({ isCopied: false, reason: 'no clipboard' });
+    await press('agy-resume:done');
+    assert.match(h.toasts.at(-1).text, /^To resume: Continue AGY conversation conv-done/);
+
+    // Details: quota, policy, warnings, changed files and the filtered diff.
+    await press('agy-details:done');
+    assert.equal((await h.$.state.get({ plugin: 'agy', key: 'pane_selected' })).value, 'done');
+    tree = await renderPane({ bodyColumns: 100 });
+    const text = treeText(tree);
+    assert.deepEqual(buttonKeys(tree), ['agy-back', 'agy-resume:done']);
+    assert.match(text, /provider agy \| model flash \| mode client \| transport acp/);
+    assert.match(text, /tokens: in 1,200 \| out 345 \| total 1,545/);
+    assert.match(text, /Policy decisions \(1\)\nallow Read: README\.md \(rule, Read\(\*\)\)/);
+    assert.match(text, /Policy violations \(1\)\ndeny write: .*\.env - refused/);
+    assert.match(text, /Changed files \(3\)\n~ src\/app\.js/);
+    assert.match(text, /1 file\(s\) left out: a policy refused them/);
+    const code = findAll(tree, (n) => n.type === 'Code');
+    assert.equal(code.length, 1);
+    assert.equal(code[0].props.format, 'diff');
+    assert.match(code[0].props.source, /\+const b = 3;/);
+    assert.doesNotMatch(code[0].props.source, /TOKEN/);
+
+    // A narrow pane stacks its buttons, cuts its lines, and the diff truncates instead of wrapping.
+    tree = await renderPane({ bodyColumns: 40 });
+    const row = findAll(tree, (n) => n.type === 'Box' && n.children.some((c) => c.type === 'Button'))[0];
+    assert.equal(row.props.flexDirection, 'column');
+    assert.ok(treeText(tree).split('\n').every((line) => line.length <= 39));
+    assert.equal(findAll(tree, (n) => n.type === 'Code')[0].props.wrap, 'truncate-end');
+
+    await press('agy-back');
+    assert.equal((await h.$.state.get({ plugin: 'agy', key: 'pane_selected' })).value, null);
+    tree = await renderPane({ bodyColumns: 100, placement: 'widget' });
+    assert.deepEqual(buttonKeys(tree), [], 'a widget seat draws a glance with no controls');
+    assert.match(treeText(tree), /^AGY worker - aborted\nAGY worker \[flash\] - error$/);
+
+    // Presses outside the pane's own buttons pass through, and a stale selection falls back to the overview.
+    assert.deepEqual(await press('something-else'), { element: 'something-else', passed: true });
+    await h.$.state.set({ plugin: 'agy', key: 'pane_selected' }, 'gone');
+    assert.match(treeText(await renderPane()), /AGY worker - aborted/);
+    await press('agy-details:gone');
+    assert.match(h.toasts.at(-1).text, /no longer tracked/);
+  });
+});
+
+test('Mod 11c. an "AGY resume:" header resumes that conversation and a malformed one launches nothing', async () => {
+  await withTempDir(async (dir) => {
+    const h = createModHarness({ cwd: dir, tempDir: dir, extraEnv: { CLAUDE_AGY_CACHE_DIR: path.join(dir, 'cache') } });
+    await h.dispatch('session.start', { cwd: dir, surface: 'terminal', isInteractive: true }, async (e) => e);
+    const task = 'AGY resume: conv-earlier\nAdd the missing test.';
+    await h.dispatch('agent.spawn', { subagentType: 'agy:worker', prompt: task, cwd: dir }, async () => ({ agentId: 'resume-agent' }));
+    await h.dispatch('turn.start', { agentId: 'resume-agent', turnId: 'resume-turn', text: task }, async (e) => e);
+    await h.dispatchStream('turn.step', { agentId: 'resume-agent', turnId: 'resume-turn', index: 0, model: 'test' }, async function* () { throw new Error('core'); });
+    const argv = h.processSpawns.at(-1).argv;
+    assert.equal(argv[argv.indexOf('--resume') + 1], 'conv-earlier');
+    assert.equal(h.processSpawns.at(-1).input, 'Add the missing test.');
+    const runs = (await h.$.state.get({ plugin: 'agy', key: 'runs' })).value;
+    assert.equal(runs['resume-agent'].detail.status, 'SUCCESS', 'the finished run keeps its envelope summary for the pane');
+
+    const bad = 'AGY resume: not an id!\nAdd the missing test.';
+    await h.dispatch('agent.spawn', { subagentType: 'agy:worker', prompt: bad, cwd: dir }, async () => ({ agentId: 'bad-resume' }));
+    await h.dispatch('turn.start', { agentId: 'bad-resume', turnId: 'bad-turn', text: bad }, async (e) => e);
+    const launches = h.processSpawns.length;
+    const refused = await h.dispatchStream('turn.step', { agentId: 'bad-resume', turnId: 'bad-turn', index: 0, model: 'test' }, async function* () { throw new Error('core'); });
+    assert.match(refused.result.answer, /not a conversation id/);
+    assert.equal(h.processSpawns.length, launches);
+  });
+});
+
+test('Mod 12. /agy-stats summarizes the run journal as text or JSON', async () => {
+  await withTempDir(async (dir) => {
+    const cacheDir = path.join(dir, 'cache');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const recent = new Date(Date.now() - 3600 * 1000).toISOString();
+    const old = new Date(Date.now() - 10 * 24 * 3600 * 1000).toISOString();
+    const entries = [
+      { run_id: 'r1', provider: 'agy', model: 'flash', mode: 'auto', transport: 'stream-json', status: 'SUCCESS', exit_code: 0, duration_ms: 1000, started_at: recent, usage: { input_tokens: 100, output_tokens: 20 } },
+      { run_id: 'r2', provider: 'codex', model: 'gpt-5.4-mini', mode: 'read-only', transport: 'stream-json', status: 'TIMEOUT', exit_code: 12, duration_ms: 3000, started_at: recent, error: 'Timed out', policy_denial_count: 1, policy_violation_count: 0, denied_action_count: 2 },
+      { run_id: 'r3', provider: 'agy', model: 'flash', mode: 'auto', transport: 'acp', status: 'SUCCESS', exit_code: 0, duration_ms: 5000, started_at: old },
+    ];
+    fs.writeFileSync(path.join(cacheDir, 'runs.jsonl'), entries.map((entry) => `${JSON.stringify(entry)}\n`).join(''));
+    const h = createModHarness({ cwd: dir, tempDir: dir, extraEnv: { CLAUDE_AGY_CACHE_DIR: cacheDir } });
+    await h.dispatch('session.start', { cwd: dir, surface: 'terminal', isInteractive: true }, async (e) => e);
+    const origin = { kind: 'composer' };
+    const presentation = { isFullscreen: false, columns: 100 };
+
+    const all = await h.dispatch('command.run', { command: 'agy-stats', args: '', origin, presentation }, async () => ({ text: 'core' }));
+    assert.match(all.text, /^AGY stats \(all retained runs\): 3 runs, 2 succeeded, 1 failed/);
+    assert.match(all.text, /Providers: agy 2, codex 1/);
+    assert.match(all.text, /Duration: median 3\.0s, p95 5\.0s, max 5\.0s \(3 finished runs\)/);
+    assert.match(all.text, /Tokens: in 100, out 20, total 120 \(1 run recorded usage\)/);
+    assert.match(all.text, /Policy: 1 permission denial\(s\), 0 violation\(s\), 2 denied action\(s\)/);
+    assert.match(all.text, /Recent failures:\n- r2 \[TIMEOUT\] \(exit 12, codex, gpt-5\.4-mini, 3\.0s, .*\) - Timed out/);
+
+    const week = await h.dispatch('command.run', { command: 'agy-stats', args: '--since 7d --json', origin, presentation }, async () => ({ text: 'core' }));
+    const parsed = JSON.parse(week.text);
+    assert.equal(parsed.window.label, '7d');
+    assert.equal(parsed.total, 2);
+    assert.deepEqual(parsed.by_transport, { 'stream-json': 2 });
+
+    const bad = await h.dispatch('command.run', { command: 'agy-stats', args: '--since yesterday', origin, presentation }, async () => ({ text: 'core' }));
+    assert.match(bad.text, /AGY stats failed \(USAGE_ERROR\): Invalid --since value/);
+    const help = await h.dispatch('command.run', { command: 'agy-stats', args: '--help', origin, presentation }, async () => ({ text: 'core' }));
+    assert.match(help.text, /^Usage: \/agy-stats/);
+
+    assert.match(formatStatsReport({ ok: true, total: 0, journal: { journaled: true } }), /No journal entries in this window\./);
   });
 });

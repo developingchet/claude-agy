@@ -1,11 +1,30 @@
+import {
+  budgetLine,
+  cleanText,
+  formatDuration,
+  formatStatsReport,
+  isConversationId,
+  resumeInstruction,
+  summarizeBudget,
+  summarizeEnvelope,
+  usageLine,
+} from './run-detail.mjs';
+
 const RUNS_STATE = { plugin: 'agy', key: 'runs' };
 const NATIVE_BUDGET_STATE = { plugin: 'agy', key: 'native_dispatch_budget' };
 const PANE_HIDDEN_STATE = { plugin: 'agy', key: 'pane_hidden' };
+const PANE_SELECTED_STATE = { plugin: 'agy', key: 'pane_selected' };
 const PANE_ID = 'agy-run-transcript';
 const PANE_TITLE = 'AGY run';
 const PANE_TRANSCRIPT_LINES = 12;
+// Steps kept per run for the drill-down; the overview shows the last
+// PANE_TRANSCRIPT_LINES of them.
+const RUN_TRANSCRIPT_LINES = 40;
 const PANE_RUN_LIMIT = 3;
 const PANE_LINE_CHARS = 140;
+const PANE_MIN_LINE_CHARS = 20;
+// Below this body width the pane stacks its buttons instead of laying them in a row.
+const PANE_NARROW_COLUMNS = 60;
 const KILL_TIMEOUT_MS = 5000;
 
 const MAX_TRACKED_RUNS = 50;
@@ -62,28 +81,27 @@ function isAutoRole(role) {
   return role === 'general' || role === 'worker';
 }
 
-const MODEL_HINT = 'If the request names an AGY model, start the Agent task prompt with "AGY model: <name>" on its own line, followed by the task. To run the task on another coding CLI, add a line "AGY provider: <codex|gemini|copilot|opencode>" in the same place.';
+const MODEL_HINT = 'If the request names an AGY model, start the Agent task prompt with "AGY model: <name>" on its own line, followed by the task. To run the task on another coding CLI, add a line "AGY provider: <codex|gemini|copilot|opencode>" in the same place. To continue an earlier AGY conversation, add a line "AGY resume: <conversation id>" there.';
 
 // Provider CLIs the wrapper can drive; "agy" is the default.
 const PROVIDER_IDS = ['agy', 'codex', 'gemini', 'copilot', 'opencode'];
 
-// Leading "AGY model:" and "AGY provider:" lines, in either order.
-const TASK_HEADER_RE = /^(?:[ \t]*\r?\n)*[ \t]*AGY (model|provider):[ \t]*([^\r\n]+)(?:\r?\n|$)/i;
+// Leading "AGY model:", "AGY provider:" and "AGY resume:" lines, in any order.
+const TASK_HEADER_RE = /^(?:[ \t]*\r?\n)*[ \t]*AGY (model|provider|resume):[ \t]*([^\r\n]+)(?:\r?\n|$)/i;
 
 function parseTaskHeaders(task) {
   let rest = String(task ?? '');
-  let model = null;
-  let provider = null;
-  for (let i = 0; i < 2; i += 1) {
+  const found = { model: null, provider: null, resume: null };
+  for (let i = 0; i < 3; i += 1) {
     const m = TASK_HEADER_RE.exec(rest);
     if (!m) break;
     const key = m[1].toLowerCase();
-    if ((key === 'model' && model !== null) || (key === 'provider' && provider !== null)) break;
-    if (key === 'model') model = m[2].trim();
-    else provider = m[2].trim().toLowerCase();
+    if (found[key] !== null) break;
+    const value = m[2].trim();
+    found[key] = key === 'provider' ? value.toLowerCase() : value;
     rest = rest.slice(m[0].length);
   }
-  return { model, provider, rest };
+  return { model: found.model, provider: found.provider, resume: found.resume, rest };
 }
 
 function normalizeProvider(value) {
@@ -112,6 +130,7 @@ const AGY_COMMAND_NAMES = [
   'agy-conversations',
   'agy-status',
   'agy-pane',
+  'agy-stats',
 ];
 
 const COMMAND_TO_SUBCOMMAND = {
@@ -119,6 +138,7 @@ const COMMAND_TO_SUBCOMMAND = {
   'agy-models': 'models',
   'agy-quota': 'quota',
   'agy-runs': 'runs',
+  'agy-stats': 'stats',
   'agy-agents': 'agents',
   'agy-conversations': 'conversations',
 };
@@ -132,6 +152,7 @@ const COMMAND_HELP = {
   'agy-conversations': 'Usage: /agy-conversations <list|compact|clean> [args] - manage AGY conversations.',
   'agy-status': 'Usage: /agy-status [cleanup] - show tracked Mod runs; cleanup aborts active runs.',
   'agy-pane': 'Usage: /agy-pane [off] - open the live AGY run pane; off closes it and keeps it closed for later runs in this session.',
+  'agy-stats': 'Usage: /agy-stats [--since <7d|24h|...>] [--cwd <dir>] [--failures N] [--json] - summarize the AGY run journal: outcomes, durations, tokens, policy denials and recent failures.',
 };
 
 const OWNER_ORIGINS = new Set(['composer', 'bridge', 'sdk']);
@@ -181,6 +202,7 @@ function splitSimpleArgs(rawArgs) {
   if (!text) return [];
   const tokens = [];
   let current = '';
+  /** @type {string | null} */
   let quote = null;
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
@@ -256,6 +278,12 @@ function buildRunArgv(scriptPath, activeCwd, cancelPath, role, conversationId, o
   // the host cannot provide it rather than running uncontained.
   if (opts.containment === 'bwrap') {
     argv.push('--contain', 'bwrap');
+  }
+  // Budgets: 0 or empty means none, and the wrapper refuses a budget it
+  // cannot enforce for the chosen provider or transport.
+  for (const [key, flag] of [['max_tokens', '--max-tokens'], ['max_cost', '--max-cost'], ['min_quota', '--min-quota']]) {
+    const value = String(opts[key] ?? '').trim();
+    if (value && Number(value) > 0) argv.push(flag, value);
   }
 
   const model = typeof opts.default_model === 'string' ? opts.default_model.trim() : '';
@@ -391,6 +419,14 @@ function collectActiveNonDefaultOptions(options) {
   }
   if (opts.sync_claude_permissions === 'deny-ask' || opts.sync_claude_permissions === 'all') {
     active.push(`sync_claude_permissions=${opts.sync_claude_permissions}`);
+  }
+  for (const key of ['enforcement', 'auto_route', 'containment', 'default_provider']) {
+    const value = typeof opts[key] === 'string' ? opts[key].trim() : '';
+    if (value && !['agy', 'flag', 'off'].includes(value)) active.push(`${key}=${value}`);
+  }
+  for (const key of ['max_tokens', 'max_cost', 'min_quota']) {
+    const value = String(opts[key] ?? '').trim();
+    if (value && Number(value) > 0) active.push(`${key}=${value}`);
   }
   return active;
 }
@@ -549,8 +585,9 @@ function formatQuotaProbeLines(label, probe) {
   return [];
 }
 
-function formatCommandOutput(subcmd, stdout, stderr, exitCode) {
+function formatCommandOutput(subcmd, stdout, stderr, exitCode, wantsJson = false) {
   const trimmed = String(stdout ?? '').trim();
+  /** @type {any} */
   let parsed = null;
   if (trimmed) {
     try {
@@ -561,6 +598,10 @@ function formatCommandOutput(subcmd, stdout, stderr, exitCode) {
   if (!parsed || typeof parsed !== 'object') {
     const fallback = trimmed || String(stderr ?? '').trim();
     return fallback || `agy ${subcmd} exited with code ${exitCode}`;
+  }
+
+  if (subcmd === 'stats' && parsed.ok) {
+    return wantsJson ? JSON.stringify(parsed, null, 2) : formatStatsReport(parsed);
   }
 
   if (subcmd === 'models' && parsed.ok && Array.isArray(parsed.models)) {
@@ -925,6 +966,13 @@ async function registerAgyCapabilities($) {
       argumentHint: '[off]',
     });
   } catch {}
+  try {
+    await $.command.register({
+      name: 'agy-stats',
+      description: 'Summarize the AGY run journal: outcomes, durations, tokens and failures',
+      argumentHint: '[--since 7d] [--json]',
+    });
+  } catch {}
 }
 
 // A pane the plugin opens on its own waits undrawn on narrow terminals; one the
@@ -994,6 +1042,114 @@ function isActiveRun(run) {
   return run.status === 'running' || run.status === 'starting';
 }
 
+async function readSelectedRunId($) {
+  try {
+    const { value } = await $.state.get(PANE_SELECTED_STATE);
+    return typeof value === 'string' && value ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+async function selectPaneRun($, agentId) {
+  try {
+    await $.state.set(PANE_SELECTED_STATE, agentId);
+  } catch {}
+}
+
+// The first press asks the wrapper to stop through its cancel file, so the
+// run ends as CANCELED with its envelope and journal entry.
+async function cancelRunFromPane($, run) {
+  if (!isActiveRun(run) || !run.cancelFile) {
+    $.ui.toast(`${runTitle(run)} is not running.`);
+    return;
+  }
+  const written = await writeCancelSignal($, run.cancelFile);
+  if (!written) {
+    $.ui.toast(`${runTitle(run)}: the cancel file could not be written. /agy-status cleanup stops every run.`);
+    return;
+  }
+  const now = Date.now();
+  await updateRuns($, (runs) => {
+    const cur = runs[run.agentId];
+    if (!cur) return runs;
+    const transcript = [...(Array.isArray(cur.transcript) ? cur.transcript : []), '[AGY cancel] requested from the pane'];
+    return {
+      ...runs,
+      [run.agentId]: { ...cur, cancelRequestedAt: now, transcript: transcript.slice(-RUN_TRANSCRIPT_LINES), updatedAt: now },
+    };
+  });
+  $.ui.toast(`Cancel requested for ${runTitle(run)}.`);
+}
+
+// A second press, for a child that ignores the cancel file: the trusted
+// kill-pids helper ends the tree, refusing a PID the OS has since reused.
+async function forceStopRunFromPane($, run) {
+  if (!isActiveRun(run)) {
+    $.ui.toast(`${runTitle(run)} is not running.`);
+    return;
+  }
+  const result = await cleanupAbortedRun($, run, 'aborted');
+  $.ui.toast(result.confirmed
+    ? `${runTitle(run)} stopped.`
+    : `${runTitle(run)}: termination not confirmed; /agy-status cleanup retries it.`);
+}
+
+// A pane cannot start a turn with the person's follow-up in it, so resume
+// writes the instruction into the prompt box for them to finish; where no
+// box takes it, the instruction is copied or shown.
+async function resumeRunFromPane($, run, surface) {
+  const draft = resumeInstruction(run);
+  if (!draft) {
+    $.ui.toast(`${runTitle(run)} has no conversation id to resume.`);
+    return;
+  }
+  try {
+    const box = await $.prompt.read();
+    const hasDraft = Boolean(box && typeof box.text === 'string' && box.text.trim());
+    const filled = await $.prompt.fill(hasDraft ? { text: `\n${draft}`, mode: 'append' } : { text: draft, mode: 'replace' });
+    if (filled && filled.isFilled) {
+      $.ui.toast('Resume instruction is in the prompt: add the follow-up and press Enter.');
+      return;
+    }
+  } catch {}
+  try {
+    const copied = await $.ui.copy(surface ? { text: draft, surface } : { text: draft });
+    if (copied && copied.isCopied) {
+      $.ui.toast('Resume instruction copied: paste it into the prompt and add the follow-up.');
+      return;
+    }
+  } catch {}
+  $.ui.toast(`To resume: ${draft}`, { timeoutMs: 15000 });
+}
+
+const PANE_ACTIONS = new Set(['agy-details', 'agy-cancel', 'agy-stop', 'agy-resume']);
+
+// Returns whether the press was one of the run pane's own buttons.
+async function handlePanePress($, e) {
+  if (e.plugin && e.plugin !== $.plugin.name) return false;
+  const element = String(e.element || '');
+  if (element === 'agy-back') {
+    await selectPaneRun($, null);
+    return true;
+  }
+  const sep = element.indexOf(':');
+  const action = sep === -1 ? '' : element.slice(0, sep);
+  const agentId = sep === -1 ? '' : element.slice(sep + 1);
+  if (!PANE_ACTIONS.has(action) || !agentId) return false;
+  const run = await getRunByAgentId($, agentId);
+  if (!run) {
+    $.ui.toast('That AGY run is no longer tracked.');
+    await selectPaneRun($, null);
+    return true;
+  }
+  if (action === 'agy-details') await selectPaneRun($, agentId);
+  else if (action === 'agy-cancel') await cancelRunFromPane($, run);
+  else if (action === 'agy-stop') await forceStopRunFromPane($, run);
+  else await resumeRunFromPane($, run, e.surface);
+  return true;
+}
+
 // Active runs first in start order, so concurrent runs keep their places while
 // they stream; finished runs follow, most recent first.
 function selectPaneRuns(runsMap) {
@@ -1008,8 +1164,210 @@ function selectPaneRuns(runsMap) {
   return { shown: ordered.slice(0, PANE_RUN_LIMIT), hidden: Math.max(0, ordered.length - PANE_RUN_LIMIT) };
 }
 
-function truncatePaneLine(line) {
-  return line.length > PANE_LINE_CHARS ? `${line.slice(0, PANE_LINE_CHARS - 3)}...` : line;
+// How wide pane lines may be and how buttons are laid out, from the body
+// width the surface reports; a widget seat gets a glance with no controls.
+function paneLayout(props) {
+  const columns = Number.isFinite(props?.bodyColumns) && props.bodyColumns > 0 ? props.bodyColumns : null;
+  const lineChars = columns === null
+    ? PANE_LINE_CHARS
+    : Math.max(PANE_MIN_LINE_CHARS, Math.min(PANE_LINE_CHARS, columns - 1));
+  return {
+    lineChars,
+    narrow: columns !== null && columns < PANE_NARROW_COLUMNS,
+    glance: props?.placement === 'widget',
+  };
+}
+
+function paneLine(layout, value) {
+  return cleanText(value, layout.lineChars);
+}
+
+function runHeaderText(run) {
+  const model = run.model ? ` [${run.model}]` : '';
+  const canceling = isActiveRun(run) && run.cancelRequestedAt ? ' (cancel requested)' : '';
+  const activity = run.activeTool ? ` - ${run.activeTool}` : '';
+  return `${runTitle(run)}${model} - ${run.status || 'starting'}${canceling}${activity}`;
+}
+
+// Steps, time, tokens and exit code on one line; never starts with "AGY" so
+// it reads apart from the run's header.
+function runFactsText(run) {
+  const parts = [];
+  if (Number.isFinite(run.steps) && run.steps > 0) parts.push(`${run.steps} step${run.steps === 1 ? '' : 's'}`);
+  const time = formatDuration(isActiveRun(run) ? run.elapsedMs : run.durationMs);
+  if (time) parts.push(time);
+  const tokens = usageLine(run.detail?.usage)
+    || (Number.isFinite(run.liveBudget?.used?.tokens) ? `${run.liveBudget.used.tokens} so far` : '');
+  if (tokens) parts.push(`tokens ${tokens}`);
+  if (Number.isInteger(run.exitCode)) parts.push(`exit ${run.exitCode}`);
+  return parts.join(' | ');
+}
+
+function paneButtonPressed() {
+  // Presses are handled by this plugin's ui.press hook, which can reach the
+  // engine; the closure itself has nothing left to do.
+}
+
+// The actions a run offers: details always; cancel while it runs with a
+// cancel file, then force stop once cancel was asked and its PID is known;
+// resume once it finished with a conversation id.
+function runButtons(elements, run, { includeDetails }) {
+  if (typeof elements.Button !== 'function') return [];
+  const id = String(run.agentId || '');
+  if (!id) return [];
+  const buttons = [];
+  if (includeDetails) {
+    buttons.push(elements.Button({ key: `agy-details:${id}`, label: 'Details', dimColor: true, onPress: paneButtonPressed }));
+  }
+  if (isActiveRun(run) && run.cancelFile) {
+    if (!run.cancelRequestedAt) {
+      buttons.push(elements.Button({ key: `agy-cancel:${id}`, label: 'Cancel', onPress: paneButtonPressed }));
+    } else if (Number.isInteger(run.agyPid) && run.agyPid > 0) {
+      buttons.push(elements.Button({ key: `agy-stop:${id}`, label: 'Force stop', onPress: paneButtonPressed }));
+    }
+  } else if (!isActiveRun(run) && resumeInstruction(run)) {
+    buttons.push(elements.Button({ key: `agy-resume:${id}`, label: 'Resume', onPress: paneButtonPressed }));
+  }
+  return buttons;
+}
+
+function buttonRow(elements, layout, buttons) {
+  return elements.Box(layout.narrow
+    ? { flexDirection: 'column', children: buttons }
+    : { flexDirection: 'row', columnGap: 1, children: buttons });
+}
+
+function renderPaneOverview(elements, runsMap, layout) {
+  const { shown, hidden } = selectPaneRuns(runsMap);
+  const children = [];
+  if (shown.length === 0) {
+    children.push(elements.Text({ dimColor: true, children: 'No tracked AGY runs.' }));
+  }
+  for (const run of shown) {
+    children.push(elements.Text({ bold: true, children: paneLine(layout, runHeaderText(run)) }));
+    if (layout.glance) continue;
+    const facts = runFactsText(run);
+    if (facts) children.push(elements.Text({ dimColor: true, children: paneLine(layout, facts) }));
+    const lines = Array.isArray(run.transcript) ? run.transcript.slice(-PANE_TRANSCRIPT_LINES) : [];
+    for (const line of lines) {
+      children.push(elements.Text({ dimColor: true, children: paneLine(layout, line) }));
+    }
+    if (lines.length === 0 && isActiveRun(run)) {
+      children.push(elements.Text({ dimColor: true, children: 'waiting for the first step...' }));
+    }
+    const buttons = runButtons(elements, run, { includeDetails: true });
+    if (buttons.length > 0) children.push(buttonRow(elements, layout, buttons));
+    children.push(elements.Text({ children: ' ' }));
+  }
+  if (hidden > 0) {
+    children.push(elements.Text({ dimColor: true, children: `+${hidden} more (see /agy-status)` }));
+  }
+  return elements.Box({ flexDirection: 'column', paddingX: 1, children });
+}
+
+function detailSection(elements, layout, title, lines) {
+  if (lines.length === 0) return [];
+  return [
+    elements.Text({ bold: true, children: paneLine(layout, title) }),
+    ...lines.map((line) => elements.Text({ dimColor: true, children: paneLine(layout, line) })),
+  ];
+}
+
+function moreLine(count) {
+  return count > 0 ? [`...and ${count} more`] : [];
+}
+
+function quotaLines(run, detail) {
+  const lines = [];
+  const facts = [`provider ${run.provider || 'agy'}`, `model ${run.model || run.requestedModel || 'default'}`];
+  if (run.mode) facts.push(`mode ${run.mode}`);
+  if (run.transport) facts.push(`transport ${run.transport}`);
+  lines.push(facts.join(' | '));
+  const tokens = usageLine(detail?.usage);
+  lines.push(tokens ? `tokens: ${tokens}` : (isActiveRun(run) ? 'tokens: reported when the run finishes' : 'tokens: not reported by the provider'));
+  const budget = budgetLine(detail?.budget ?? run.liveBudget ?? null);
+  if (budget) lines.push(`budget: ${budget}`);
+  if (run.budget && Number.isFinite(run.budget.limit)) {
+    lines.push(`session turn cap: ${run.budget.used}/${run.budget.limit} reserved, provider not launched`);
+  }
+  return lines;
+}
+
+function changedFileLines(changed) {
+  if (!changed) return [];
+  const lines = [
+    ...changed.added.map((p) => `+ ${p}`),
+    ...changed.modified.map((p) => `~ ${p}`),
+    ...changed.deleted.map((p) => `- ${p}`),
+  ];
+  const listed = changed.added.length + changed.modified.length + changed.deleted.length;
+  if (changed.total > listed) lines.push(`...and ${changed.total - listed} more`);
+  if (changed.error) lines.push(`not collected: ${changed.error}`);
+  return lines;
+}
+
+function renderDiff(elements, layout, detail) {
+  const notes = [];
+  if (detail.diffOmitted > 0) notes.push(`${detail.diffOmitted} file(s) left out: a policy refused them`);
+  if (detail.diffTruncated) notes.push('diff shortened to fit the pane');
+  const children = [];
+  if (detail.diff) {
+    children.push(elements.Text({ bold: true, children: `Diff (${detail.diffFiles} file${detail.diffFiles === 1 ? '' : 's'})` }));
+    if (typeof elements.Code === 'function') {
+      children.push(elements.Code({ source: detail.diff, format: 'diff', wrap: layout.narrow ? 'truncate-end' : 'wrap' }));
+    } else {
+      for (const line of detail.diff.split('\n')) children.push(elements.Text({ children: paneLine(layout, line) || ' ' }));
+    }
+  } else if (notes.length > 0) {
+    children.push(elements.Text({ bold: true, children: 'Diff' }));
+  }
+  for (const note of notes) children.push(elements.Text({ dimColor: true, children: paneLine(layout, note) }));
+  return children;
+}
+
+function renderRunDetail(elements, run, layout) {
+  const detail = run.detail && typeof run.detail === 'object' ? run.detail : null;
+  const children = [];
+  const controls = [];
+  if (typeof elements.Button === 'function') {
+    controls.push(elements.Button({ key: 'agy-back', label: 'Back', onPress: paneButtonPressed }));
+  }
+  controls.push(...runButtons(elements, run, { includeDetails: false }));
+  if (controls.length > 0) children.push(buttonRow(elements, layout, controls));
+  children.push(elements.Text({ bold: true, children: paneLine(layout, runHeaderText(run)) }));
+  const facts = runFactsText(run);
+  if (facts) children.push(elements.Text({ dimColor: true, children: paneLine(layout, facts) }));
+  if (run.conversationId) {
+    children.push(elements.Text({ dimColor: true, children: paneLine(layout, `conversation ${run.conversationId}`) }));
+  }
+  if (detail?.error) {
+    children.push(elements.Text({ color: 'red', children: paneLine(layout, `${detail.status || 'error'}: ${detail.error}`) }));
+  }
+  children.push(...detailSection(elements, layout, 'Quota and usage', quotaLines(run, detail)));
+  const steps = Array.isArray(run.transcript) ? run.transcript : [];
+  children.push(...detailSection(
+    elements,
+    layout,
+    `Steps (${steps.length})`,
+    steps.length > 0 ? steps : [isActiveRun(run) ? 'waiting for the first step...' : 'none recorded'],
+  ));
+  if (detail) {
+    children.push(...detailSection(elements, layout, `Policy decisions (${detail.policyDecisions.length + detail.moreDecisions})`, [
+      ...detail.policyDecisions.map((d) => `${d.decision} ${d.tool}${d.target ? `: ${d.target}` : ''}${d.source ? ` (${d.source}${d.rule ? `, ${d.rule}` : ''})` : ''}`),
+      ...moreLine(detail.moreDecisions),
+    ]));
+    children.push(...detailSection(elements, layout, `Policy violations (${detail.policyViolations.length + detail.moreViolations})`, [
+      ...detail.policyViolations.map((v) => `${v.decision} ${v.access || v.tool}${v.target ? `: ${v.target}` : ''}${v.reason ? ` - ${v.reason}` : ''}${v.reverted ? ' [reverted]' : ''}`),
+      ...moreLine(detail.moreViolations),
+    ]));
+    children.push(...detailSection(elements, layout, 'Denied actions', [...detail.deniedActions, ...moreLine(detail.moreDeniedActions)]));
+    children.push(...detailSection(elements, layout, 'Warnings', [...detail.warnings, ...moreLine(detail.moreWarnings)]));
+    children.push(...detailSection(elements, layout, `Changed files (${detail.changedFiles?.total ?? 0})`, changedFileLines(detail.changedFiles)));
+    children.push(...renderDiff(elements, layout, detail));
+  } else if (!isActiveRun(run)) {
+    children.push(elements.Text({ dimColor: true, children: 'No result details were recorded for this run.' }));
+  }
+  return elements.Box({ flexDirection: 'column', paddingX: 1, children });
 }
 
 async function resolvePromptForStep($, run, agentId) {
@@ -1065,11 +1423,16 @@ async function answerPermissionRequest($, run, ev, answerDir) {
   return decision;
 }
 
+// The wrapper polls the cancel file and ends the run as CANCELED with its
+// envelope. Returns whether the file was written.
 async function writeCancelSignal($, cancelPath) {
-  if (!cancelPath) return;
+  if (!cancelPath) return false;
   try {
     await $.fs.write(cancelPath, 'aborted\n');
-  } catch {}
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // `<pid>@<start ms>` lets kill-pids refuse a PID the OS has since reused.
@@ -1294,7 +1657,7 @@ async function runInstantCommand($, commandName, rawArgs, origin) {
     return { text: `/${commandName} requires local CLI process access.` };
   }
   return {
-    text: formatCommandOutput(subcmd, res.stdout, res.stderr, res.exitCode),
+    text: formatCommandOutput(subcmd, res.stdout, res.stderr, res.exitCode, parsedArgs.includes('--json')),
   };
 }
 
@@ -1303,7 +1666,7 @@ function applyProgressEvent(currentRun, ev) {
   const transcriptLine = progressEventToThinkingText(ev);
   if (transcriptLine) {
     next.transcript = [...(Array.isArray(currentRun.transcript) ? currentRun.transcript : []), transcriptLine.trim()]
-      .slice(-PANE_TRANSCRIPT_LINES);
+      .slice(-RUN_TRANSCRIPT_LINES);
   }
   if (ev.event === 'child_pid' && Number.isInteger(ev.pid) && ev.pid > 0) {
     next.agyPid = ev.pid;
@@ -1324,6 +1687,8 @@ function applyProgressEvent(currentRun, ev) {
     next.phase = 'subagent';
     if (Number.isFinite(ev.count)) next.subagentCount = ev.count;
     if (Number.isFinite(ev.active)) next.subagentActive = ev.active;
+  } else if (ev.event === 'budget') {
+    next.liveBudget = summarizeBudget(ev);
   } else if (ev.event === 'heartbeat') {
     if (Number.isFinite(ev.elapsed_ms)) next.elapsedMs = ev.elapsed_ms;
     if (Number.isFinite(ev.steps)) next.steps = Math.max(next.steps || 0, ev.steps);
@@ -1501,6 +1866,9 @@ export function register(on, options) {
             subagentCount: 0,
             subagentActive: 0,
             cancelFile: null,
+            cancelRequestedAt: null,
+            detail: null,
+            liveBudget: null,
             updatedAt: now,
           },
         };
@@ -1610,6 +1978,11 @@ export function register(on, options) {
       const answer = `AGY provider "${headers.provider}" is not supported; use one of ${PROVIDER_IDS.join(', ')}. No provider was launched.`;
       return yield* deliverReport(e, answer, null);
     }
+    if (headers.resume !== null && !isConversationId(headers.resume)) {
+      const answer = `AGY resume header "${cleanText(headers.resume, 80)}" is not a conversation id; copy one from /agy-runs. No provider was launched.`;
+      return yield* deliverReport(e, answer, null);
+    }
+    const conversationId = headers.resume ?? run.conversationId;
     const provider = normalizeProvider(headers.provider ?? run.provider ?? pluginOptions.default_provider);
     if (!promptText.trim()) {
       const answer = 'AGY subagent received an empty prompt.';
@@ -1660,7 +2033,7 @@ export function register(on, options) {
       activeCwd,
       cancelPath,
       run.role,
-      run.conversationId,
+      conversationId,
       runOptionsFor(pluginOptions, provider, requestedModel),
       answerDir,
     );
@@ -1711,6 +2084,7 @@ export function register(on, options) {
     let stderrBuf = '';
     let stdoutTruncated = false;
     let emittedThinking = false;
+    /** @type {any} */
     let procResult = null;
     let wasAborted = false;
 
@@ -1742,6 +2116,7 @@ export function register(on, options) {
             const line = rawLine.replace(/\r$/, '').trim();
             if (!line.startsWith('AGY_PROGRESS:')) continue;
             const jsonText = line.slice('AGY_PROGRESS:'.length).trim();
+            /** @type {any} */
             let ev = null;
             try {
               ev = JSON.parse(jsonText);
@@ -1810,6 +2185,7 @@ export function register(on, options) {
       : (Number.isInteger(procResult?.code) ? procResult.code : null);
     const procSignal = typeof procResult?.signal === 'string' ? procResult.signal : null;
 
+    /** @type {any} */
     let envelope = null;
     const trimmedOut = stdoutText.trim();
     if (trimmedOut && !stdoutTruncated) {
@@ -1819,6 +2195,7 @@ export function register(on, options) {
     }
 
     const doneNow = Date.now();
+    const detail = summarizeEnvelope(envelope);
     await updateRuns($, (runs) => {
       const cur = runs[e.agentId];
       if (!cur) return runs;
@@ -1826,7 +2203,9 @@ export function register(on, options) {
         ...runs,
         [e.agentId]: {
           ...cur,
-          status: envelope?.ok ? 'done' : 'error',
+          // A force stop from the pane already recorded the run as aborted.
+          status: cur.status === 'aborted' ? 'aborted' : (envelope?.ok ? 'done' : 'error'),
+          detail,
           phase: 'done',
           activeTool: null,
           agyPid: null,
@@ -1890,32 +2269,19 @@ export function register(on, options) {
     if (e.requestId !== PANE_ID) return next(e);
     const elements = $.ui.resolve(e);
     if (!elements || typeof elements.Box !== 'function' || typeof elements.Text !== 'function') return next(e);
-    const { shown, hidden } = selectPaneRuns(await readRuns($));
-    const children = [];
-    if (shown.length === 0) {
-      children.push(elements.Text({ dimColor: true, children: 'No tracked AGY runs.' }));
-    }
-    for (const run of shown) {
-      const model = run.model ? ` [${run.model}]` : '';
-      const activity = run.activeTool ? ` - ${run.activeTool}` : '';
-      children.push(elements.Text({
-        bold: true,
-        children: `${runTitle(run)}${model} - ${run.status || 'starting'}${activity}`,
-      }));
-      const lines = Array.isArray(run.transcript) ? run.transcript.slice(-PANE_TRANSCRIPT_LINES) : [];
-      for (const line of lines) {
-        children.push(elements.Text({ dimColor: true, children: truncatePaneLine(String(line)) }));
-      }
-      if (lines.length === 0 && isActiveRun(run)) {
-        children.push(elements.Text({ dimColor: true, children: 'waiting for the first step...' }));
-      }
-      children.push(elements.Text({ children: ' ' }));
-    }
-    if (hidden > 0) {
-      children.push(elements.Text({ dimColor: true, children: `+${hidden} more (see /agy-status)` }));
-    }
-    return elements.Box({ flexDirection: 'column', paddingX: 1, children });
+    const layout = paneLayout(e.props);
+    const runs = await readRuns($);
+    const selected = layout.glance ? null : await readSelectedRunId($);
+    const run = selected ? runs[selected] : null;
+    if (run && typeof run === 'object') return renderRunDetail(elements, run, layout);
+    return renderPaneOverview(elements, runs, layout);
   });
+
+  // Buttons of the run pane: details, back, cancel, force stop and resume.
+  on('ui.press', { requestId: PANE_ID }, async ($, e, next) => {
+    const handled = await handlePanePress($, e);
+    return handled ? { element: e.element } : next(e);
+  }).catch(() => undefined);
 
   on('ui.render', { component: 'ToolUse', props: { tool: 'Agent' } }, async ($, e, next) => {
     const toolUseId = e.props?.tool_use_id || e.requestId;

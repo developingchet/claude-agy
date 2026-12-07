@@ -274,6 +274,110 @@ export function listRuns(cacheDir, { cwd, limit = 20, status = null } = {}) {
   return newestFirst;
 }
 
+export function journalCwdMatches(entryCwd, targetCwd) {
+  if (!targetCwd) return true;
+  return typeof entryCwd === 'string' && normalizeCwd(entryCwd) === normalizeCwd(targetCwd);
+}
+
+const RECENT_READ_MAX_BYTES = 4 * 1024 * 1024;
+const RECENT_READ_MAX_ENTRIES = 5000;
+
+/**
+ * Oldest-first journal entries from the end of runs.jsonl, read without the
+ * lock. At most `maxBytes` are read from the tail of the file and at most
+ * `maxEntries` entries kept, so a journal written by another build or edited
+ * by hand cannot make a summary unbounded; `truncated` says older entries
+ * were left out.
+ * @param {string} cacheDir
+ * @param {{maxBytes?: number, maxEntries?: number}} [opts]
+ * @returns {{entries: Record<string, unknown>[], truncated: boolean}}
+ */
+export function readRecentRuns(cacheDir, { maxBytes = RECENT_READ_MAX_BYTES, maxEntries = RECENT_READ_MAX_ENTRIES } = {}) {
+  const runsFile = path.join(cacheDir, 'runs.jsonl');
+  let fd;
+  try {
+    fd = fs.openSync(runsFile, 'r');
+  } catch {
+    return { entries: [], truncated: false };
+  }
+  let text = '';
+  let truncated = false;
+  try {
+    const size = fs.fstatSync(fd).size;
+    const length = Math.min(size, maxBytes);
+    const start = size - length;
+    const buf = Buffer.alloc(length);
+    let read = 0;
+    while (read < length) {
+      const n = fs.readSync(fd, buf, read, length - read, start + read);
+      if (n <= 0) break;
+      read += n;
+    }
+    text = buf.subarray(0, read).toString('utf8');
+    if (start > 0) {
+      truncated = true;
+      const firstBreak = text.indexOf('\n');
+      text = firstBreak === -1 ? '' : text.slice(firstBreak + 1);
+    }
+  } catch {
+    return { entries: [], truncated: false };
+  } finally {
+    try { fs.closeSync(fd); } catch {}
+  }
+  const entries = [];
+  for (const line of text.replace(/^\ufeff/, '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) entries.push(parsed);
+    } catch {
+      // A torn or corrupt line is skipped, as readRunsFile does.
+    }
+  }
+  if (entries.length > maxEntries) {
+    return { entries: entries.slice(entries.length - maxEntries), truncated: true };
+  }
+  return { entries, truncated };
+}
+
+const USAGE_TOKEN_KEYS = ['input_tokens', 'output_tokens', 'total_tokens', 'cached_input_tokens', 'reasoning_tokens'];
+
+function countOf(value) {
+  return Array.isArray(value) ? value.length : 0;
+}
+
+/**
+ * Counts a run's journal entry keeps from its envelope: token usage when the
+ * provider reported it, permission denials, policy violations and warnings.
+ * Only numbers are kept, never response, prompt or path text, so the journal
+ * stays free of workspace content.
+ * @param {any} envelope
+ * @returns {Record<string, unknown>}
+ */
+export function journalResultFields(envelope) {
+  const env = envelope && typeof envelope === 'object' ? envelope : {};
+  const fields = {};
+  const usage = env.usage && typeof env.usage === 'object' ? env.usage : null;
+  if (usage) {
+    const kept = {};
+    for (const key of USAGE_TOKEN_KEYS) {
+      const n = usage[key];
+      if (typeof n === 'number' && Number.isFinite(n) && n >= 0) kept[key] = Math.round(n);
+    }
+    if (Object.keys(kept).length > 0) fields.usage = kept;
+  }
+  fields.denied_action_count = countOf(env.denied_actions);
+  if (Array.isArray(env.policy_decisions)) {
+    fields.policy_denial_count = env.policy_decisions.filter((d) => d && d.decision === 'deny').length;
+  }
+  if (Array.isArray(env.policy_violations)) {
+    fields.policy_violation_count = env.policy_violations.length;
+  }
+  fields.warning_count = countOf(env.warnings);
+  return fields;
+}
+
 export function findLastRun(cacheDir, cwd) {
   const runs = listRuns(cacheDir, { cwd, limit: Infinity });
   for (const entry of runs) {

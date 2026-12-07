@@ -27,7 +27,7 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
       hostSandboxDenied: false, autoUnavailable: false, autoUnavailableReason: null,
       initSeen: false, initMode: null, initMissing: false, promptDispatched: false, toolActionsSeen: 0,
       authRequired: false, authUrl: null, dispatched: false,
-      canceled: false, timedOut: false, timeoutKind: null, salvaged: false,
+      canceled: false, timedOut: false, timeoutKind: null, salvaged: false, budgetStopped: false,
       childExitCode: null, childSignal: null, spawnError: null, stderr: '', warnings,
     };
     let finished = false, killPromise = null, stdoutBytes = 0, stdoutCapped = false;
@@ -103,11 +103,30 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
       ? Number(cleanEnv.AGY_TEST_INIT_TIMEOUT_MS) : 30000;
 
     // Once any stop has begun (init timeout, Auto fallback, cancel, stall or
-    // wall timeout, auth prompt, stdout cap) the task must never be sent, even
-    // if a late init event arrives while the kill is still running.
+    // wall timeout, auth prompt, stdout cap, budget) the task must never be
+    // sent, even if a late init event arrives while the kill is still running.
     const stopRequested = () => Boolean(
-      killPromise || finished || st.autoUnavailable || st.canceled || st.initMissing || st.timedOut || st.authRequired,
+      killPromise || finished || st.autoUnavailable || st.canceled || st.initMissing || st.timedOut || st.authRequired
+      || st.budgetStopped,
     );
+
+    // AGY reports each agent step's own usage on its step_update; a step
+    // reported again replaces its earlier figure. The result carries the
+    // turn's total, which arrives after the work is done and stops nothing.
+    const budget = hooks.budget ?? null;
+    const observeBudget = (ev, kind) => {
+      if (!budget || !ev.usage) return;
+      if (kind === 'result') {
+        budget.observeTotal(ev.usage, { final: true });
+        return;
+      }
+      const key = ev.step_index ?? ev.step ?? `event-${st.stepsSeen}`;
+      if (budget.observeStep(key, ev.usage) && !st.budgetStopped) {
+        st.budgetStopped = true;
+        if (promptGateTimer) { clearTimeout(promptGateTimer); promptGateTimer = null; }
+        void triggerKill();
+      }
+    };
 
     const sendPrompt = () => {
       if (st.promptDispatched || stopRequested()) return;
@@ -208,6 +227,7 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
         const stepType = String(ev.step_type ?? ev.step_update?.step_type ?? '').toLowerCase();
         if (stepType === 'tool' || ev.tool_name || ev.step_update?.tool_name) st.toolActionsSeen += 1;
       }
+      if (kind === 'step_update' || kind === 'result') observeBudget(ev, kind);
       if (typeof hooks.onEvent === 'function') {
         try { hooks.onEvent(ev, st.stepsSeen); } catch {}
       }

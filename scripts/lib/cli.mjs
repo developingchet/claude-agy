@@ -6,18 +6,27 @@ export const EXIT = Object.freeze({
   SUCCESS: 0, USAGE_ERROR: 1, AGY_FAILED: 2, EMPTY_RESPONSE: 3,
   QUOTA_EXHAUSTED: 10, AUTH_REQUIRED: 11, TIMEOUT: 12, AGY_MISSING: 13,
   MODEL_UNAVAILABLE: 14, PERMISSION_DENIED: 15, CLI_FLAG_ERROR: 16,
-  AUTO_UNAVAILABLE: 17, CANCELED: 130,
+  AUTO_UNAVAILABLE: 17, BUDGET_EXCEEDED: 18, CANCELED: 130,
 });
 
 export const DOCTOR_HINT = 'Run /agy-doctor in Claude Code, or node <plugin-root>/scripts/agy.mjs doctor.';
 export const QUOTA_HINT = 'Run /agy-quota in Claude Code, or node <plugin-root>/scripts/agy.mjs quota.';
 export const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
 
+// `details` holds extra envelope fields (for example the budget of a run
+// refused before launch) that the entry point merges into the error envelope.
 export class CliError extends Error {
-  constructor(message, exitCode = EXIT.USAGE_ERROR, status = 'USAGE_ERROR') {
+  /**
+   * @param {string} message
+   * @param {number} [exitCode]
+   * @param {string} [status]
+   * @param {Record<string, unknown> | null} [details]
+   */
+  constructor(message, exitCode = EXIT.USAGE_ERROR, status = 'USAGE_ERROR', details = null) {
     super(message);
     this.exitCode = exitCode;
     this.status = status;
+    this.details = details && typeof details === 'object' ? details : null;
   }
 }
 

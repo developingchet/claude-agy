@@ -46,7 +46,11 @@ test('14a. Git workspace verification detects modified/added files and handles p
     );
 
     assert.equal(res1.code, EXIT.SUCCESS);
-    assert.deepEqual(res1.json?.changed_files, {
+    const { diff: diff1, ...files1 } = res1.json?.changed_files ?? {};
+    assert.match(diff1, /^--- a\/a\.txt\n\+\+\+ b\/a\.txt\n@@ -1 \+1 @@\n-original a\n\+modified by agy\n/);
+    assert.match(diff1, /--- \/dev\/null\n\+\+\+ b\/b\.txt\n/);
+    assert.ok(!diff1.includes('dirty.txt'), 'a file the run did not touch is not diffed');
+    assert.deepEqual(files1, {
       is_git_repo: true,
       added: ['b.txt'],
       modified: ['a.txt'],
@@ -65,7 +69,10 @@ test('14a. Git workspace verification detects modified/added files and handles p
     );
 
     assert.equal(res2.code, EXIT.SUCCESS);
-    assert.deepEqual(res2.json?.changed_files, {
+    const { diff: diff2, ...files2 } = res2.json?.changed_files ?? {};
+    // Against the commit, so the edit the file already had shows too.
+    assert.match(diff2, /\+pre-existing user edit\n\+additional edit by agy/);
+    assert.deepEqual(files2, {
       is_git_repo: true,
       added: [],
       modified: ['dirty.txt'],

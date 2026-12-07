@@ -9,11 +9,15 @@ import {
   SYNC_PERMISSIONS_LEVELS,
   TRANSPORT_LEVELS,
   normalizeTimeout,
+  tighterBudget,
   validateAnswerTimeout,
   validateContainment,
+  validateCostBudget,
   validateEnumOption,
   validateNonFlagString,
   validateNonNegInt,
+  validateQuotaPercent,
+  validateTokenBudget,
 } from './plugin-config.mjs';
 import { normPath } from './util.mjs';
 import { PROVIDER_IDS, forbiddenFlagProviders } from './providers/forbidden-flags.mjs';
@@ -49,6 +53,10 @@ export function parseRunArgs(argv) {
     pretty: false,
     enforce: 'agy', autoRoute: 'flag', answerDir: null, answerTimeout: 120, allowUnsandboxed: false,
     provider: 'agy', contain: 'off',
+    maxTokens: /** @type {number | null} */ (null),
+    maxCost: /** @type {number | null} */ (null),
+    minQuota: /** @type {number | null} */ (null),
+    requireQuota: false,
     explicit: {
       provider: false,
       model: false,
@@ -224,6 +232,18 @@ export function parseRunArgs(argv) {
         opts.explicit.contain = true;
         break;
       }
+      // A repeated budget flag keeps the tightest value, so a caller that
+      // adds its own limit to forwarded flags can only narrow the run.
+      case '--max-tokens':
+        opts.maxTokens = tighterBudget(opts.maxTokens, validateTokenBudget(nextVal(), '--max-tokens'), 'min');
+        break;
+      case '--max-cost':
+        opts.maxCost = tighterBudget(opts.maxCost, validateCostBudget(nextVal(), '--max-cost'), 'min');
+        break;
+      case '--min-quota':
+        opts.minQuota = tighterBudget(opts.minQuota, validateQuotaPercent(nextVal(), '--min-quota'), 'max');
+        break;
+      case '--require-quota': noVal(); opts.requireQuota = true; break;
       case '--answer-dir': opts.answerDir = nextVal(); break;
       case '--allow-unsandboxed': opts.allowUnsandboxed = true; break;
       case '--answer-timeout': {

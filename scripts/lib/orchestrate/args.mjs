@@ -22,6 +22,7 @@ const RUN_VALUE_FLAGS = new Set([
   '--add-dir', '--model', '--effort', '--agent', '--sync-claude-permissions', '--json-schema',
   '--progress', '--cancel-file', '--digest-warn-chars', '--transport', '--timeout', '--stall-timeout',
   '--enforce', '--auto-route', '--answer-dir', '--answer-timeout', '--provider', '--contain',
+  '--max-tokens', '--max-cost', '--min-quota',
 ]);
 
 /**

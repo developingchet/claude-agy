@@ -62,14 +62,17 @@
 
 /**
  * Normalized stream events. `tool` states use the progress vocabulary
- * (ACTIVE, DONE, ERROR, FAILED, DENIED).
+ * (ACTIVE, DONE, ERROR, FAILED, DENIED). `usage` carries the tokens of one
+ * model request as the CLI reported it, for run budgets; only adapters that
+ * set `liveUsage` emit it.
  *
  * @typedef {{ kind: 'init', conversationId: string | null, model: string | null }
  *   | { kind: 'tool', id: string, name: string, state: string, preview: string }
  *   | { kind: 'text', text: string }
  *   | { kind: 'denied', action: string }
  *   | { kind: 'error', message: string }
- *   | { kind: 'result', ok: boolean, error: string | null }} StreamEvent
+ *   | { kind: 'result', ok: boolean, error: string | null }
+ *   | { kind: 'usage', usage: Record<string, unknown> }} StreamEvent
  */
 
 /**
@@ -115,6 +118,7 @@
  * @property {() => StreamParser} createStreamParser
  * @property {(name: string) => boolean} isMutatingTool Whether a tool event in a read-only run means the CLI is writing.
  * @property {(text: string) => ErrorKind | null} classifyError
+ * @property {boolean} [liveUsage]          The stream reports token usage per model request while the turn runs, so --max-tokens and --max-cost can stop it; without it those budgets are refused.
  * @property {RegExp | null} [stderrGuard]      Stderr text that means a safety control did not apply; the run is stopped when it appears.
  * @property {RegExp | null} [loginPromptGuard] Output that means the CLI started an interactive sign-in; the run is stopped and reported as AUTH_REQUIRED.
  * @property {((rawText: string) => string[]) | null} parseModels

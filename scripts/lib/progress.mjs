@@ -202,6 +202,13 @@ export function createProgressTracker(progressPath, meta, env = process.env) {
     flush();
   };
 
+  // The run's budget: limits, usage so far and the limit passed, if any.
+  const onBudget = (snapshot) => {
+    if (stopped || !snapshot || typeof snapshot !== 'object') return;
+    /** @type {any} */ (state).budget = { limits: snapshot.limits, used: snapshot.used, exceeded: snapshot.exceeded ?? null };
+    flush();
+  };
+
   const finish = (finalStatus, extra = {}) => {
     if (stopped) return;
     stopped = true;
@@ -218,7 +225,7 @@ export function createProgressTracker(progressPath, meta, env = process.env) {
     if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
   };
 
-  return { start, onStreamEvent, onAcpUpdate, finish, stop };
+  return { start, onStreamEvent, onAcpUpdate, onBudget, finish, stop };
 }
 
 function sanitizePreview(raw) {
@@ -274,7 +281,9 @@ export function writeProgressLine(payload) {
 export function createStreamProgressEmitter(enabled, meta, env = process.env) {
   if (!enabled) {
     const noop = () => {};
-    return { start: noop, emitChildPid: noop, emitInit: noop, onStreamEvent: noop, onAcpUpdate: noop, emitDone: noop, stop: noop };
+    return {
+      start: noop, emitChildPid: noop, emitInit: noop, onStreamEvent: noop, onAcpUpdate: noop, onBudget: noop, emitDone: noop, stop: noop,
+    };
   }
 
   const startedAt = Date.now();
@@ -405,6 +414,16 @@ export function createStreamProgressEmitter(enabled, meta, env = process.env) {
     if (extractedSubs.length > 0) recordSubagents(extractedSubs);
   };
 
+  // One `budget` line per change of the counted usage or of the limit passed.
+  let lastBudgetSig = '';
+  const onBudget = (snapshot) => {
+    if (stopped || !snapshot || typeof snapshot !== 'object') return;
+    const sig = `${snapshot.used?.tokens}:${snapshot.used?.cost_usd}:${snapshot.exceeded}`;
+    if (sig === lastBudgetSig) return;
+    lastBudgetSig = sig;
+    emitLine({ event: 'budget', limits: snapshot.limits, used: snapshot.used, exceeded: snapshot.exceeded ?? null });
+  };
+
   const stop = () => {
     stopped = true;
     if (heartbeatTimer) {
@@ -424,5 +443,5 @@ export function createStreamProgressEmitter(enabled, meta, env = process.env) {
     });
   };
 
-  return { start, emitChildPid, emitInit, onStreamEvent, onAcpUpdate, emitDone, stop };
+  return { start, emitChildPid, emitInit, onStreamEvent, onAcpUpdate, onBudget, emitDone, stop };
 }

@@ -8,8 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EXIT, emitJson, fail } from '../cli.mjs';
-import { resolveCacheDirForIo } from '../host-env.mjs';
-import { atomicWriteFile } from '../journal.mjs';
+import { parseQuotaGroups, readQuotaCache, writeQuotaCache } from '../budget/quota.mjs';
 import { readJsonSafe } from '../util.mjs';
 import { parseFlags } from './args.mjs';
 import { runAgySubcommand } from './child-run.mjs';
@@ -17,7 +16,9 @@ import { runAgySubcommand } from './child-run.mjs';
 export const ROUTER_CONFIG_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'models.json');
 export const TASK_TYPES = Object.freeze(['review', 'research', 'implement', 'refactor', 'test-fix', 'docs']);
 const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
-const QUOTA_CACHE_NAME = 'router-quota.json';
+const PRICE_KEYS = ['input', 'output', 'thinking', 'cache_read'];
+
+export { parseQuotaGroups };
 
 /** @type {Record<string, {re: RegExp, weight: number}[]>} */
 const KEYWORDS = {
@@ -49,11 +50,27 @@ const KEYWORDS = {
 const TIE_ORDER = ['test-fix', 'review', 'refactor', 'docs', 'research', 'implement'];
 
 /**
- * @typedef {{id: string, provider: string, quota_group: string, cost_tier: number, slug: string, efforts: string[]}} Family
+ * @typedef {{input: number, output: number, thinking?: number, cache_read?: number}} FamilyPrice USD per million tokens
+ * @typedef {{id: string, provider: string, quota_group: string, cost_tier: number, slug: string, efforts: string[], price_usd_per_mtok?: FamilyPrice}} Family
  * @typedef {{mode: 'read-only'|'write', effort: string, allow_url?: boolean, prefer: string[]}} TaskTypeRule
- * @typedef {{version: number, default_provider: string, families: Family[], task_types: Record<string, TaskTypeRule>, quota: {low_fraction: number, exhausted_fraction: number, cache_seconds: number}}} RouterConfig
+ * @typedef {{version: number, default_provider: string, families: Family[], task_types: Record<string, TaskTypeRule>, quota: {low_fraction: number, exhausted_fraction: number, cache_seconds: number, budget_cache_seconds: number}}} RouterConfig
  * @typedef {{source: 'live'|'cache'|'skipped'|'unavailable', groups: Record<string, {name: string, remaining: number}>, error?: string|null}} QuotaInfo
  */
+
+/**
+ * A family price needs input and output rates; thinking and cache_read are
+ * optional. Every rate is a non-negative number of USD per million tokens.
+ * @param {Family} f
+ */
+function checkPrice(f) {
+  const price = /** @type {Record<string, unknown>} */ (f.price_usd_per_mtok);
+  if (!price || typeof price !== 'object' || Array.isArray(price)) fail(`Router family ${f.id}: price_usd_per_mtok must be an object`);
+  for (const [key, value] of Object.entries(price)) {
+    if (!PRICE_KEYS.includes(key)) fail(`Router family ${f.id}: unknown price key ${key}`);
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) fail(`Router family ${f.id}: price ${key} must be a number >= 0`);
+  }
+  if (typeof price.input !== 'number' || typeof price.output !== 'number') fail(`Router family ${f.id}: price_usd_per_mtok needs input and output`);
+}
 
 /**
  * Load and check the cost table.
@@ -72,6 +89,7 @@ export function loadRouterConfig(file = ROUTER_CONFIG_FILE) {
     }
     if (typeof f.cost_tier !== 'number' || f.cost_tier < 0) fail(`Router family ${f.id} needs a numeric cost_tier`);
     if (f.efforts.some((e) => !EFFORT_ORDER.includes(e))) fail(`Router family ${f.id} lists an unknown effort`);
+    if (f.price_usd_per_mtok !== undefined) checkPrice(f);
     ids.add(f.id);
   }
   if (!cfg.task_types || typeof cfg.task_types !== 'object') fail('Router config needs "task_types"');
@@ -87,6 +105,7 @@ export function loadRouterConfig(file = ROUTER_CONFIG_FILE) {
     low_fraction: typeof q.low_fraction === 'number' ? q.low_fraction : 0.2,
     exhausted_fraction: typeof q.exhausted_fraction === 'number' ? q.exhausted_fraction : 0.02,
     cache_seconds: typeof q.cache_seconds === 'number' ? q.cache_seconds : 600,
+    budget_cache_seconds: typeof q.budget_cache_seconds === 'number' && q.budget_cache_seconds >= 0 ? q.budget_cache_seconds : 3600,
   };
   cfg.default_provider = typeof cfg.default_provider === 'string' ? cfg.default_provider : 'agy';
   return cfg;
@@ -129,56 +148,14 @@ export function classifyTask(text, { readOnly = false, hasVerify = false } = {})
 }
 
 /**
- * Map a usage group name from `agy quota` to a quota_group key.
- * @param {string} name
- * @returns {string|null}
- */
-function quotaGroupKey(name) {
-  if (/gemini/i.test(name)) return 'gemini';
-  if (/claude|gpt/i.test(name)) return 'claude';
-  return null;
-}
-
-/**
- * Remaining quota per group from a `quota` envelope: the smallest remaining
- * fraction across the group's windows.
- * @param {any} envelope
- * @returns {Record<string, {name: string, remaining: number}>}
- */
-export function parseQuotaGroups(envelope) {
-  /** @type {Record<string, {name: string, remaining: number}>} */
-  const out = {};
-  const groups = envelope?.usage?.parsed?.command?.data?.groups;
-  if (!Array.isArray(groups)) return out;
-  for (const g of groups) {
-    const key = typeof g?.name === 'string' ? quotaGroupKey(g.name) : null;
-    if (!key || !Array.isArray(g.buckets)) continue;
-    const fractions = g.buckets.map((/** @type {any} */ b) => b?.remaining_fraction).filter((/** @type {any} */ v) => typeof v === 'number');
-    if (fractions.length === 0) continue;
-    const remaining = Math.min(...fractions);
-    if (!out[key] || remaining < out[key].remaining) out[key] = { name: g.name, remaining };
-  }
-  return out;
-}
-
-/**
  * Remaining quota, from the cache when fresh, otherwise from `agy quota`.
  * @param {{cacheSeconds: number, env?: NodeJS.ProcessEnv}} opts
  * @returns {Promise<QuotaInfo>}
  */
 export async function fetchQuota({ cacheSeconds, env = process.env }) {
-  /** @type {string|null} */
-  let cacheFile = null;
-  try {
-    const dir = resolveCacheDirForIo(env);
-    if (dir) cacheFile = path.join(dir, QUOTA_CACHE_NAME);
-  } catch {}
-  if (cacheFile && cacheSeconds > 0) {
-    const cached = readJsonSafe(cacheFile, { requireObject: true });
-    const data = cached.ok && cached.exists ? cached.data : null;
-    if (data && typeof data.fetched_at === 'number' && Date.now() - data.fetched_at < cacheSeconds * 1000 && data.groups) {
-      return { source: 'cache', groups: data.groups };
-    }
+  if (cacheSeconds > 0) {
+    const cached = readQuotaCache(env);
+    if (cached && cached.ageSeconds < cacheSeconds) return { source: 'cache', groups: cached.groups };
   }
   const res = await runAgySubcommand('quota', [], { env, timeoutMs: 90000 });
   if (!res.json) return { source: 'unavailable', groups: {}, error: res.spawnError || 'quota printed no JSON' };
@@ -186,9 +163,7 @@ export async function fetchQuota({ cacheSeconds, env = process.env }) {
   if (res.json.status === 'QUOTA_EXHAUSTED' && Object.keys(groups).length === 0) {
     return { source: 'live', groups: { gemini: { name: 'all', remaining: 0 }, claude: { name: 'all', remaining: 0 } } };
   }
-  if (cacheFile && Object.keys(groups).length > 0) {
-    try { atomicWriteFile(cacheFile, `${JSON.stringify({ fetched_at: Date.now(), groups })}\n`); } catch {}
-  }
+  writeQuotaCache(groups, env);
   return { source: 'live', groups, error: res.json.ok ? null : res.json.error ?? null };
 }
 

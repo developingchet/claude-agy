@@ -149,7 +149,7 @@ export default defineProvider({
         if (type === 'assistant.usage') {
           if (typeof data.model === 'string') model = data.model;
           usage = { input_tokens: data.inputTokens ?? null, output_tokens: data.outputTokens ?? null };
-          return [];
+          return [{ kind: 'usage', usage: data }];
         }
         if (type === 'tool.execution_start') {
           const id = String(data.toolCallId ?? data.toolName ?? 'tool');
@@ -191,6 +191,8 @@ export default defineProvider({
       }),
     };
   },
+  // assistant.usage reports each model request's tokens as it completes.
+  liveUsage: true,
   isMutatingTool: (name) => MUTATING_TOOL_RE.test(name),
   classifyError(text) {
     if (AUTH_RE.test(text)) return 'auth';

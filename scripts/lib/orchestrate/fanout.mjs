@@ -13,6 +13,7 @@ import { resolveCacheDirForIo, validateDirectoryPath, validateFilePath } from '.
 import { atomicWriteFile } from '../journal.mjs';
 import { isInsideRoot } from '../util.mjs';
 import { inspectRunPassthrough, parseFlags } from './args.mjs';
+import { BUDGET_FLAG_SPECS, assertBudgetWithoutContextMcp, assertNoRunBudgetConflict, createSharedBudget } from './budget.mjs';
 import { runAgySubcommand } from './child-run.mjs';
 import {
   GitIntegrityError,
@@ -46,6 +47,7 @@ const FANOUT_FLAGS = {
   '--context-mcp': { type: 'bool', key: 'contextMcp' },
   '--merge-plan': { type: 'bool', key: 'mergePlan' },
   '--keep': { type: 'bool', key: 'keep' },
+  ...BUDGET_FLAG_SPECS,
 };
 
 /**
@@ -180,7 +182,10 @@ function commitWorktree(repo, id) {
 export async function runFanout(opts, passthrough, { env = process.env } = {}) {
   if (opts.tasks === null) fail('Missing --tasks <tasks.json>');
   if (opts.route !== null && opts.route !== 'auto' && opts.route !== 'off') fail('--route must be "auto" or "off"');
-  inspectRunPassthrough(passthrough);
+  const seen = inspectRunPassthrough(passthrough);
+  assertNoRunBudgetConflict(passthrough);
+  const budget = createSharedBudget(opts);
+  assertBudgetWithoutContextMcp(budget, opts, seen);
   const { tasks } = loadFanoutTasks(opts.tasks);
   const cwd = validateDirectoryPath(opts.cwd ?? process.cwd(), '--cwd');
   const found = repoState(cwd);
@@ -199,7 +204,13 @@ export async function runFanout(opts, passthrough, { env = process.env } = {}) {
   const subdir = path.relative(state.root, cwd);
   const base = /** @type {string} */ (state.head);
 
-  const results = await mapPool(tasks, opts.concurrency ?? FANOUT_LIMITS.defaultConcurrency, async (task) => {
+  /**
+   * @param {FanoutTask} task
+   * @param {import('./budget.mjs').Reservation} share
+   * @param {(envelope: any) => void} reportUsage
+   * @returns {Promise<Record<string, any>>}
+   */
+  const runOne = async (task, share, reportUsage) => {
     const branch = `agy/fanout/${runId}/${task.id}`;
     const dir = path.join(runRoot, task.id);
     /** @type {Record<string, any>} */
@@ -232,9 +243,11 @@ export async function runFanout(opts, passthrough, { env = process.env } = {}) {
       ...(task.provider ? ['--provider', task.provider] : []),
       ...(task.model ? ['--model', task.model] : []),
       ...(task.effort ? ['--effort', task.effort] : []),
+      ...budget.taskArgs(share),
       ...(passthrough.length ? ['--', ...passthrough] : []),
     ];
     const res = await runAgySubcommand('task', args, { cwd: taskCwd, env });
+    reportUsage(res.json);
     const t = res.json && typeof res.json === 'object' ? res.json : null;
     out.status = t?.status ?? (res.timedOut ? 'TIMEOUT' : 'AGY_FAILED');
     out.ok = Boolean(t?.ok);
@@ -245,6 +258,7 @@ export async function runFanout(opts, passthrough, { env = process.env } = {}) {
       ? t.verification.map((/** @type {any} */ v) => ({ command: v.command, ok: v.ok, exit_code: v.exit_code }))
       : [];
     out.final_response = t?.review_request?.final_response ?? null;
+    if (t?.budget) out.budget = t.budget;
     if (t?.error) out.error = t.error;
     else if (!t) out.error = res.spawnError || `task printed no JSON envelope${res.stderr ? `: ${res.stderr.trim().slice(-500)}` : ''}`;
     let committed = false;
@@ -269,6 +283,27 @@ export async function runFanout(opts, passthrough, { env = process.env } = {}) {
       out.worktree = dir;
     }
     return out;
+  };
+
+  // Tasks that start together split what is left of the budget; a task
+  // that cannot get a share is not started.
+  const concurrency = opts.concurrency ?? FANOUT_LIMITS.defaultConcurrency;
+  let running = 0;
+  const results = await mapPool(tasks, concurrency, async (task, index) => {
+    const share = budget.reserve(Math.min(concurrency - running, tasks.length - index));
+    if (!share) {
+      budget.skip(task.id);
+      return { id: task.id, branch: null, ok: false, status: 'NOT_STARTED', error: 'the fanout budget was spent before this task started' };
+    }
+    running += 1;
+    /** @type {any} */
+    let envelope = null;
+    try {
+      return await runOne(task, share, (json) => { envelope = json; });
+    } finally {
+      running -= 1;
+      budget.settle(share, envelope);
+    }
   });
 
   /** @type {any} */
@@ -292,15 +327,17 @@ export async function runFanout(opts, passthrough, { env = process.env } = {}) {
 
   const passed = results.filter((r) => r.ok).length;
   const status = passed === results.length ? 'SUCCESS' : passed === 0 ? 'FAILED' : 'PARTIAL';
+  if (budget.limited) warnings.push('the fanout budget stopped a task or kept one from starting (see budget)');
   return {
     ok: status === 'SUCCESS',
     status,
-    exit_code: status === 'SUCCESS' ? EXIT.SUCCESS : EXIT.AGY_FAILED,
+    exit_code: status === 'SUCCESS' ? EXIT.SUCCESS : (budget.limited ? EXIT.BUDGET_EXCEEDED : EXIT.AGY_FAILED),
     run_id: runId,
     repository: state.root,
     base,
     tasks: results,
     ...(mergePlan ? { merge_plan: mergePlan } : {}),
+    ...(budget.active ? { budget: budget.report() } : {}),
     review_request: {
       instructions: 'Each task\'s work is committed on its own branch and nothing is merged. Review each branch (git diff <base>..<branch>) and merge the ones you accept.',
       branches: results.filter((r) => r.commit).map((r) => ({ id: r.id, branch: r.branch, ok: r.ok, diff_stat: r.diff_stat ?? null })),

@@ -148,7 +148,10 @@ export default defineProvider({
           });
         } else if (type === 'step_finish' && part) {
           const tokens = asObject(part.tokens);
-          if (tokens) usage = { ...tokens, cost: part.cost ?? null };
+          if (tokens) {
+            usage = { ...tokens, cost: part.cost ?? null };
+            out.push({ kind: 'usage', usage: tokens });
+          }
         } else if (type === 'error') {
           const err = asObject(raw.error);
           const msg = textOf(err?.message ?? err ?? raw.message);
@@ -171,6 +174,8 @@ export default defineProvider({
       }),
     };
   },
+  // step_finish reports each step's tokens as it completes.
+  liveUsage: true,
   isMutatingTool: (name) => MUTATING_TOOL_RE.test(name),
   classifyError(text) {
     if (AUTH_RE.test(text)) return 'auth';
