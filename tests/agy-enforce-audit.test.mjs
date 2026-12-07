@@ -266,6 +266,36 @@ test('unasked reads, fetches and commands are reported with the decision of the 
   });
 });
 
+test('a workspace reached through a linked directory is judged by the same rules as its real location', async () => {
+  await withTempDir(async (dir) => {
+    // The macOS temporary directory (/var -> /private/var) and Windows 8.3
+    // short names give the same split between a reported and a real path.
+    const real = path.join(dir, 'real');
+    fs.mkdirSync(path.join(real, 'ws', '.git', 'hooks'), { recursive: true });
+    const via = path.join(dir, 'via');
+    fs.symlinkSync(real, via, process.platform === 'win32' ? 'junction' : 'dir');
+    const ws = path.join(via, 'ws');
+    const guard = createWorkspaceGuard({ roots: [ws] });
+    try {
+      const broker = brokerFor(via, ws, { allow: ['Read(open/**)', 'Edit(.git/**)'], deny: ['Read(secret.txt)'] }, guard);
+      const read = (id, file) => broker.decide({ toolCall: { toolCallId: id, name: 'view_file', kind: 'read', rawInput: { AbsolutePath: file } } });
+      const opened = await read('r1', path.join(ws, 'open', 'a.txt'));
+      assert.deepEqual([opened.decision, opened.source], ['allow', 'rule']);
+      const secret = await read('r2', path.join(ws, 'secret.txt'));
+      assert.deepEqual([secret.decision, secret.rule], ['deny', 'Read(secret.txt)']);
+      const viaReal = await read('r3', path.join(real, 'ws', 'secret.txt'));
+      assert.deepEqual([viaReal.decision, viaReal.rule], ['deny', 'Read(secret.txt)']);
+      assert.equal(broker.audit(writeCall('w1', path.join(ws, '.git', 'hooks', 'pre-commit'))).kill, false);
+      assert.equal(broker.audit(writeCall('w2', path.join(via, 'outside.txt'))).kill, true);
+      assert.deepEqual(broker.finalize().map((v) => [v.path, v.reason]), [
+        [path.join(via, 'outside.txt'), 'unmatched write outside the workspace'],
+      ]);
+    } finally {
+      guard.cleanup();
+    }
+  });
+});
+
 test('refused writes are never reported reverted without a workspace copy or a path', async () => {
   await withTempDir(async (dir) => {
     const ws = path.join(dir, 'ws');

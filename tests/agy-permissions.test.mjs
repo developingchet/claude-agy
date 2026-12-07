@@ -161,8 +161,16 @@ test('37. scripts/lib/permissions.mjs and --sync-claude-permissions (deny-ask & 
     }).translatedAll;
     const envDeny = atProject('Write(.env)', 'deny');
     assert.equal(envDeny.length, 2);
-    const readmeAllow = atProject('Read(README.md)', 'allow');
-    const sshDeny = process.platform === 'win32' ? 'read_file(C:/Users/bob/.ssh)' : 'read_file(/c/Users/bob/.ssh)';
+    // The wrapper runs below translate for Windows on every host (baseEnv sets
+    // AGY_TEST_PLATFORM=win32): a drive-letter rule keeps its drive, and a
+    // POSIX project path also gets its UNC form.
+    const atWrapperProject = (rule, listKind) => translateClaudePermissionRule(rule, {
+      platform: 'win32', listKind, cwd: projectDir, home: fakeHome, settingsDir: projectDir,
+    }).translatedAll;
+    const wrapperEnvDeny = atWrapperProject('Write(.env)', 'deny');
+    const readmeAllow = atWrapperProject('Read(README.md)', 'allow');
+    const sshDeny = 'read_file(C:/Users/bob/.ssh)';
+    const userDenyCount = new Set([sshDeny, ...atWrapperProject('Bash(rm -rf *)', 'deny'), ...wrapperEnvDeny]).size;
 
     // Test isolation: CLAUDE_AGY_TEST_ISOLATED without CLAUDE_CONFIG_DIR/CLAUDE_AGY_HOME skips host home
     const isoOnly = loadClaudePermissions({ cwd: projectDir, env: { CLAUDE_AGY_TEST_ISOLATED: '1' }, homeDir: fakeHome, mode: 'deny-ask' });
@@ -186,12 +194,12 @@ test('37. scripts/lib/permissions.mjs and --sync-claude-permissions (deny-ask & 
     assert.equal(daSettings.permissions.allow, undefined, 'deny-ask must NEVER inject allow rules');
     assert.ok(daSettings.permissions.deny.includes(sshDeny));
     assert.ok(daSettings.permissions.deny.includes('command(rm -rf)'));
-    for (const rule of envDeny) assert.ok(daSettings.permissions.deny.includes(rule), rule);
+    for (const rule of wrapperEnvDeny) assert.ok(daSettings.permissions.deny.includes(rule), rule);
     assert.ok(daSettings.permissions.ask.includes('command(git push)'));
     assert.ok(daSettings.permissions.ask.includes('mcp(github/merge_pr)'));
     assert.equal(daRes.json?.provenance?.claude_permissions_synced?.mode, 'deny-ask');
     assert.equal(daRes.json?.provenance?.claude_permissions_synced?.allow_count, 0);
-    assert.equal(daRes.json?.provenance?.claude_permissions_synced?.deny_count, 5);
+    assert.equal(daRes.json?.provenance?.claude_permissions_synced?.deny_count, userDenyCount);
     assert.equal(daRes.json?.provenance?.claude_permissions_synced?.ask_count, 3);
 
     // 37c. --sync-claude-permissions=all in Auto mode (safe user allow rules pass through; broad
@@ -207,11 +215,11 @@ test('37. scripts/lib/permissions.mjs and --sync-claude-permissions (deny-ask & 
     const allSettings = JSON.parse(allRec.argv[allRec.argv.indexOf('--settings') + 1]);
     for (const rule of readmeAllow) assert.ok(allSettings.permissions.allow.includes(rule), rule);
     assert.ok(allSettings.permissions.allow.includes('command(regex:^git status$)'));
-    for (const rule of atProject('Edit(src/app.ts)', 'allow')) {
+    for (const rule of atWrapperProject('Edit(src/app.ts)', 'allow')) {
       assert.equal(allSettings.permissions.allow.includes(rule), false, 'project allow rules are review-only');
     }
     assert.equal(allSettings.permissions.allow.includes('mcp(linear/*)'), false, 'project allow rules are review-only');
-    for (const rule of envDeny) assert.ok(allSettings.permissions.deny.includes(rule), 'project deny rules still apply');
+    for (const rule of wrapperEnvDeny) assert.ok(allSettings.permissions.deny.includes(rule), 'project deny rules still apply');
     assert.equal(allSettings.permissions.allow.some((r) => r === 'command(*)' || r === 'write_file(*)' || r === 'command(regex:^.*$)'), false);
     const allWarnings = allRes.json?.warnings ?? [];
     assert.ok(allWarnings.some((w) => /Refused allow rule "Bash\(\*\)": Bash\(\*\) matches every command \(from /.test(w)));
@@ -236,7 +244,7 @@ test('37. scripts/lib/permissions.mjs and --sync-claude-permissions (deny-ask & 
     assert.ok(roSettings.permissions.ask.includes('write_file(*)'));
     assert.ok(roSettings.permissions.ask.includes('command(*)'));
     assert.ok(roSettings.permissions.ask.includes('command(git push)'));
-    for (const rule of envDeny) assert.ok(roSettings.permissions.deny.includes(rule), rule);
+    for (const rule of wrapperEnvDeny) assert.ok(roSettings.permissions.deny.includes(rule), rule);
     assert.equal(roRes.json?.provenance?.claude_permissions_synced?.allow_count, 0);
     assert.ok((roRes.json?.warnings ?? []).some((w) => /Ignored .* permissions\.allow.*--read-only/i.test(w)));
 

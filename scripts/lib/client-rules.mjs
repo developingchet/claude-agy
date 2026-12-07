@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { evaluate } from './policy/index.mjs';
 import { getEnvCaseInsensitive, isTestIsolation, normPath, readJsonSafe } from './util.mjs';
+import { resolveRealPath } from './workspace-guard.mjs';
 
 /**
  * @typedef {object} RuleGroup
@@ -212,28 +213,61 @@ export function decideCommand(line, rules, ctx) {
  * @returns {PolicyDecision}
  */
 export function decidePath(tool, filePath, rules, ctx) {
-  const results = rules.groups.map((g) => evaluate(
-    { tool, path: filePath },
-    g,
-    { cwd: ctx.cwd, home: ctx.home, platform: ctx.platform, settingsDir: g.settingsDir },
-  ));
+  /** @type {Array<{decision: 'allow'|'ask'|'deny', matched: string[], reasons: string[]}>} */
+  const results = [];
   /** @type {boolean[]} */
-  const primary = results.map(() => true);
+  const primary = [];
   // macOS volumes and Windows drives under WSL ignore case, so `SECRET.TXT` is
   // the file a `secret.txt` deny rule names. Deny and ask rules are also
   // matched with the path and the rule patterns folded to lower case.
-  if (ctx.platform !== 'win32' && caseInsensitiveVolume(filePath, ctx.hostPlatform ?? process.platform)) {
-    const fold = (/** @type {string} */ v) => v.toLowerCase();
-    for (const g of rules.groups) {
+  const folded = ctx.platform !== 'win32' && caseInsensitiveVolume(filePath, ctx.hostPlatform ?? process.platform);
+  const fold = (/** @type {string} */ v) => v.toLowerCase();
+  for (const anchors of anchorSets(ctx, rules.groups)) {
+    rules.groups.forEach((g, i) => {
+      results.push(evaluate(
+        { tool, path: filePath },
+        g,
+        { cwd: anchors.cwd, home: anchors.home, platform: ctx.platform, settingsDir: anchors.settingsDirs[i] },
+      ));
+      primary.push(true);
+    });
+    if (!folded) continue;
+    rules.groups.forEach((g, i) => {
       results.push(evaluate(
         { tool, path: fold(filePath) },
         { ask: g.ask.map(foldRulePattern), deny: g.deny.map(foldRulePattern) },
-        { cwd: fold(ctx.cwd), home: fold(ctx.home), platform: ctx.platform, settingsDir: fold(g.settingsDir) },
+        { cwd: fold(anchors.cwd), home: fold(anchors.home), platform: ctx.platform, settingsDir: fold(anchors.settingsDirs[i]) },
       ));
       primary.push(false);
-    }
+    });
   }
   return combine(results, (i) => primary[i]);
+}
+
+/**
+ * The directories path rules are anchored at (working directory, home and
+ * each group's settings directory) as given and, when any of them differs,
+ * at their real locations. A request's paths are judged both as reported and
+ * at their real location, and a real location matches only rules anchored at
+ * real directories. They differ when a directory is reached through a link or
+ * an alias: macOS's temporary directory under `/var` is `/private/var`, and a
+ * Windows path may carry 8.3 short names (`C:\PROGRA~1`).
+ * Without access to the context's file system (another platform's paths) the
+ * anchors are used as given.
+ * @param {PolicyContext} ctx
+ * @param {RuleGroup[]} groups
+ * @returns {Array<{cwd: string, home: string, settingsDirs: string[]}>}
+ */
+function anchorSets(ctx, groups) {
+  const given = { cwd: ctx.cwd, home: ctx.home, settingsDirs: groups.map((g) => g.settingsDir) };
+  const host = ctx.hostPlatform ?? process.platform;
+  if (host !== process.platform || (ctx.platform === 'win32') !== (host === 'win32')) return [given];
+  const real = (/** @type {string} */ p) => (typeof p === 'string' && p ? resolveRealPath(p) : p);
+  const resolved = { cwd: real(given.cwd), home: real(given.home), settingsDirs: given.settingsDirs.map(real) };
+  const same = resolved.cwd === given.cwd
+    && resolved.home === given.home
+    && resolved.settingsDirs.every((d, i) => d === given.settingsDirs[i]);
+  return same ? [given] : [given, resolved];
 }
 
 /**

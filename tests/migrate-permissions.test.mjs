@@ -83,7 +83,7 @@ test('migrate 11: permissions translator + --apply-permissions off, deny-ask, al
   await withTempDir(async (root) => {
     const fx = buildSyntheticFixture(root);
     const agySettingsPath = path.join(root, 'agy-cli', 'settings.json');
-    const repoReal = fs.realpathSync(fx.repoNormal);
+    const repoReal = fs.realpathSync.native(fx.repoNormal);
 
     // Pre-existing user AGY settings (must NEVER be lost!)
     writeJson(agySettingsPath, {

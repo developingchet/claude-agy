@@ -38,7 +38,7 @@ import path from 'node:path';
 import { SUBMODULE_ISOLATION_CONFIG, withSubmodulesIgnored } from '../git-isolation.mjs';
 import { filterEnv } from '../host-env.mjs';
 import { redactSecrets } from '../review.mjs';
-import { isInsideRoot } from '../util.mjs';
+import { isInsideRoot, realPathSafe } from '../util.mjs';
 
 export const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const REF_RE = /^[A-Za-z0-9._/@~^-]+$/;
@@ -485,6 +485,26 @@ export function repoState(cwd, { repo = null } = {}) {
 }
 
 /**
+ * A directory inside a work tree, relative to the root git reports for it.
+ * Git reports the root at its real location, so a directory reached through
+ * a link or an alias (macOS's `/var` for `/private/var`, a Windows 8.3 short
+ * name such as `PROGRA~1`) is compared at its real location too.
+ * @param {string} root work-tree root as git reports it
+ * @param {string} dir
+ * @returns {string} '' for the root itself
+ */
+export function pathInRepo(root, dir) {
+  const escapes = (/** @type {string} */ rel) => rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+  const direct = path.relative(root, path.resolve(dir));
+  if (!escapes(direct)) return direct;
+  try {
+    const real = path.relative(realPathSafe(root), realPathSafe(path.resolve(dir)));
+    if (!escapes(real)) return real;
+  } catch {}
+  return direct;
+}
+
+/**
  * Current HEAD commit through a guard's git directory (no work-tree access).
  * @param {RepoGuard} repo
  * @returns {string|null}
@@ -709,7 +729,7 @@ export function touchedFiles(cwd) {
     if (xy.includes('D')) continue;
     files.push(rec.slice(3));
   }
-  const prefix = path.relative(state.root, path.resolve(cwd)).split(path.sep).join('/');
+  const prefix = pathInRepo(state.root, cwd).split(path.sep).join('/');
   return files
     .filter((f) => !prefix || f === prefix || f.startsWith(`${prefix}/`))
     .map((f) => (prefix ? f.slice(prefix.length + 1) : f))

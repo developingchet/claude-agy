@@ -144,7 +144,9 @@ test('an uncontained run that adds a git hook in a repository without a hooks di
     const cf = res.json.changed_files;
     assert.equal(cf.skipped, true);
     assert.equal(cf.diff, undefined);
-    assert.deepEqual(cf.git_config_changed.map((p) => path.relative(repo, p).replace(/\\/g, '/')), ['.git/hooks', '.git/hooks/pre-commit']);
+    // Git reports the repository at its real location.
+    const realRepo = fs.realpathSync.native(repo);
+    assert.deepEqual(cf.git_config_changed.map((p) => path.relative(realRepo, p).replace(/\\/g, '/')), ['.git/hooks', '.git/hooks/pre-commit']);
     assert.ok(res.json.warnings.some((w) => /changed git configuration, hooks or attributes/.test(w)), JSON.stringify(res.json.warnings));
   });
 });

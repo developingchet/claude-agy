@@ -11,8 +11,10 @@ import {
   git,
   guardChanges,
   headOf,
+  pathInRepo,
   repoState,
   restoreSnapshot,
+  touchedFiles,
   workTreeTree,
 } from '../scripts/lib/orchestrate/git-ops.mjs';
 import { runGitSync } from '../scripts/lib/git-snapshot.mjs';
@@ -145,7 +147,8 @@ test('a repointed worktree .git file and an edited included config are detected'
     fs.ftruncateSync(fd, 0);
     fs.writeSync(fd, `gitdir: ${fwd(path.join(dir, 'elsewhere'))}\n`, 0);
     fs.closeSync(fd);
-    assert.ok(guardChanges(guard).includes(path.resolve(wt, '.git')));
+    // Git reports the worktree at its real location.
+    assert.ok(guardChanges(guard).includes(path.join(fs.realpathSync.native(wt), '.git')));
   } finally {
     removeTempDir(dir);
   }
@@ -282,7 +285,9 @@ test('a config file included through another included file is guarded', () => {
 test('a hook added during a task is reported, with no hooks directory before and in a configured core.hooksPath', () => {
   const { dir, repo } = setup();
   try {
-    const hooks = path.join(repo, '.git', 'hooks');
+    // Git reports the repository at its real location.
+    const realRepo = fs.realpathSync.native(repo);
+    const hooks = path.join(realRepo, '.git', 'hooks');
     fs.rmSync(hooks, { recursive: true, force: true });
     const guard = captureRepoGuard(repo);
     assert.deepEqual(guard.hookDirs, [path.resolve(hooks)]);
@@ -290,7 +295,7 @@ test('a hook added during a task is reported, with no hooks directory before and
     fs.writeFileSync(path.join(hooks, 'pre-commit'), '#!/bin/sh\nexit 0\n');
     assert.deepEqual(guardChanges(guard), [path.resolve(hooks), path.resolve(hooks, 'pre-commit')]);
 
-    const shared = path.join(repo, '.githooks');
+    const shared = path.join(realRepo, '.githooks');
     fs.mkdirSync(shared);
     fs.writeFileSync(path.join(shared, 'pre-push'), '#!/bin/sh\nexit 0\n');
     runGit(repo, ['config', 'core.hooksPath', '.githooks']);
@@ -300,6 +305,26 @@ test('a hook added during a task is reported, with no hooks directory before and
     fs.appendFileSync(path.join(shared, 'pre-push'), 'touch /tmp/x\n');
     fs.writeFileSync(path.join(shared, 'post-checkout'), '#!/bin/sh\nexit 0\n');
     assert.deepEqual(guardChanges(configured), [path.resolve(shared, 'post-checkout'), path.resolve(shared, 'pre-push')]);
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+test('a directory reached through a linked path is placed in the repository at its real location', () => {
+  const { dir, repo } = setup();
+  try {
+    // Git reports the root at its real location, as it does for macOS's
+    // /var -> /private/var and Windows 8.3 short names.
+    fs.mkdirSync(path.join(repo, 'sub'));
+    fs.writeFileSync(path.join(repo, 'sub', 'new.txt'), 'new\n');
+    fs.writeFileSync(path.join(repo, 'top.txt'), 'top\n');
+    const via = path.join(dir, 'via');
+    fs.symlinkSync(repo, via, process.platform === 'win32' ? 'junction' : 'dir');
+    const { root } = /** @type {NonNullable<ReturnType<typeof repoState>>} */ (repoState(via));
+    assert.equal(pathInRepo(root, path.join(via, 'sub')), 'sub');
+    assert.equal(pathInRepo(root, via), '');
+    assert.deepEqual(touchedFiles(path.join(via, 'sub')), ['new.txt']);
+    assert.deepEqual(touchedFiles(via).sort(), ['sub/new.txt', 'top.txt']);
   } finally {
     removeTempDir(dir);
   }

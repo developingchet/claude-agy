@@ -233,10 +233,12 @@ test('29. --diff auto-enables --read-only, includes tracked/untracked diff, esca
       const origLstat = fs.lstatSync;
       const fakeSymFile = path.join(repoDir, 'fake-sym.txt');
       fs.writeFileSync(fakeSymFile, 'SHOULD_NOT_BE_READ', 'utf8');
+      // The file is reached through the repository root git reports, its real location.
+      const fakeSymForms = new Set([fakeSymFile, fs.realpathSync.native(fakeSymFile)].map((p) => path.resolve(p).toLowerCase()));
       try {
         fs.lstatSync = (p, ...rest) => {
           const st = origLstat.call(fs, p, ...rest);
-          if (path.resolve(String(p)).toLowerCase() === path.resolve(fakeSymFile).toLowerCase()) {
+          if (fakeSymForms.has(path.resolve(String(p)).toLowerCase())) {
             return { ...st, isSymbolicLink: () => true, isFile: () => false };
           }
           return st;

@@ -1037,7 +1037,7 @@ test('under bubblewrap, a workspace opened through a link keeps its git controls
 
     const plan = prepareContainment({ mode: 'bwrap', profile: 'verify', env: {}, homeDir: os.homedir(), platform: 'linux' });
     const { guard } = captureRunRepoGuard(ws);
-    assert.equal(guard.root, real, 'git reports the work tree by its real path');
+    assert.equal(guard.root, fs.realpathSync(real), 'git reports the work tree by its real path');
     const wrap = createSpawnWrapper(plan, [ws], { gitProtectPaths: gitProtectPaths(guard), gitHookDirs: gitHookDirs(guard) });
     const targets = {
       config: path.join(ws, '.git', 'config'),

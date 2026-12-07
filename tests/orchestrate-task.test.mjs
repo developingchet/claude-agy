@@ -86,7 +86,8 @@ test('runVerifyCommand keeps the tail of long output and enforces its time limit
   const dir = makeTempDir('claude-agy-verify-');
   try {
     const noisy = path.join(dir, 'noisy.mjs');
-    fs.writeFileSync(noisy, "for (let i = 0; i < 5000; i += 1) console.log('line ' + i); process.exit(1);\n");
+    // process.exit() would drop stdout still queued for a pipe on POSIX; exitCode lets it drain.
+    fs.writeFileSync(noisy, "for (let i = 0; i < 5000; i += 1) console.log('line ' + i); process.exitCode = 1;\n");
     const res = await runVerifyCommand('noisy', ['node', noisy], { cwd: dir, maxOutputChars: 200 });
     assert.equal(res.ok, false);
     assert.equal(res.exit_code, 1);

@@ -13,6 +13,7 @@ import { resolveCacheDirForIo, validateDirectoryPath, validateFilePath } from '.
 import { assertNotPrivateFile } from '../context/workspace-fs.mjs';
 import { atomicWriteFile } from '../journal.mjs';
 import { isInsideRoot } from '../util.mjs';
+import { resolveRealPath } from '../workspace-guard.mjs';
 import { inspectRunPassthrough, parseFlags } from './args.mjs';
 import { BUDGET_FLAG_SPECS, assertBudgetWithoutContextMcp, assertNoRunBudgetConflict, createSharedBudget } from './budget.mjs';
 import { runAgySubcommand } from './child-run.mjs';
@@ -25,6 +26,7 @@ import {
   git,
   gitOk,
   guardChanges,
+  pathInRepo,
   repoState,
   workTreeTree,
 } from './git-ops.mjs';
@@ -202,9 +204,11 @@ export async function runFanout(opts, passthrough, { env = process.env } = {}) {
   const runId = `${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)}-${crypto.randomBytes(3).toString('hex')}`;
   const cacheDir = resolveCacheDirForIo(env) || path.join(os.tmpdir(), 'claude-agy');
   const runRoot = path.join(cacheDir, 'fanout', runId);
-  if (isInsideRoot(runRoot, state.root)) fail('the fan-out cache directory is inside the repository; set CLAUDE_AGY_CACHE_DIR elsewhere');
+  if (isInsideRoot(runRoot, state.root) || isInsideRoot(resolveRealPath(runRoot), state.root)) {
+    fail('the fan-out cache directory is inside the repository; set CLAUDE_AGY_CACHE_DIR elsewhere');
+  }
   fs.mkdirSync(runRoot, { recursive: true });
-  const subdir = path.relative(state.root, cwd);
+  const subdir = pathInRepo(state.root, cwd);
   const base = /** @type {string} */ (state.head);
 
   /**

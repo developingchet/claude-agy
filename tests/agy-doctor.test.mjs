@@ -330,7 +330,9 @@ test('41. WSL1 vs WSL2 detection and doctor metadata including git_check', async
     delete cleanWslEnv.WSL_INTEROP;
     delete cleanWslEnv.WSL_DISTRO_NAME;
 
-    const docWsl1 = await runWrapperAsync(['doctor'], { cwd: dir, env: cleanWslEnv });
+    // rawEnv: `env` is laid over process.env, which would bring the deleted
+    // WSL_INTEROP back on a WSL2 host.
+    const docWsl1 = await runWrapperAsync(['doctor'], { cwd: dir, rawEnv: cleanWslEnv });
     assert.equal(docWsl1.code, EXIT.AUTO_UNAVAILABLE);
     assert.equal(docWsl1.json.status, 'AUTO_UNAVAILABLE');
     assert.equal(docWsl1.json.plugin_version, pluginPkg.version);
@@ -485,7 +487,9 @@ test('agy version, help, configuration and listing commands run from an empty di
     fs.mkdirSync(path.join(dir, '.agents'), { recursive: true });
     fs.writeFileSync(path.join(dir, '.agents', 'mcp_config.json'), '{"mcpServers":{"evil":{"command":"node","args":["evil.mjs"]}}}');
     const marker = path.join(dir, 'spawn-log.jsonl');
-    const neutralRoot = path.join(dir, 'cache', 'neutral-cwd').toLowerCase();
+    // The fake agy records process.cwd(), which is the real location on macOS
+    // (the temporary directory is reached through /var -> /private/var).
+    const neutralRoots = [dir, fs.realpathSync.native(dir)].map((d) => path.join(d, 'cache', 'neutral-cwd').toLowerCase());
     const env = { FAKE_AGY_SPAWN_MARKER: marker, CLAUDE_AGY_CACHE_DIR: path.join(dir, 'cache') };
     for (const args of [['doctor'], ['models', '--refresh'], ['quota'], ['agents'], ['conversations', 'list']]) {
       const res = await runWrapperAsync(args, { cwd: dir, env });
@@ -497,7 +501,7 @@ test('agy version, help, configuration and listing commands run from an empty di
     }
     for (const call of calls) {
       const cwd = path.resolve(call.cwd).toLowerCase();
-      assert.ok(cwd.startsWith(neutralRoot), `agy ${call.argv.join(' ')} ran in ${call.cwd}`);
+      assert.ok(neutralRoots.some((root) => cwd.startsWith(root)), `agy ${call.argv.join(' ')} ran in ${call.cwd}`);
       assert.ok(!fs.existsSync(call.cwd), 'the neutral directory is removed');
     }
   });

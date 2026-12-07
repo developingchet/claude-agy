@@ -334,7 +334,9 @@ test('sync reuses the recorded flags, refuses new scope flags and applies the de
     writeText(skillSource(fx, 'agy'), skillText('agy', 'self'));
     const res = sync(fx);
     assert.equal(res.code, 0, res.stdout);
-    assert.ok(targets(res.json.sync.added).some((t) => t.startsWith(fx.repoNormal) && /cmd-ship/.test(t)));
+    // Destinations are planned at their real location.
+    const repoReal = fs.realpathSync.native(fx.repoNormal);
+    assert.ok(targets(res.json.sync.added).some((t) => t.startsWith(repoReal) && /cmd-ship/.test(t)), JSON.stringify(targets(res.json.sync.added)));
     assert.equal(targets(res.json.planned_changes).some((t) => /[\\/]skills[\\/]agy[\\/]/.test(t)), false);
     assert.ok(res.json.skipped_denied.some((s) => s.name === 'agy'));
   });

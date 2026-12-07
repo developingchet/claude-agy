@@ -41,16 +41,19 @@ test('migrate 4: external/escaping symlinks inside Claude plugins are skipped wi
       writeText(linkPath, 'placeholder');
       const origLstat = fs.lstatSync;
       const origRealNative = fs.realpathSync.native;
+      // Plugin directories are walked from their real location.
+      const linkForms = new Set([linkPath, origRealNative(linkPath)].map((p) => path.resolve(p).toLowerCase()));
+      const isLink = (p) => linkForms.has(path.resolve(String(p)).toLowerCase());
       try {
         fs.lstatSync = (p, ...rest) => {
           const st = origLstat.call(fs, p, ...rest);
-          if (path.resolve(String(p)).toLowerCase() === path.resolve(linkPath).toLowerCase()) {
+          if (isLink(p)) {
             return { ...st, isSymbolicLink: () => true, isFile: () => false, isDirectory: () => false };
           }
           return st;
         };
         fs.realpathSync.native = (p, ...rest) => {
-          if (path.resolve(String(p)).toLowerCase() === path.resolve(linkPath).toLowerCase()) {
+          if (isLink(p)) {
             return outsideSecret;
           }
           return origRealNative.call(fs.realpathSync, p, ...rest);

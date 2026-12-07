@@ -151,3 +151,17 @@ test('fanout refuses a directory outside git', async () => {
     removeTempDir(dir);
   }
 });
+
+test('fanout refuses a cache directory inside the repository, also when a link leads there', async () => {
+  await withFanoutRepo(async ({ dir, repo }) => {
+    const tasks = writeTasks(dir, [{ id: 'a', prompt: 'x' }]);
+    const via = path.join(dir, 'via');
+    fs.symlinkSync(repo, via, process.platform === 'win32' ? 'junction' : 'dir');
+    for (const cache of [path.join(repo, '.cache'), path.join(via, '.cache')]) {
+      const res = await runWrapperAsync(['fanout', '--tasks', tasks, '--cwd', repo, '--compact'], { env: { CLAUDE_AGY_CACHE_DIR: cache } });
+      assert.equal(res.code, 1, res.stdout + res.stderr);
+      assert.match(res.json.error, /cache directory is inside the repository/);
+      assert.equal(fs.existsSync(path.join(repo, '.cache')), false, 'nothing is written into the repository');
+    }
+  });
+});

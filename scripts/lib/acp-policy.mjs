@@ -239,6 +239,8 @@ export function createAcpPolicyBroker({
   /** @type {Set<string>} */
   const auditedWrites = new Set();
   /** @type {Set<string>} */
+  const refusedWrites = new Set();
+  /** @type {Set<string>} */
   const auditedCalls = new Set();
   /** @type {Set<string>} */
   const writesWithPaths = new Set();
@@ -324,6 +326,11 @@ export function createAcpPolicyBroker({
       auditedWrites.add(key);
       const d = decidePath('Edit', p, rules, ctx);
       if (d.decision === 'allow' || (d.decision === 'ask' && !d.ruleMatched && defaultAllowsWrite(p))) continue;
+      // A write is judged under its reported path and its real location; it
+      // is one refused write when both name the same file.
+      const file = `${callId}\0${resolveRealPath(p)}`;
+      if (refusedWrites.has(file)) continue;
+      refusedWrites.add(file);
       let reason = d.reason;
       if (!d.ruleMatched) reason = isInside(p) ? 'unmatched write to a protected path' : 'unmatched write outside the workspace';
       violations.push({ tool: req.tool, access: 'write', path: p, decision: d.decision === 'deny' ? 'deny' : 'ask', rule: d.rule, reason, reverted: false });

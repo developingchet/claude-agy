@@ -130,7 +130,7 @@ test('a backup without a hash in the signed manifest is left for a manual restor
     const change = restoreChange(dry, skillDest(fx));
     assert.equal(change.type, 'skip_restore');
     assert.match(change.detail, /the backup is unverified/);
-    assert.ok(change.detail.includes(backupFile), 'the reason names the backup to copy by hand');
+    assert.ok(change.detail.includes(fs.realpathSync.native(backupFile)), 'the reason names the backup to copy by hand, at its real location');
 
     const { done } = uninstall(fx);
     const manual = done.manual_restores.find((m) => sameFile(m.path, skillDest(fx)));

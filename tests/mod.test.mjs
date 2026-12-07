@@ -1736,7 +1736,8 @@ test('Mod 11b. the run pane cancels, force-stops, resumes and drills into a run'
       done: {
         agentId: 'done', role: 'worker', subagentType: 'agy:worker', status: 'error', exitCode: 15,
         conversationId: 'conv-done', model: 'flash', mode: 'client', transport: 'acp', updatedAt: now - 100,
-        durationMs: 9100, transcript: ['[AGY step 1] write_file (DONE)'], detail: summarizeEnvelope(sampleEnvelope(dir)),
+        // A short fixed workspace keeps the violation line inside the 100-column pane on every host.
+        durationMs: 9100, transcript: ['[AGY step 1] write_file (DONE)'], detail: summarizeEnvelope(sampleEnvelope('/work/repo')),
       },
     });
 
