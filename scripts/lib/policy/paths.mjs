@@ -1,0 +1,246 @@
+// Path handling for Read and Edit rules. Paths are compared in POSIX form:
+// on Windows `C:\Users\a` becomes `/c/Users/a` and matching ignores case.
+// Rule patterns resolve against their anchor (filesystem root for `//`, the
+// home directory for `~/`, the settings anchor for `/`, the working directory
+// otherwise) and use gitignore globbing: `*` and `?` stay inside a segment,
+// `**` crosses segments, a bare name matches at any depth, and a pattern that
+// names a directory covers what is inside it.
+
+/** @typedef {'win32'|'posix'} Platform */
+
+/**
+ * @typedef {object} PathContext
+ * @property {string} [cwd] working directory
+ * @property {string} [settingsDir] directory that settings-relative `/path` rules anchor at
+ * @property {string} [home] home directory
+ * @property {Platform} [platform]
+ */
+
+/**
+ * @typedef {object} ResolvedPattern
+ * @property {string} glob absolute POSIX-form glob
+ * @property {boolean} escaped a `..` segment climbed above the anchor
+ * @property {boolean} anyDepth the pattern was widened to match at any depth
+ * @property {string} base absolute POSIX-form anchor directory
+ * @property {string|null} error
+ */
+
+const GLOB_CHAR_RE = /[*?[]/;
+
+/**
+ * @param {PathContext} ctx
+ * @returns {Platform}
+ */
+export function platformOf(ctx) {
+  if (ctx.platform) return ctx.platform;
+  return process.platform === 'win32' ? 'win32' : 'posix';
+}
+
+/**
+ * Convert a path to POSIX form.
+ * @param {string} p
+ * @param {Platform} platform
+ * @returns {{path: string, network: boolean, error: string|null}}
+ */
+export function toPosixForm(p, platform) {
+  let s = String(p ?? '');
+  if (!s) return { path: '', network: false, error: 'empty path' };
+  if (/[\u0000-\u001f]/.test(s)) return { path: s, network: false, error: 'path contains a control character' };
+  if (platform === 'win32') {
+    s = s.replace(/\\/g, '/');
+    if (/^\/\/[^/]/.test(s)) return { path: s, network: true, error: null };
+    if (/^[A-Za-z]:(?!\/|$)/.test(s)) return { path: s, network: false, error: 'drive-relative path' };
+    const drive = /^([A-Za-z]):/.exec(s);
+    if (drive) s = `/${drive[1].toLowerCase()}${s.slice(2)}`;
+    return { path: s, network: false, error: null };
+  }
+  return { path: s, network: /^\/net\//.test(s), error: null };
+}
+
+/**
+ * Collapse `.` and `..` segments.
+ * @param {string[]} segments
+ * @param {number} baseLength segments that belong to the anchor
+ * @returns {{segments: string[], escaped: boolean, error: string|null}}
+ */
+function collapse(segments, baseLength) {
+  /** @type {string[]} */
+  const out = [];
+  let escaped = false;
+  for (const [index, seg] of segments.entries()) {
+    if (seg === '' || seg === '.') continue;
+    if (seg !== '..') {
+      out.push(seg);
+      continue;
+    }
+    if (out.some((s) => GLOB_CHAR_RE.test(s))) return { segments: out, escaped, error: "'..' after a wildcard" };
+    if (index >= baseLength && out.length <= baseLength) escaped = true;
+    out.pop();
+  }
+  return { segments: out, escaped, error: null };
+}
+
+/**
+ * @param {string} dir
+ * @param {Platform} platform
+ * @returns {string[]|null}
+ */
+function baseSegments(dir, platform) {
+  const conv = toPosixForm(dir, platform);
+  if (conv.error || conv.network || !conv.path.startsWith('/')) return null;
+  return collapse(conv.path.split('/'), 0).segments;
+}
+
+/**
+ * Resolve a requested file path to an absolute POSIX-form path.
+ * @param {string} p
+ * @param {PathContext} ctx
+ * @returns {{path: string, network: boolean, error: string|null}}
+ */
+export function resolveRequestPath(p, ctx) {
+  const platform = platformOf(ctx);
+  const conv = toPosixForm(p, platform);
+  if (conv.error || conv.network) return conv;
+  let segs;
+  if (conv.path.startsWith('/')) segs = conv.path.split('/');
+  else {
+    const base = ctx.cwd ? baseSegments(ctx.cwd, platform) : null;
+    if (!base) return { path: conv.path, network: false, error: 'relative path without a working directory' };
+    segs = [...base, ...conv.path.split('/')];
+  }
+  return { path: `/${collapse(segs, 0).segments.join('/')}`, network: false, error: null };
+}
+
+/**
+ * Resolve a rule's path pattern against its anchor.
+ * @param {import('./rules.mjs').PathPattern} pattern
+ * @param {import('./rules.mjs').RuleList} list
+ * @param {PathContext} ctx
+ * @returns {ResolvedPattern}
+ */
+export function resolveRulePath(pattern, list, ctx) {
+  const platform = platformOf(ctx);
+  const fail = (/** @type {string} */ error) => ({ glob: '', escaped: false, anyDepth: false, base: '', error });
+  /** @type {string[]|null} */
+  let base = [];
+  if (pattern.anchor === 'home') base = ctx.home ? baseSegments(ctx.home, platform) : null;
+  else if (pattern.anchor === 'settings') base = ctx.settingsDir ? baseSegments(ctx.settingsDir, platform) : null;
+  else if (pattern.anchor === 'cwd') base = ctx.cwd ? baseSegments(ctx.cwd, platform) : null;
+  if (!base) return fail(`no ${pattern.anchor} directory to resolve the rule against`);
+  let rel = pattern.pattern.replace(/\/+$/, '');
+  let anyDepth = false;
+  if (pattern.anchor === 'cwd' && !pattern.explicitDot) {
+    const single = /^[^/]+$/.test(rel);
+    const oneDirTree = /^[^/*?[]+\/\*\*$/.test(rel);
+    if (rel && (single || (oneDirTree && list !== 'allow')) && rel !== '**') {
+      rel = `**/${rel}`;
+      anyDepth = true;
+    }
+  }
+  const { segments, escaped, error } = collapse([...base, ...rel.split('/')], base.length);
+  if (error) return fail(error);
+  return { glob: `/${segments.join('/')}`, escaped, anyDepth, base: `/${base.join('/')}`, error: null };
+}
+
+/**
+ * @param {string} seg
+ * @returns {string}
+ */
+function segmentRegExp(seg) {
+  let out = '';
+  for (let k = 0; k < seg.length; k += 1) {
+    const c = seg[k];
+    if (c === '\\' && k + 1 < seg.length) {
+      out += seg[k + 1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      k += 1;
+    } else if (c === '*') {
+      while (seg[k + 1] === '*') k += 1;
+      out += '[^/]*';
+    } else if (c === '?') {
+      out += '[^/]';
+    } else if (c === '[') {
+      const close = seg.indexOf(']', k + 2);
+      if (close < 0) out += '\\[';
+      else {
+        const body = seg.slice(k + 1, close).replace(/^!/, '^').replace(/\\/g, '\\\\');
+        out += `[${body}]`;
+        k = close;
+      }
+    } else {
+      out += c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  return out;
+}
+
+/**
+ * Regular expression for an absolute POSIX-form glob. The pattern also
+ * matches everything inside a directory it names.
+ * @param {string} glob
+ * @param {Platform} platform
+ * @returns {RegExp}
+ */
+export function pathGlobRegExp(glob, platform) {
+  const segs = glob.split('/').slice(1).filter((s, i, all) => !(s === '**' && all[i - 1] === '**'));
+  let re = '^';
+  segs.forEach((seg, index) => {
+    if (seg === '**') re += index === segs.length - 1 ? '(?:/.*)?' : '(?:/[^/]+)*';
+    else re += `/${segmentRegExp(seg)}`;
+  });
+  if (segs[segs.length - 1] !== '**') re += '(?:/.*)?';
+  if (!segs.length) re += '/.*';
+  return new RegExp(`${re}$`, platform === 'win32' ? 'i' : '');
+}
+
+/**
+ * Whether a resolved glob matches an absolute POSIX-form path.
+ * @param {string} glob
+ * @param {string} requestPath
+ * @param {Platform} platform
+ * @returns {boolean}
+ */
+export function globMatchesPath(glob, requestPath, platform) {
+  return pathGlobRegExp(glob, platform).test(requestPath);
+}
+
+/**
+ * Whether an allow glob covers so much of the filesystem that it should not be
+ * compiled: the root, a drive, a top-level directory, the home directory or
+ * one of its ancestors, or a pattern made only of wildcards below its anchor.
+ * @param {ResolvedPattern} resolved
+ * @param {string} rawPattern pattern text after the anchor prefix
+ * @param {PathContext} ctx
+ * @returns {boolean}
+ */
+export function isBroadPathGlob(resolved, rawPattern, ctx) {
+  if (/^[*?./\s]*$/.test(rawPattern)) return true;
+  const segs = resolved.glob.split('/').slice(1);
+  const fixed = [];
+  for (const s of segs) {
+    if (GLOB_CHAR_RE.test(s)) break;
+    fixed.push(s);
+  }
+  if (fixed.length < 2) return true;
+  const platform = platformOf(ctx);
+  const home = ctx.home ? baseSegments(ctx.home, platform) : null;
+  if (home && fixed.length <= home.length) {
+    const same = (/** @type {string} */ a, /** @type {string} */ b) => (platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
+    if (fixed.every((s, i) => same(s, home[i]))) return true;
+  }
+  return false;
+}
+
+/**
+ * Antigravity path target for a resolved glob. Antigravity strips Windows
+ * drive letters, and a directory target covers its contents, so a trailing
+ * `/**` on an otherwise literal path becomes the directory itself.
+ * @param {string} glob
+ * @param {Platform} platform
+ * @returns {string}
+ */
+export function agyPathTarget(glob, platform) {
+  let g = glob;
+  if (platform === 'win32') g = g.replace(/^\/[a-z](?=\/|$)/, '') || '/';
+  if (g.endsWith('/**') && !GLOB_CHAR_RE.test(g.slice(0, -3))) g = g.slice(0, -3) || '/';
+  return g;
+}

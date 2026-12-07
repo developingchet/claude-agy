@@ -1,0 +1,244 @@
+/**
+ * Plans and applies the restoration of one backup.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { PLAN_ID_PATTERN } from './constants.mjs';
+import {
+  atomicWriteFileSync,
+  computePlanId,
+  isRegularFile,
+  normalizePathForCompare,
+  sha256Hex,
+} from './fs-utils.mjs';
+import { createBackupSnapshot, loadManifest, saveManifest } from './manifest.mjs';
+import {
+  canonicalAbsolutePath,
+  resolveContainedDestination,
+  resolveContainedRealpath,
+  resolveRuntimePaths,
+} from './path-guard.mjs';
+import { findBackupRecord, listBackupRecords } from './status.mjs';
+
+export function buildRestorePlan(options = {}) {
+  const paths = resolveRuntimePaths(options);
+  const records = listBackupRecords(paths);
+  const { record, matches } = findBackupRecord(records, options.restore);
+  if (!record) {
+    const detail = matches.length > 1
+      ? `Backup ID "${options.restore}" is ambiguous: ${matches.map((m) => m.id).join(', ')}`
+      : `Backup ID "${options.restore}" was not found.`;
+    return {
+      ok: false,
+      exitCode: 1,
+      error: `${detail} Run --status to list available backup IDs.`,
+      available_backups: records.map((r) => r.id),
+    };
+  }
+
+  const backupsRoot = canonicalAbsolutePath(paths.backupsRoot);
+  // Restores are confined to the roots recorded with the backup at creation
+  // time. Backups from before roots were recorded fall back to the standard
+  // migration roots plus the file's own directory, which still binds the exact
+  // destination into the plan ID. Every root and target is canonicalized, so a
+  // symlinked parent cannot redirect the restore outside its recorded root.
+  const defaultRoots = [paths.homeDir, paths.geminiConfigDir, path.dirname(paths.geminiCliSettingsPath)]
+    .map((root) => canonicalAbsolutePath(root));
+  const recordedRoots = (record.roots || [])
+    .map((root) => path.resolve(root))
+    .filter((root) => path.isAbsolute(root) && path.dirname(root) !== root);
+  // A recorded root was canonical at backup time. If it now resolves through a
+  // different real path, a symlinked parent changed after the backup; fail
+  // closed rather than restore into the new target.
+  const recordedRootsChanged = recordedRoots.some(
+    (root) => normalizePathForCompare(canonicalAbsolutePath(root)) !== normalizePathForCompare(root)
+  );
+  const restoreRoots = recordedRoots.length > 0
+    ? (recordedRootsChanged ? [] : recordedRoots)
+    : defaultRoots;
+  const restoreFiles = [];
+  for (const file of record.files) {
+    const original = path.resolve(file.original);
+    const backupPath = resolveContainedRealpath(backupsRoot, path.resolve(file.backup));
+    let owningRoot = null;
+    let realOriginal = null;
+    for (const root of restoreRoots) {
+      const candidate = resolveContainedDestination(root, original);
+      if (candidate) {
+        owningRoot = root;
+        realOriginal = candidate;
+        break;
+      }
+    }
+    if (!owningRoot && recordedRoots.length === 0) {
+      const fallbackRoot = canonicalAbsolutePath(path.dirname(original));
+      const candidate = resolveContainedDestination(fallbackRoot, original);
+      if (candidate) {
+        owningRoot = fallbackRoot;
+        realOriginal = candidate;
+      }
+    }
+    const backupContained = Boolean(backupPath) && isRegularFile(backupPath);
+    const currentStat = realOriginal && isRegularFile(realOriginal) ? fs.statSync(realOriginal) : null;
+    const currentHash = currentStat ? sha256Hex(fs.readFileSync(realOriginal)) : null;
+    const recordedMode = Number.isInteger(file.mode) ? file.mode & 0o777 : null;
+    const restoreMode = process.platform === 'win32' ? null : recordedMode ?? 0o600;
+    let reason = null;
+    if (!backupContained) {
+      reason = 'backup file is missing or outside the migration backup directory';
+    } else if (!owningRoot || !realOriginal) {
+      reason = 'original path is outside the roots recorded for this backup';
+    }
+    restoreFiles.push({
+      path: original,
+      real_path: realOriginal,
+      backup_path: backupPath || path.resolve(file.backup),
+      owning_root: owningRoot,
+      current_sha256: currentHash,
+      backup_sha256: backupContained ? sha256Hex(fs.readFileSync(backupPath)) : null,
+      mode: restoreMode,
+      action: reason ? 'skip' : 'restore',
+      reason,
+    });
+  }
+  restoreFiles.sort((a, b) => a.path.localeCompare(b.path));
+
+  const planId = computePlanId({
+    mode: 'restore',
+    backup_id: record.id,
+    files: restoreFiles.map((f) => ({
+      path: f.path,
+      real_path: f.real_path,
+      backup_path: f.backup_path,
+      owning_root: f.owning_root,
+      current_sha256: f.current_sha256,
+      backup_sha256: f.backup_sha256,
+      mode: f.mode,
+      action: f.action,
+    })),
+  });
+
+  const restorable = restoreFiles.filter((f) => f.action === 'restore');
+  return {
+    ok: true,
+    paths,
+    backup_id: record.id,
+    backup_dir: record.backup_dir,
+    plan_id: planId,
+    operations: { restore_files: restoreFiles },
+    planned_changes: restoreFiles.map((f) => ({
+      type: f.action === 'restore' ? 'restore_file' : 'skip_restore',
+      target: f.path,
+      detail: f.action === 'restore'
+        ? `Restore from ${record.id}`
+        : `Skipped: ${f.reason}`,
+    })),
+    restorable_count: restorable.length,
+    compatibility_warnings: [],
+    manifest_path: paths.manifestPath,
+  };
+}
+
+export function applyRestorePlan(options = {}) {
+  const plan = buildRestorePlan(options);
+  if (!plan.ok) return plan;
+
+  const providedPlanId = typeof options.planId === 'string' ? options.planId.trim().toLowerCase() : '';
+  if (!providedPlanId || !PLAN_ID_PATTERN.test(providedPlanId)) {
+    return {
+      ...plan,
+      ok: false,
+      exitCode: 1,
+      error: `Refusing to --restore --apply without a valid 8-char hex --plan-id. Run --restore ${plan.backup_id} first, then pass --plan-id ${plan.plan_id}.`,
+      expected_plan_id: plan.plan_id,
+      provided_plan_id: providedPlanId || null,
+    };
+  }
+  if (providedPlanId !== plan.plan_id) {
+    return {
+      ...plan,
+      ok: false,
+      exitCode: 1,
+      error: `Restore Plan ID mismatch (provided: ${providedPlanId}, current: ${plan.plan_id}). Re-run --restore ${plan.backup_id} and confirm the new plan_id.`,
+      expected_plan_id: plan.plan_id,
+      provided_plan_id: providedPlanId,
+    };
+  }
+
+  const restorable = plan.operations.restore_files.filter((f) => f.action === 'restore');
+  if (restorable.length === 0) {
+    return { ...plan, applied_changes: [], backup_of_restore: null };
+  }
+
+  const paths = plan.paths;
+  const manifest = loadManifest(paths.manifestPath);
+  const safety = createBackupSnapshot(
+    paths.backupsRoot,
+    restorable.map((f) => f.path),
+    restorable.map((f) => f.owning_root)
+  );
+  if (safety) {
+    manifest.backups.push(safety);
+    saveManifest(paths.manifestPath, manifest);
+  }
+
+  const appliedChanges = [];
+  const backupsRoot = canonicalAbsolutePath(paths.backupsRoot);
+  try {
+    for (const file of restorable) {
+      // The plan bound the real destination root, both hashes and the file
+      // mode. Re-check them now so a file changed after the plan was shown, a
+      // symlinked parent, or a tampered backup index cannot redirect a write.
+      if (!file.owning_root || !file.real_path) {
+        throw new Error(`Refusing to restore ${file.path}: no recorded destination root`);
+      }
+      const owningRoot = canonicalAbsolutePath(file.owning_root);
+      if (normalizePathForCompare(owningRoot) !== normalizePathForCompare(file.owning_root)) {
+        throw new Error(`Refusing to restore ${file.path}: destination root changed since the plan was built`);
+      }
+      const realTarget = resolveContainedDestination(owningRoot, file.path);
+      if (!realTarget || normalizePathForCompare(realTarget) !== normalizePathForCompare(file.real_path)) {
+        throw new Error(`Refusing to restore ${file.path}: destination changed since the plan was built`);
+      }
+      const backupPath = resolveContainedRealpath(backupsRoot, file.backup_path);
+      if (!backupPath || normalizePathForCompare(backupPath) !== normalizePathForCompare(file.backup_path)) {
+        throw new Error(`Refusing to restore ${file.path}: backup path changed since the plan was built`);
+      }
+      if (!isRegularFile(backupPath)) {
+        throw new Error(`Refusing to restore ${file.path}: backup file is missing`);
+      }
+      if (sha256Hex(fs.readFileSync(backupPath)) !== file.backup_sha256) {
+        throw new Error(`Refusing to restore ${file.path}: backup file changed since the plan was built`);
+      }
+      const currentHash = isRegularFile(realTarget) ? sha256Hex(fs.readFileSync(realTarget)) : null;
+      if (currentHash !== file.current_sha256) {
+        throw new Error(`Refusing to restore ${file.path}: target changed since the plan was built`);
+      }
+      atomicWriteFileSync(
+        realTarget,
+        fs.readFileSync(backupPath),
+        process.platform !== 'win32' && file.mode !== null && file.mode !== undefined ? { mode: file.mode } : {}
+      );
+      appliedChanges.push({ type: 'restore_file', target: realTarget, from: backupPath });
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      ...plan,
+      ok: false,
+      exitCode: 1,
+      apply_state: 'partial',
+      error: `Restore stopped partway: ${message}`,
+      applied_changes: appliedChanges,
+      backup_of_restore: safety ? safety.backup_dir : null,
+    };
+  }
+
+  return {
+    ...plan,
+    applied_changes: appliedChanges,
+    backup_of_restore: safety ? safety.backup_dir : null,
+  };
+}

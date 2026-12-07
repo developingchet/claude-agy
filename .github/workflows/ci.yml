@@ -6,6 +6,17 @@ on:
       - main
     tags: ['v*']
   pull_request:
+  workflow_dispatch:
+    inputs:
+      mutate_file:
+        description: Module to mutate (mutation job)
+        default: scripts/lib/permissions.mjs
+      mutate_test:
+        description: Test command run against each mutant
+        default: node --test --test-concurrency=1 tests/agy-permissions.test.mjs
+      mutate_max:
+        description: Mutants to run
+        default: '40'
 
 permissions:
   contents: read
@@ -46,15 +57,120 @@ jobs:
         run: node scripts/check-docs.mjs
 
       - name: Run offline test suite
-        run: node --test --test-concurrency=1 tests/agy.test.mjs tests/migrate.test.mjs tests/mod.test.mjs
+        run: node --test --test-concurrency=1 tests/agy-*.test.mjs tests/migrate-*.test.mjs tests/policy*.test.mjs tests/mod.test.mjs
+
+  typecheck:
+    name: Typecheck & Engine Contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      # Installs the pinned typescript and @types/node into a per-user cache;
+      # fails only on errors in the paths scripts/typecheck.mjs requires clean.
+      - name: Typecheck JavaScript (checkJs)
+        run: node scripts/typecheck.mjs
+
+      # Without engine types on the runner only the extractor tests run; the
+      # comparisons run in the claude-plugin job once the engine writes them.
+      - name: Engine contract extractor
+        run: node --test tests/contract.test.mjs
+
+  claude-plugin:
+    name: Claude Code Plugin Validate & Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CLAUDE_CODE_VERSION: 2.1.337
+      DISABLE_AUTOUPDATER: '1'
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Install the pinned Claude Code CLI
+        run: npm install --global --no-fund --no-audit "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+
+      - name: Validate plugin (strict)
+        run: claude plugin validate --strict .
+
+      # `claude plugin test` needs no session, sign-in or network. Where the
+      # runner's settings turn hooks modules off it says so and exits 1; that
+      # is reported as a skip, and every other failure fails the job.
+      - name: Run plugin tests
+        run: |
+          set +e
+          output="$(claude plugin test . 2>&1)"
+          status=$?
+          set -e
+          printf '%s\n' "$output"
+          reason="$(printf '%s\n' "$output" | grep -m 1 'hooks modules are turned off' || true)"
+          if [ "$status" -ne 0 ] && [ -n "$reason" ]; then
+            echo "::warning title=claude plugin test skipped::${reason}"
+            exit 0
+          fi
+          exit "$status"
+
+      - name: Engine contract against the written types
+        run: node --test tests/contract.test.mjs
+
+  mutation:
+    name: Mutation Testing (manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      MUTATE_FILE: ${{ inputs.mutate_file }}
+      MUTATE_TEST: ${{ inputs.mutate_test }}
+      MUTATE_MAX: ${{ inputs.mutate_max }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Run mutants
+        run: node scripts/mutate.mjs --file "$MUTATE_FILE" --test "$MUTATE_TEST" --max "$MUTATE_MAX" --timeout 300000
 
   ci-ok:
     name: CI required
-    needs: offline-test
+    needs: [offline-test, typecheck, claude-plugin, mutation]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       - name: Require every offline-test leg
         if: needs.offline-test.result != 'success'
+        run: exit 1
+
+      - name: Require the typecheck job
+        if: needs.typecheck.result != 'success'
+        run: exit 1
+
+      - name: Require the Claude Code plugin job
+        if: needs.claude-plugin.result != 'success'
+        run: exit 1
+
+      - name: Require the mutation job when it ran
+        if: needs.mutation.result != 'success' && needs.mutation.result != 'skipped'
         run: exit 1

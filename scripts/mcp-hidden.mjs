@@ -20,6 +20,10 @@ import path from 'node:path';
 const [command, ...args] = process.argv.slice(2);
 if (!command) fail('missing command');
 
+/**
+ * @param {string} message
+ * @returns {never}
+ */
 function fail(message) {
   process.stderr.write(`mcp-hidden: ${message}\n`);
   process.exit(1);
@@ -74,6 +78,7 @@ function quoteForCmd(value) {
 
 let file = command;
 let argv = args;
+/** @type {import('node:child_process').SpawnOptions} */
 let spawnOptions = { stdio: 'inherit', windowsHide: true, shell: false };
 if (process.platform === 'win32') {
   const resolved = resolveWindowsCommand(command);

@@ -226,7 +226,7 @@ Project settings cannot widen what a run may do: a repository's `.claude/setting
 node scripts/check-syntax.mjs
 node scripts/validate-manifest.mjs
 node scripts/check-docs.mjs
-node --test --test-concurrency=1 tests/agy.test.mjs tests/migrate.test.mjs tests/mod.test.mjs
+node --test --test-concurrency=1 tests/agy-*.test.mjs tests/migrate-*.test.mjs tests/policy*.test.mjs tests/mod.test.mjs
 
 # Equivalent npm shortcuts (no dependencies are installed)
 npm run check

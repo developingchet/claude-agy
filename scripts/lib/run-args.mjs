@@ -1,0 +1,287 @@
+import fs from 'node:fs';
+import { fail } from './cli.mjs';
+import { validateFilePath } from './host-env.mjs';
+import {
+  EFFORT_LEVELS,
+  MAX_TIMEOUT_SECONDS,
+  SYNC_PERMISSIONS_LEVELS,
+  TRANSPORT_LEVELS,
+  normalizeTimeout,
+  validateEnumOption,
+  validateNonFlagString,
+  validateNonNegInt,
+} from './plugin-config.mjs';
+import { normPath } from './util.mjs';
+
+export const READ_ONLY_SETTINGS = JSON.stringify({
+  agentMode: '',
+  allowNonWorkspaceAccess: false,
+  toolPermission: 'request-review',
+  permissions: { allow: [], ask: ['write_file(*)', 'command(*)'] },
+});
+
+export const READ_ONLY_URL_SETTINGS = JSON.stringify({
+  agentMode: '',
+  allowNonWorkspaceAccess: false,
+  toolPermission: 'request-review',
+  permissions: { allow: ['read_url(*)'], ask: ['write_file(*)', 'command(*)'] },
+});
+
+const DEFAULT_DIFF_PROMPT = 'Review the attached repository diff for bugs, edge cases, and regressions.';
+const DEFAULT_DIGEST_WARN_CHARS = 12000;
+const DIFF_BASE_REF_RE = /^[A-Za-z0-9._/@~^-]+$/;
+
+export function parseRunArgs(argv) {
+  const opts = {
+    prompt: null, promptFile: null, stdin: false, cwd: process.cwd(), addDirs: [],
+    model: null, effort: null, agent: null, syncClaudePermissions: 'off', resume: null, resumeLast: false,
+    readOnly: false, explicitAuto: false, allowUrl: false,
+    diff: false, diffBaseRef: null, isolated: false,
+    progressFile: null, streamProgress: false, cancelFile: null, digestWarnChars: DEFAULT_DIGEST_WARN_CHARS,
+    redact: false, nonceFence: false, transport: 'stream-json', noJournal: false,
+    timeout: null, stallTimeout: 900, jsonSchema: null, outputFile: null,
+    allowSlashCommands: false, disableSlashCommands: false, noGitDiff: false,
+    pretty: false,
+    explicit: {
+      model: false,
+      effort: false,
+      agent: false,
+      syncClaudePermissions: false,
+      transport: false,
+      timeout: false,
+      stallTimeout: false,
+      digestWarnChars: false,
+      redact: false,
+      noJournal: false,
+    },
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const tok = argv[i];
+    if (!tok.startsWith('-')) {
+      fail(`Unexpected positional argument: ${tok}. Hint: Pass your prompt with --prompt-file <path>, --stdin, or --prompt <text>.`);
+    }
+    const eq = tok.indexOf('=');
+    const flag = eq === -1 ? tok : tok.slice(0, eq);
+    const nextVal = () => {
+      if (eq !== -1) return tok.slice(eq + 1);
+      if (i + 1 >= argv.length) fail(`Missing value for ${flag}`);
+      i += 1;
+      return argv[i];
+    };
+    const noVal = () => { if (eq !== -1) fail(`Flag ${flag} does not accept a value`); };
+    if (flag === '--dangerously-skip-permissions' || flag === '--yolo' || flag === '--settings') fail(`Forbidden flag: ${flag}`);
+    if (flag === '--mode') {
+      const m = nextVal();
+      if (m !== 'auto') fail(`Forbidden --mode value "${m}"; only native auto or --read-only is allowed`);
+      opts.explicitAuto = true;
+      continue;
+    }
+    switch (flag) {
+      case '--prompt': {
+        if (opts.prompt !== null) fail('Duplicate --prompt flag');
+        const val = nextVal();
+        if (eq === -1 && val.startsWith('-')) {
+          fail("--prompt value cannot start with '-'; use --prompt=<text> or --prompt-file instead");
+        }
+        opts.prompt = val;
+        break;
+      }
+      case '--prompt-file': opts.promptFile = nextVal(); break;
+      case '--stdin': noVal(); opts.stdin = true; break;
+      case '--cwd': opts.cwd = nextVal(); break;
+      case '--add-dir': opts.addDirs.push(nextVal()); break;
+      case '--model': {
+        opts.model = validateNonFlagString(nextVal(), '--model');
+        opts.explicit.model = true;
+        break;
+      }
+      case '--effort': {
+        opts.effort = validateEnumOption(nextVal(), '--effort', EFFORT_LEVELS, {
+          hint: 'Hint: Allowed values are low, medium, high, xhigh, max.',
+        });
+        opts.explicit.effort = true;
+        break;
+      }
+      case '--agent': {
+        opts.agent = validateNonFlagString(nextVal(), '--agent');
+        opts.explicit.agent = true;
+        break;
+      }
+      case '--sync-claude-permissions': {
+        opts.syncClaudePermissions = validateEnumOption(nextVal(), '--sync-claude-permissions', SYNC_PERMISSIONS_LEVELS, {
+          lowerCase: true,
+          hint: 'Hint: Expected "off", "deny-ask", or "all".',
+        });
+        opts.explicit.syncClaudePermissions = true;
+        break;
+      }
+      case '--resume':
+      case '--conversation': {
+        const id = nextVal();
+        if (!id || /\s/.test(id) || id.startsWith('-') || id.includes('\0')) fail(`Invalid conversation ID for ${flag}`);
+        if (opts.resume && opts.resume !== id) fail('Conflicting --resume / --conversation IDs');
+        opts.resume = id;
+        break;
+      }
+      case '--resume-last': noVal(); opts.resumeLast = true; break;
+      case '--read-only': noVal(); opts.readOnly = true; break;
+      case '--allow-url': noVal(); opts.allowUrl = true; break;
+      case '--diff': {
+        if (eq !== -1) {
+          const ref = tok.slice(eq + 1).trim();
+          if (!ref || ref.startsWith('-') || !DIFF_BASE_REF_RE.test(ref)) {
+            fail(`Invalid --diff base-ref: ${ref}`);
+          }
+          opts.diffBaseRef = ref;
+        } else if (i + 1 < argv.length && !argv[i + 1].startsWith('-')) {
+          const ref = argv[i + 1].trim();
+          if (!ref || ref.startsWith('-') || !DIFF_BASE_REF_RE.test(ref)) {
+            fail(`Invalid --diff base-ref: ${argv[i + 1]}`);
+          }
+          opts.diffBaseRef = ref;
+          i += 1;
+        }
+        opts.diff = true;
+        opts.readOnly = true;
+        break;
+      }
+      case '--isolated': noVal(); opts.isolated = true; opts.readOnly = true; break;
+      case '--progress': opts.progressFile = nextVal(); break;
+      case '--stream-progress': noVal(); opts.streamProgress = true; break;
+      case '--cancel-file': opts.cancelFile = nextVal(); break;
+      case '--digest-warn-chars': {
+        opts.digestWarnChars = validateNonNegInt(nextVal(), '--digest-warn-chars', { rangeDesc: 'an integer >= 0' });
+        opts.explicit.digestWarnChars = true;
+        break;
+      }
+      case '--redact': noVal(); opts.redact = true; opts.explicit.redact = true; break;
+      case '--no-redact': noVal(); opts.redact = false; opts.explicit.redact = true; break;
+      case '--nonce-fence': noVal(); opts.nonceFence = true; break;
+      case '--transport': {
+        opts.transport = validateEnumOption(nextVal(), '--transport', TRANSPORT_LEVELS, {
+          hint: 'Hint: Expected "stream-json" or "acp".',
+        });
+        opts.explicit.transport = true;
+        break;
+      }
+      case '--no-journal': noVal(); opts.noJournal = true; opts.explicit.noJournal = true; break;
+      case '--journal': noVal(); opts.noJournal = false; opts.explicit.noJournal = true; break;
+      case '--timeout': {
+        opts.timeout = normalizeTimeout(nextVal());
+        opts.explicit.timeout = true;
+        break;
+      }
+      case '--stall-timeout': {
+        opts.stallTimeout = validateNonNegInt(nextVal(), '--stall-timeout', {
+          max: MAX_TIMEOUT_SECONDS,
+          rangeDesc: `an integer 0..${MAX_TIMEOUT_SECONDS} seconds`,
+        });
+        opts.explicit.stallTimeout = true;
+        break;
+      }
+      case '--json-schema': opts.jsonSchema = nextVal(); break;
+      case '--output-file': opts.outputFile = nextVal(); break;
+      case '--allow-slash-commands': noVal(); opts.allowSlashCommands = true; break;
+      case '--disable-slash-commands': noVal(); opts.disableSlashCommands = true; break;
+      case '--no-git-diff': noVal(); opts.noGitDiff = true; break;
+      case '--pretty': noVal(); opts.pretty = true; break;
+      case '--compact': noVal(); opts.pretty = false; break;
+      default: fail(`Unknown flag: ${flag}. Hint: Run "agy.mjs run --help".`);
+    }
+  }
+  const promptSources = Number(opts.prompt !== null) + Number(opts.promptFile !== null) + Number(opts.stdin);
+  if (promptSources > 1) fail('Specify only one prompt source: --prompt-file, --stdin, or --prompt');
+  if (promptSources === 0 && !opts.diff) {
+    fail('Missing prompt input: specify --prompt-file <path>, --stdin, or --prompt <text>. Hint: Run "agy.mjs run --help" for usage.');
+  }
+  if (opts.prompt !== null) {
+    const stripped = opts.prompt.replace(/^\uFEFF/, '');
+    if (stripped.includes('\0')) fail('Prompt contains NUL (\\0) byte');
+    if (!stripped.trim()) fail('Prompt is empty');
+  }
+  if (opts.promptFile !== null) validateFilePath(opts.promptFile, '--prompt-file');
+  if (opts.explicitAuto && opts.readOnly) fail('Cannot combine --mode auto and --read-only');
+  if (opts.isolated && opts.addDirs.length > 0) fail('Cannot combine --isolated with --add-dir');
+  if (opts.allowUrl && !opts.readOnly) fail('--allow-url requires --read-only');
+  if (opts.resumeLast && opts.resume) fail('Cannot combine --resume-last with --resume / --conversation');
+  if (opts.allowSlashCommands && opts.disableSlashCommands) fail('Cannot combine --allow-slash-commands and --disable-slash-commands');
+  if (opts.outputFile !== null) validateFilePath(opts.outputFile, '--output-file');
+  if (opts.progressFile !== null) validateFilePath(opts.progressFile, '--progress');
+  if (opts.cancelFile !== null) validateFilePath(opts.cancelFile, '--cancel-file');
+  return opts;
+}
+
+export function buildAgyArgs(opts, absCwd, absAddDirs, validatedSchema, syncedPerms = null) {
+  const args = ['--input-format', 'stream-json', '--output-format', 'stream-json'];
+  if (opts.readOnly) {
+    const roSettings = JSON.parse(opts.allowUrl ? READ_ONLY_URL_SETTINGS : READ_ONLY_SETTINGS);
+    if (syncedPerms) {
+      const mergedAsk = [...new Set([...(roSettings.permissions?.ask || []), ...(syncedPerms.ask || [])])];
+      roSettings.permissions = {
+        ...(roSettings.permissions || {}),
+        allow: roSettings.permissions?.allow || [],
+        ask: mergedAsk,
+      };
+      if (Array.isArray(syncedPerms.deny) && syncedPerms.deny.length > 0) {
+        roSettings.permissions.deny = [...new Set(syncedPerms.deny)];
+      }
+    }
+    const settingsStr = syncedPerms && ((syncedPerms.deny?.length || 0) > 0 || (syncedPerms.ask?.length || 0) > 0)
+      ? JSON.stringify(roSettings)
+      : (opts.allowUrl ? READ_ONLY_URL_SETTINGS : READ_ONLY_SETTINGS);
+    args.push('--mode', 'plan', '--settings', settingsStr);
+  } else {
+    args.push('--mode', 'auto');
+    if (syncedPerms) {
+      const permObj = {};
+      if (Array.isArray(syncedPerms.allow) && syncedPerms.allow.length > 0) {
+        permObj.allow = [...new Set(syncedPerms.allow)];
+      }
+      if (Array.isArray(syncedPerms.ask) && syncedPerms.ask.length > 0) {
+        permObj.ask = [...new Set(syncedPerms.ask)];
+      }
+      if (Array.isArray(syncedPerms.deny) && syncedPerms.deny.length > 0) {
+        permObj.deny = [...new Set(syncedPerms.deny)];
+      }
+      if (Object.keys(permObj).length > 0) {
+        args.push('--settings', JSON.stringify({ permissions: permObj }));
+      }
+    }
+  }
+  if (!opts.allowSlashCommands) args.push('--disable-slash-commands');
+  const seen = new Set();
+  for (const dir of [absCwd, ...absAddDirs]) {
+    const k = normPath(dir);
+    if (!seen.has(k)) { seen.add(k); args.push('--add-dir', dir); }
+  }
+  if (opts.model) args.push('--model', opts.model);
+  if (opts.effort) args.push('--effort', opts.effort);
+  if (opts.agent) args.push('--agent', opts.agent);
+  if (opts.resume) args.push('--conversation', opts.resume);
+  if (opts.timeout) args.push('--print-timeout', opts.timeout.goDuration);
+  if (validatedSchema) args.push('--json-schema', validatedSchema);
+  return args;
+}
+
+export async function loadPromptText(opts) {
+  let raw;
+  if (opts.prompt !== null) {
+    raw = opts.prompt;
+  } else if (opts.promptFile !== null) {
+    const absPrompt = validateFilePath(opts.promptFile, '--prompt-file');
+    try { raw = fs.readFileSync(absPrompt, 'utf8'); }
+    catch (err) { fail(`Failed to read --prompt-file: ${err.message}`); }
+  } else if (opts.stdin) {
+    const chunks = [];
+    for await (const c of process.stdin) chunks.push(typeof c === 'string' ? Buffer.from(c, 'utf8') : c);
+    raw = Buffer.concat(chunks).toString('utf8');
+  } else if (opts.diff) {
+    return DEFAULT_DIFF_PROMPT;
+  } else {
+    fail('Missing prompt input: specify --prompt-file <path>, --stdin, or --prompt <text>');
+  }
+  const text = raw.replace(/^\uFEFF/, '');
+  if (text.includes('\0')) fail('Prompt contains NUL (\\0) byte');
+  if (!text.trim()) fail('Prompt is empty');
+  return text;
+}

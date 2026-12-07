@@ -1,0 +1,383 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  REQUIRED_HELP_FLAGS,
+  evaluateAutoSupport,
+  extractConfigAutoStatus,
+  hasHelpFlagToken,
+  readAgyVersion,
+  resolveAgyBinary,
+  runQuickSync,
+} from './binary.mjs';
+import {
+  CliError,
+  EXIT,
+  emitJson,
+  fail,
+  getPluginMetadata,
+  readJsonFileSafe,
+  stripFormatFlags,
+} from './cli.mjs';
+import { parseModelsOutput } from './cmd-models.mjs';
+import { runGitSync } from './git-snapshot.mjs';
+import {
+  buildCleanEnv,
+  detectAmbientEnvVars,
+  getEffectiveHomeDir,
+  getWslInfo,
+  isWslWindowsMount,
+} from './host-env.mjs';
+import { loadPluginUserConfig } from './plugin-config.mjs';
+import { AGY_STATE_DIR_RE, AUTH_RE, HOST_SANDBOX_RE, isTestIsolation } from './util.mjs';
+
+function auditStdioMcpServers(homeDir) {
+  const servers = [];
+  const inspectFile = (filePath, sourceLabel) => {
+    const parsed = readJsonFileSafe(filePath);
+    if (!parsed) return;
+    const map = (parsed.mcpServers && typeof parsed.mcpServers === 'object') ? parsed.mcpServers : parsed;
+    for (const [name, cfg] of Object.entries(map)) {
+      if (!cfg || typeof cfg !== 'object' || cfg.disabled === true) continue;
+      if (typeof cfg.command === 'string' && cfg.command.trim()) {
+        servers.push({ name, source: sourceLabel, command: cfg.command.trim() });
+      }
+    }
+  };
+
+  inspectFile(path.join(homeDir, '.gemini', 'config', 'mcp_config.json'), 'user');
+
+  const pluginsDir = path.join(homeDir, '.gemini', 'config', 'plugins');
+  try {
+    const entries = fs.readdirSync(pluginsDir, { withFileTypes: true });
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      inspectFile(path.join(pluginsDir, ent.name, 'mcp_config.json'), `plugin:${ent.name}`);
+    }
+  } catch {}
+  return servers;
+}
+
+function auditAdminSettings(homeDir, env = process.env) {
+  const adminPath = path.join(homeDir, '.gemini', 'antigravity-cli', 'admin_settings.json');
+  const parsed = readJsonFileSafe(adminPath);
+  if (!parsed) {
+    return {
+      present: false,
+      pluginsDisabled: false,
+      permissionPreset: null,
+      routeWebFetch: false,
+      routeWebFetchWithoutProxy: false,
+      warnings: [],
+    };
+  }
+  const pluginsDisabled = Boolean(parsed.pluginsDisabled);
+  const permissionPreset = typeof parsed.permissionPreset === 'string' ? parsed.permissionPreset : null;
+  const routeWebFetch = Boolean(parsed.routeWebFetch);
+  const hasProxy = Boolean(
+    env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy
+    || parsed.webFetchProxy || parsed.proxyUrl,
+  );
+  const routeWebFetchWithoutProxy = routeWebFetch && !hasProxy;
+  const adminWarnings = [];
+  if (pluginsDisabled) {
+    adminWarnings.push('admin_settings.json sets pluginsDisabled=true; AGY plugins are disabled by policy');
+  }
+  if (permissionPreset) {
+    adminWarnings.push(`admin_settings.json enforces permissionPreset="${permissionPreset}"`);
+  }
+  if (routeWebFetchWithoutProxy) {
+    adminWarnings.push('admin_settings.json enables routeWebFetch without an active HTTP/HTTPS proxy configured');
+  }
+  return {
+    present: true,
+    pluginsDisabled,
+    permissionPreset,
+    routeWebFetch,
+    routeWebFetchWithoutProxy,
+    warnings: adminWarnings,
+  };
+}
+
+function auditUserSettingsPermissions(homeDir, platform = process.platform) {
+  const settingsPath = path.join(homeDir, '.gemini', 'antigravity-cli', 'settings.json');
+  const parsed = readJsonFileSafe(settingsPath);
+  if (!parsed) {
+    return {
+      present: false,
+      placeholder_entries: [],
+      empty_command_entries: [],
+      windows_command_rules: [],
+      warnings: [],
+    };
+  }
+  const allowList = Array.isArray(parsed.permissions?.allow) ? parsed.permissions.allow : [];
+  const placeholderEntries = [];
+  const emptyCommandEntries = [];
+  const windowsCommandRules = [];
+  const permWarnings = [];
+
+  for (const rawRule of allowList) {
+    if (typeof rawRule !== 'string') continue;
+    const rule = rawRule.trim();
+    if (/<[^>]+>/.test(rule)) placeholderEntries.push(rule);
+    if (/^command\(\s*\)$/i.test(rule)) emptyCommandEntries.push(rule);
+    if (platform === 'win32' && /^command\((?!\s*regex:).+\)$/i.test(rule)) {
+      windowsCommandRules.push(rule);
+    }
+  }
+
+  if (placeholderEntries.length > 0) {
+    permWarnings.push(`settings.json permissions.allow contains placeholder <...> entries: ${placeholderEntries.join(', ')}`);
+  }
+  if (emptyCommandEntries.length > 0) {
+    permWarnings.push('settings.json permissions.allow contains empty command() entry');
+  }
+  if (windowsCommandRules.length > 0) {
+    permWarnings.push(
+      `Windows AGY v1.5.8+ uses exact full-line matching for PowerShell/cmd.exe command() rules (no prefix matching); review ${windowsCommandRules.length} command() allow rule(s) or use regex:`,
+    );
+  }
+  return {
+    present: true,
+    placeholder_entries: placeholderEntries,
+    empty_command_entries: emptyCommandEntries,
+    windows_command_rules: windowsCommandRules,
+    warnings: permWarnings,
+  };
+}
+
+function checkGitAvailability(cwd = process.cwd(), env = process.env) {
+  const res = runGitSync(cwd, ['--version'], env, { timeout: 5000 });
+  if (res.error || res.status !== 0) {
+    const errMsg = res.error?.code === 'ENOENT'
+      ? 'git is not installed or not found on PATH'
+      : (res.error?.message || (res.stderr || '').trim() || `git --version exited ${res.status}`);
+    return { ok: false, version: null, error: errMsg };
+  }
+  const out = String(res.stdout || '').trim();
+  const verMatch = /(\d+\.\d+(?:\.\d+)*(?:[^\s]*)?)/.exec(out);
+  return { ok: true, version: verMatch ? verMatch[1] : (out || 'unknown'), error: null };
+}
+
+export async function cmdDoctor(rest = []) {
+  const { args, pretty } = stripFormatFlags(rest, Boolean(process.stdout.isTTY));
+  const support = args.length === 1 && args[0] === '--support';
+  if (args.length > 0 && !support) fail(`Unexpected arguments for doctor: ${args.join(' ')}`);
+  const cleanEnv = buildCleanEnv();
+  const homeDir = getEffectiveHomeDir();
+  const allowTestOverrides = isTestIsolation(process.env);
+  const effPlatform = (allowTestOverrides && process.env.AGY_TEST_PLATFORM)
+    ? process.env.AGY_TEST_PLATFORM
+    : process.platform;
+  const effRelease = (allowTestOverrides && process.env.AGY_TEST_OS_RELEASE)
+    ? process.env.AGY_TEST_OS_RELEASE
+    : os.release();
+  const wslInfo = getWslInfo({ platform: effPlatform, release: effRelease, env: process.env });
+  const wsl = wslInfo.isWsl;
+  const pluginMeta = getPluginMetadata();
+  const gitCheck = checkGitAvailability(process.cwd(), process.env);
+  const warnings = [];
+  if (wsl && isWslWindowsMount(process.cwd())) {
+    warnings.push('Running on WSL under a /mnt/* Windows mount (9p bridge); expect slow filesystem I/O and permission caveats. Prefer a Linux-native path such as ~/...');
+  }
+  if (!gitCheck.ok) {
+    warnings.push(`git check failed (${gitCheck.error}); --diff and workspace change tracking require git`);
+  }
+
+  const skipHostGeminiAudits = isTestIsolation(process.env) && !process.env.CLAUDE_AGY_HOME?.trim();
+  const pluginCfg = loadPluginUserConfig({ cwd: process.cwd(), env: process.env, homeDir });
+  const stdioMcpServers = skipHostGeminiAudits ? [] : auditStdioMcpServers(homeDir);
+  const adminSettings = skipHostGeminiAudits
+    ? {
+      present: false,
+      pluginsDisabled: false,
+      permissionPreset: null,
+      routeWebFetch: false,
+      routeWebFetchWithoutProxy: false,
+      warnings: [],
+    }
+    : auditAdminSettings(homeDir, process.env);
+  const permissionsAudit = skipHostGeminiAudits
+    ? {
+      present: false,
+      placeholder_entries: [],
+      empty_command_entries: [],
+      windows_command_rules: [],
+      warnings: [],
+    }
+    : auditUserSettingsPermissions(homeDir, effPlatform);
+  warnings.push(...pluginCfg.warnings, ...adminSettings.warnings, ...permissionsAudit.warnings);
+
+  const report = {
+    ok: false, status: 'AGY_FAILED', exit_code: EXIT.AGY_FAILED,
+    plugin_version: pluginMeta.version,
+    node_version: process.version,
+    platform: effPlatform,
+    os_release: effRelease,
+    binary: null, version: null, is_wsl: wsl, wsl_version: wslInfo.wslVersion,
+    git_check: gitCheck,
+    auto_support: null, help_flags: null, config_check: null, models_check: null,
+    plugin_config: {
+      sources: pluginCfg.sources,
+      resolved: pluginCfg.resolved,
+      warnings: pluginCfg.warnings,
+    },
+    stdio_mcp_servers: stdioMcpServers,
+    admin_settings: adminSettings,
+    permissions_audit: permissionsAudit,
+    ambient_env_vars_scrubbed: detectAmbientEnvVars(),
+    warnings,
+  };
+  function printReport() {
+    if (!support) {
+      emitJson(report, pretty);
+      return;
+    }
+    // Keep free-form paths, provider output, configuration and errors local.
+    emitJson({
+      support_report: true,
+      ok: report.ok, status: report.status, exit_code: report.exit_code,
+      plugin_version: report.plugin_version, node_version: report.node_version,
+      platform: report.platform, agy_version: report.version, is_wsl: report.is_wsl,
+      git_available: report.git_check?.ok ?? null,
+      help_flags_ok: report.help_flags?.ok ?? null,
+      platform_auto_supported: report.auto_support?.supported ?? null,
+      account_auto_available: report.config_check?.auto_available ?? null,
+      config_ok: report.config_check?.ok ?? null,
+      models_ok: report.models_check?.ok ?? null,
+    }, pretty);
+  }
+
+  let resolved;
+  try {
+    resolved = resolveAgyBinary();
+    report.binary = resolved.displayPath;
+  } catch (err) {
+    const code = err instanceof CliError ? err.exitCode : EXIT.AGY_MISSING;
+    const status = err instanceof CliError ? err.status : 'AGY_MISSING';
+    report.status = status;
+    report.exit_code = code;
+    report.error = err.message;
+    printReport();
+    return code;
+  }
+
+  const { version: parsedVer, verRes, viaHelp } = readAgyVersion(resolved, cleanEnv, 10000);
+  if (verRes.error?.code === 'ENOENT') {
+    report.status = 'AGY_MISSING'; report.exit_code = EXIT.AGY_MISSING; report.error = verRes.error.message;
+    printReport(); return EXIT.AGY_MISSING;
+  }
+  if (verRes.error?.code === 'ETIMEDOUT') {
+    report.status = 'TIMEOUT'; report.exit_code = EXIT.TIMEOUT; report.error = 'agy --version timed out';
+    printReport(); return EXIT.TIMEOUT;
+  }
+  const verOut = `${verRes.stdout || ''}\n${verRes.stderr || ''}`.trim();
+  if (!parsedVer) {
+    const detail = verRes.status === null ? (verRes.error?.message || 'failed to execute') : (verOut || verRes.error?.message || String(verRes.status));
+    report.error = `agy --version failed: ${detail}`;
+    printReport(); return EXIT.AGY_FAILED;
+  }
+  if (viaHelp) warnings.push('agy --version was rejected; version read from agy --help');
+  report.version = parsedVer.raw;
+  report.auto_support = evaluateAutoSupport(parsedVer);
+
+  const helpRes = runQuickSync(resolved, ['--help'], cleanEnv, 10000);
+  const helpOut = `${helpRes.stdout || ''}\n${helpRes.stderr || ''}`;
+  const missingFlags = REQUIRED_HELP_FLAGS.filter((f) => !hasHelpFlagToken(helpOut, f));
+  report.help_flags = {
+    ok: helpRes.status === 0 && missingFlags.length === 0,
+    missing: missingFlags,
+    error: helpRes.status === 0 ? null : (helpRes.error?.message || `${helpRes.stderr || ''}`.trim() || `exit ${helpRes.status}`),
+  };
+
+  const cfgRes = runQuickSync(resolved, ['-p', '/config', '--output-format', 'json'], cleanEnv, 15000);
+  const cfgErr = `${cfgRes.stderr || ''}`.trim();
+  const cfgSandboxDenied = HOST_SANDBOX_RE.test(cfgErr) && AGY_STATE_DIR_RE.test(cfgErr);
+  const cfgTimedOut = cfgRes.error?.code === 'ETIMEDOUT';
+  const cfgAuth = !cfgSandboxDenied && AUTH_RE.test(`${cfgRes.stdout || ''}\n${cfgErr}`);
+  let cfgParsed = null;
+  try { if (cfgRes.stdout?.trim()) cfgParsed = JSON.parse(cfgRes.stdout.trim()); } catch {}
+  const cfgAuto = extractConfigAutoStatus(cfgParsed);
+  if (cfgAuto.auto_available === false) {
+    warnings.push(`Auto mode reported unavailable by /config: ${cfgAuto.auto_reason || 'no reason provided'}`);
+  } else if (cfgAuto.auto_available === null) {
+    warnings.push('Auto availability could not be confirmed from /config; the cli reports it at run time.');
+  }
+  report.config_check = {
+    ok: cfgRes.status === 0 && !cfgSandboxDenied && !cfgRes.error,
+    exit_code: cfgRes.status,
+    host_sandbox_denied: cfgSandboxDenied,
+    auto_available: cfgAuto.auto_available,
+    auto_reason: cfgAuto.auto_reason,
+    agent_mode: cfgAuto.agent_mode,
+    parsed: cfgParsed,
+    raw: (cfgRes.stdout || '').trim() || null,
+    stderr: cfgErr || null,
+    error: cfgRes.status === 0 && !cfgSandboxDenied ? null : (cfgRes.error?.message || cfgErr || `exit ${cfgRes.status}`),
+  };
+
+  const modRes = runQuickSync(resolved, ['models'], cleanEnv, 20000);
+  const modErr = `${modRes.stderr || ''}`.trim();
+  const modSandboxDenied = HOST_SANDBOX_RE.test(modErr) && AGY_STATE_DIR_RE.test(modErr);
+  const modTimedOut = modRes.error?.code === 'ETIMEDOUT';
+  const modAuth = !modSandboxDenied && AUTH_RE.test(`${modRes.stdout || ''}\n${modErr}`);
+  const parsedModels = modRes.status === 0 ? parseModelsOutput(modRes.stdout) : [];
+  if (modTimedOut && stdioMcpServers.length > 0) {
+    warnings.push(
+      `agy models timed out while ${stdioMcpServers.length} stdio MCP server(s) are configured; a slow or hung stdio MCP server may be blocking CLI startup`,
+    );
+  }
+  report.models_check = {
+    ok: modRes.status === 0 && !modSandboxDenied && !modRes.error,
+    count: parsedModels.length,
+    error: modRes.status === 0 && !modSandboxDenied ? null : (modRes.error?.message || modErr || `exit ${modRes.status}`),
+  };
+
+  if (!report.auto_support.supported) {
+    report.status = 'AUTO_UNAVAILABLE'; report.exit_code = EXIT.AUTO_UNAVAILABLE; report.error = report.auto_support.reason;
+    printReport(); return EXIT.AUTO_UNAVAILABLE;
+  }
+  if (cfgSandboxDenied || modSandboxDenied) {
+    report.status = 'AGY_FAILED'; report.exit_code = EXIT.AGY_FAILED;
+    report.error = 'HOST_SANDBOX_DENIED: host blocked access to Antigravity CLI state directory';
+    printReport(); return EXIT.AGY_FAILED;
+  }
+  if (helpRes.error?.code === 'ETIMEDOUT' || cfgTimedOut || modTimedOut) {
+    report.status = 'TIMEOUT'; report.exit_code = EXIT.TIMEOUT;
+    report.error = 'One or more agy doctor probes timed out';
+    printReport(); return EXIT.TIMEOUT;
+  }
+  if (cfgAuth || modAuth) {
+    report.status = 'AUTH_REQUIRED'; report.exit_code = EXIT.AUTH_REQUIRED;
+    report.error = 'Authentication required for agy CLI. Hint: Run "agy login" in an interactive terminal to authenticate.';
+    printReport(); return EXIT.AUTH_REQUIRED;
+  }
+  if (!report.help_flags.ok) {
+    report.status = 'AGY_FAILED'; report.exit_code = EXIT.AGY_FAILED;
+    report.error = missingFlags.length > 0
+      ? `Missing required agy flags: ${missingFlags.join(', ')}`
+      : `agy --help failed: ${report.help_flags.error}`;
+    printReport(); return EXIT.AGY_FAILED;
+  }
+  if (!report.config_check.ok) {
+    report.status = 'AGY_FAILED'; report.exit_code = EXIT.AGY_FAILED;
+    report.error = `agy /config failed: ${report.config_check.error}`;
+    printReport(); return EXIT.AGY_FAILED;
+  }
+  if (cfgAuto.auto_available === false) {
+    report.status = 'AUTO_UNAVAILABLE'; report.exit_code = EXIT.AUTO_UNAVAILABLE;
+    report.error = `Auto mode is unavailable according to agy /config: ${cfgAuto.auto_reason || 'no reason provided'}. Hint: Run with --read-only, or fix the platform/account limitation agy reports before delegating.`;
+    printReport(); return EXIT.AUTO_UNAVAILABLE;
+  }
+  if (!report.models_check.ok) {
+    report.status = 'AGY_FAILED'; report.exit_code = EXIT.AGY_FAILED;
+    report.error = `agy models failed: ${report.models_check.error}`;
+    printReport(); return EXIT.AGY_FAILED;
+  }
+  report.ok = true;
+  report.status = 'SUCCESS';
+  report.exit_code = EXIT.SUCCESS;
+  printReport();
+  return EXIT.SUCCESS;
+}

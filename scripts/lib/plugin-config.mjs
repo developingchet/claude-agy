@@ -1,0 +1,340 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { EXIT, fail } from './cli.mjs';
+import { getEffectiveHomeDir, validateFilePath } from './host-env.mjs';
+import { validateSchemaSupport } from './schema-validate.mjs';
+import { getEnvCaseInsensitive, isTestIsolation, normPath, readJsonSafe } from './util.mjs';
+
+export const EFFORT_LEVELS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+export const TRANSPORT_LEVELS = new Set(['stream-json', 'acp']);
+export const SYNC_PERMISSIONS_LEVELS = new Set(['off', 'deny-ask', 'all']);
+const PLUGIN_CONFIG_DEFAULTS = Object.freeze({
+  default_model: '',
+  default_effort: '',
+  default_transport: 'stream-json',
+  timeout: '',
+  stall_timeout: '900',
+  digest_warn_chars: String(12000),
+  default_redact: false,
+  default_journal: true,
+  default_agent: '',
+  sync_claude_permissions: 'off',
+});
+const PLUGIN_CONFIG_ENV_MAP = Object.freeze([
+  ['default_model', 'CLAUDE_PLUGIN_OPTION_DEFAULT_MODEL'],
+  ['default_effort', 'CLAUDE_PLUGIN_OPTION_DEFAULT_EFFORT'],
+  ['default_transport', 'CLAUDE_PLUGIN_OPTION_DEFAULT_TRANSPORT'],
+  ['timeout', 'CLAUDE_PLUGIN_OPTION_TIMEOUT'],
+  ['stall_timeout', 'CLAUDE_PLUGIN_OPTION_STALL_TIMEOUT'],
+  ['digest_warn_chars', 'CLAUDE_PLUGIN_OPTION_DIGEST_WARN_CHARS'],
+  ['default_redact', 'CLAUDE_PLUGIN_OPTION_DEFAULT_REDACT'],
+  ['default_journal', 'CLAUDE_PLUGIN_OPTION_DEFAULT_JOURNAL'],
+  ['default_agent', 'CLAUDE_PLUGIN_OPTION_DEFAULT_AGENT'],
+  ['sync_claude_permissions', 'CLAUDE_PLUGIN_OPTION_SYNC_CLAUDE_PERMISSIONS'],
+]);
+const FORBIDDEN_PLUGIN_CONFIG_KEYS = new Set([
+  'skip_permissions',
+  'dangerously_skip_permissions',
+  'yolo',
+  'mode',
+  'settings',
+]);
+
+// A cloned repository's .claude/settings*.json may not loosen enforcement.
+// These options decide which permission rules reach AGY and which transport
+// can enforce them, so only user settings and CLAUDE_PLUGIN_OPTION_* set them.
+const PROJECT_IGNORED_PLUGIN_CONFIG_KEYS = new Set(['sync_claude_permissions', 'default_transport']);
+
+// Project settings may switch these on (more redaction, a fuller run record)
+// but not off.
+const PROJECT_ENABLE_ONLY_PLUGIN_CONFIG_KEYS = new Set(['default_redact', 'default_journal']);
+const FORBIDDEN_PLUGIN_CONFIG_ENV_KEYS = Object.freeze([
+  'CLAUDE_PLUGIN_OPTION_SKIP_PERMISSIONS',
+  'CLAUDE_PLUGIN_OPTION_DANGEROUSLY_SKIP_PERMISSIONS',
+  'CLAUDE_PLUGIN_OPTION_YOLO',
+  'CLAUDE_PLUGIN_OPTION_MODE',
+  'CLAUDE_PLUGIN_OPTION_SETTINGS',
+]);
+export const MAX_TIMEOUT_SECONDS = 86400;
+
+export function normalizeTimeout(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) fail('Invalid --timeout value');
+  const val = raw.trim();
+  let seconds;
+  let goDuration;
+  if (/^\d+$/.test(val)) {
+    seconds = Number(val);
+    goDuration = `${val}s`;
+  } else {
+    const m = /^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?(?:(\d+(?:\.\d+)?)ms)?$/.exec(val);
+    if (!m || (!m[1] && !m[2] && !m[3] && !m[4])) fail(`Invalid --timeout duration: ${val}`);
+    seconds = Number(m[1] || 0) * 3600 + Number(m[2] || 0) * 60 + Number(m[3] || 0) + Number(m[4] || 0) / 1000;
+    goDuration = val;
+  }
+  if (!Number.isFinite(seconds) || seconds <= 0 || seconds > MAX_TIMEOUT_SECONDS) {
+    fail(`Invalid --timeout duration: ${val} (must be > 0 and <= ${MAX_TIMEOUT_SECONDS}s)`);
+  }
+  const grace = Math.min(120, Math.max(35, seconds / 4));
+  return { goDuration, seconds, outerWallMs: Math.ceil((seconds + grace) * 1000) };
+}
+
+export function loadAndValidateJsonSchema(raw) {
+  if (typeof raw !== 'string' || !raw.trim() || raw.includes('\0')) fail('Invalid --json-schema value');
+  let text = raw.trim();
+  if (!text.startsWith('{')) {
+    const absSchema = validateFilePath(text, '--json-schema');
+    try { text = fs.readFileSync(absSchema, 'utf8').replace(/^\uFEFF/, ''); }
+    catch (err) { fail(`Failed to read --json-schema file: ${err.message}`); }
+    if (text.includes('\0')) fail('--json-schema file contains NUL byte');
+  }
+  let parsed;
+  try { parsed = JSON.parse(text); } catch (err) { fail(`Invalid JSON in --json-schema: ${err.message}`); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.type !== 'object') {
+    fail('--json-schema root must be a JSON object with "type": "object"');
+  }
+  const support = validateSchemaSupport(parsed);
+  if (!support.valid) {
+    fail(`Unsupported --json-schema construct(s): ${support.errors.join('; ')}`);
+  }
+  return JSON.stringify(parsed);
+}
+
+export function validateNonFlagString(raw, label, { allowEmpty = false } = {}) {
+  if (typeof raw !== 'string') fail(`Invalid ${label} value: ${String(raw)}`);
+  if (raw.includes('\0')) fail(`Invalid ${label} value: contains NUL byte`);
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    if (allowEmpty) return '';
+    fail(`Invalid ${label} value: ${raw}`);
+  }
+  if (trimmed.startsWith('-')) fail(`Invalid ${label} value: ${raw}`);
+  return trimmed;
+}
+
+export function validateEnumOption(raw, label, allowedSet, { allowEmpty = false, lowerCase = false, hint = '' } = {}) {
+  const hintSuffix = hint ? `. ${hint}` : '';
+  if (typeof raw !== 'string') fail(`Invalid ${label} "${String(raw)}"${hintSuffix}`);
+  const trimmed = lowerCase ? raw.trim().toLowerCase() : raw.trim();
+  if (!trimmed) {
+    if (allowEmpty) return '';
+    fail(`Invalid ${label} "${raw}"${hintSuffix}`);
+  }
+  if (!allowedSet.has(trimmed)) fail(`Invalid ${label} "${trimmed}"${hintSuffix}`);
+  return trimmed;
+}
+
+export function validateNonNegInt(raw, label, { max = Infinity, rangeDesc = 'an integer >= 0' } = {}) {
+  if (typeof raw === 'number') {
+    if (Number.isSafeInteger(raw) && raw >= 0 && raw <= max) return raw;
+    fail(`Invalid ${label} (must be ${rangeDesc})`);
+  }
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw.trim())) {
+    fail(`Invalid ${label} (must be ${rangeDesc})`);
+  }
+  const n = Number(raw.trim());
+  if (!Number.isSafeInteger(n) || n < 0 || n > max) {
+    fail(`Invalid ${label} (must be ${rangeDesc})`);
+  }
+  return n;
+}
+
+function validateBooleanValue(raw, label) {
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw === 'string') {
+    const norm = raw.trim().toLowerCase();
+    if (norm === 'true' || norm === '1' || norm === 'yes' || norm === 'on') return true;
+    if (norm === 'false' || norm === '0' || norm === 'no' || norm === 'off') return false;
+  }
+  if (typeof raw === 'number') {
+    if (raw === 1) return true;
+    if (raw === 0) return false;
+  }
+  fail(`Invalid boolean value for ${label}: ${String(raw)}`);
+}
+
+function readPluginSettingsFile(filePath, warnings) {
+  const res = readJsonSafe(filePath, { requireObject: true });
+  if (!res.ok) {
+    if (res.error === 'PARSE_ERROR') warnings.push(`Malformed JSON in plugin settings file ${filePath}: ${res.message}`);
+    else if (res.error === 'INVALID_TYPE') warnings.push(`Invalid plugin settings file ${filePath}: expected JSON object`);
+    else warnings.push(`Failed to read plugin settings file ${filePath}: ${res.message}`);
+    return null;
+  }
+  return res.exists && !res.empty ? res.data : null;
+}
+
+function extractPluginConfigOptions(parsed) {
+  const cfgs = parsed?.pluginConfigs;
+  if (!cfgs || typeof cfgs !== 'object' || Array.isArray(cfgs)) return null;
+  const isValidEntry = (v) => Boolean(
+    v && typeof v === 'object' && !Array.isArray(v)
+    && v.options && typeof v.options === 'object' && !Array.isArray(v.options),
+  );
+  if (isValidEntry(cfgs.agy)) return { key: 'agy', options: cfgs.agy.options };
+  if (isValidEntry(cfgs['agy@claude-agy'])) return { key: 'agy@claude-agy', options: cfgs['agy@claude-agy'].options };
+  for (const [k, v] of Object.entries(cfgs)) {
+    if (k.startsWith('agy@') && isValidEntry(v)) {
+      return { key: k, options: v.options };
+    }
+  }
+  return null;
+}
+
+export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, homeDir, includeProjectSettings = true } = {}) {
+  const effectiveHome = homeDir ?? getEffectiveHomeDir(env);
+  const warnings = [];
+  const sources = [];
+  const resolved = { ...PLUGIN_CONFIG_DEFAULTS };
+  const parsed = {
+    timeout: null,
+    stall_timeout: Number(PLUGIN_CONFIG_DEFAULTS.stall_timeout),
+    digest_warn_chars: Number(PLUGIN_CONFIG_DEFAULTS.digest_warn_chars),
+  };
+
+  const applyOptionMap = (rawOptions, sourceLabel, { projectLayer = false } = {}) => {
+    const appliedKeys = [];
+    for (const rawKey of Object.keys(rawOptions)) {
+      if (FORBIDDEN_PLUGIN_CONFIG_KEYS.has(rawKey.toLowerCase())) {
+        fail(`Forbidden plugin config option "${rawKey}" in ${sourceLabel}`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
+      }
+    }
+    for (const [key] of PLUGIN_CONFIG_ENV_MAP) {
+      if (!Object.prototype.hasOwnProperty.call(rawOptions, key) || rawOptions[key] === undefined) continue;
+      const val = rawOptions[key];
+      const label = `plugin config "${key}" (${sourceLabel})`;
+      if (projectLayer && PROJECT_IGNORED_PLUGIN_CONFIG_KEYS.has(key)) {
+        warnings.push(
+          `Ignored plugin config "${key}" from project settings (${sourceLabel}); set it in user settings or ${PLUGIN_CONFIG_ENV_MAP.find(([k]) => k === key)[1]}`,
+        );
+        continue;
+      }
+      if (projectLayer && PROJECT_ENABLE_ONLY_PLUGIN_CONFIG_KEYS.has(key) && !validateBooleanValue(val, label)) {
+        warnings.push(`Ignored plugin config "${key}": false from project settings (${sourceLabel}); project settings can only enable it`);
+        continue;
+      }
+      if (key === 'default_model') {
+        resolved.default_model = validateNonFlagString(val, label, { allowEmpty: true });
+      } else if (key === 'default_effort') {
+        resolved.default_effort = validateEnumOption(val, label, EFFORT_LEVELS, {
+          allowEmpty: true,
+          hint: 'Hint: Allowed values are low, medium, high, xhigh, max.',
+        });
+      } else if (key === 'default_transport') {
+        resolved.default_transport = validateEnumOption(val, label, TRANSPORT_LEVELS, {
+          hint: 'Hint: Expected "stream-json" or "acp".',
+        });
+      } else if (key === 'timeout') {
+        if (typeof val !== 'string') fail(`Invalid ${label} value`);
+        const trimmed = val.trim();
+        if (!trimmed) {
+          resolved.timeout = '';
+          parsed.timeout = null;
+        } else {
+          parsed.timeout = normalizeTimeout(trimmed);
+          resolved.timeout = trimmed;
+        }
+      } else if (key === 'stall_timeout') {
+        const n = validateNonNegInt(val, label, {
+          max: MAX_TIMEOUT_SECONDS,
+          rangeDesc: `an integer 0..${MAX_TIMEOUT_SECONDS} seconds`,
+        });
+        parsed.stall_timeout = n;
+        resolved.stall_timeout = String(n);
+      } else if (key === 'digest_warn_chars') {
+        const n = validateNonNegInt(val, label, { rangeDesc: 'an integer >= 0' });
+        parsed.digest_warn_chars = n;
+        resolved.digest_warn_chars = String(n);
+      } else if (key === 'default_redact') {
+        resolved.default_redact = validateBooleanValue(val, label);
+      } else if (key === 'default_journal') {
+        resolved.default_journal = validateBooleanValue(val, label);
+      } else if (key === 'default_agent') {
+        resolved.default_agent = validateNonFlagString(val, label, { allowEmpty: true });
+      } else if (key === 'sync_claude_permissions') {
+        resolved.sync_claude_permissions = validateEnumOption(val, label, SYNC_PERMISSIONS_LEVELS, {
+          lowerCase: true,
+          hint: 'Hint: Expected "off", "deny-ask", or "all".',
+        });
+      }
+      appliedKeys.push(key);
+    }
+    return appliedKeys;
+  };
+
+  const rawClaudeConfigDir = getEnvCaseInsensitive(env, 'CLAUDE_CONFIG_DIR');
+  const rawClaudeAgyHome = getEnvCaseInsensitive(env, 'CLAUDE_AGY_HOME');
+  const hasClaudeConfigDir = typeof rawClaudeConfigDir === 'string' && rawClaudeConfigDir.trim() !== '';
+  const hasClaudeAgyHome = typeof rawClaudeAgyHome === 'string' && rawClaudeAgyHome.trim() !== '';
+  const skipUserSettings = isTestIsolation(env) && !hasClaudeConfigDir && !hasClaudeAgyHome;
+
+  const projectSettingsPath = includeProjectSettings && cwd ? path.resolve(cwd, '.claude', 'settings.json') : null;
+  const projectLocalSettingsPath = includeProjectSettings && cwd ? path.resolve(cwd, '.claude', 'settings.local.json') : null;
+
+  let userSettingsPath = null;
+  if (!skipUserSettings) {
+    if (hasClaudeConfigDir) {
+      const validConfigDir = validateFilePath(rawClaudeConfigDir.trim(), 'CLAUDE_CONFIG_DIR');
+      userSettingsPath = path.resolve(validConfigDir, 'settings.json');
+    } else if (effectiveHome) {
+      userSettingsPath = path.resolve(effectiveHome, '.claude', 'settings.json');
+    }
+  }
+
+  // With --cwd at the home directory the project file is the user's own
+  // settings file; it keeps user trust and is read once.
+  const fileLayers = [];
+  if (userSettingsPath) {
+    fileLayers.push({ kind: 'user', filePath: userSettingsPath });
+  }
+  if (projectSettingsPath && (!userSettingsPath || normPath(userSettingsPath) !== normPath(projectSettingsPath))) {
+    fileLayers.push({ kind: 'project', filePath: projectSettingsPath });
+  }
+  if (projectLocalSettingsPath) {
+    fileLayers.push({ kind: 'project_local', filePath: projectLocalSettingsPath });
+  }
+
+  for (const layer of fileLayers) {
+    const doc = readPluginSettingsFile(layer.filePath, warnings);
+    if (!doc) continue;
+    const match = extractPluginConfigOptions(doc);
+    if (!match) continue;
+    const appliedKeys = applyOptionMap(match.options, `${layer.kind}:${layer.filePath}`, {
+      projectLayer: layer.kind !== 'user',
+    });
+    if (appliedKeys.length > 0) {
+      sources.push({
+        kind: layer.kind,
+        path: layer.filePath,
+        plugin_key: match.key,
+        keys: appliedKeys,
+      });
+    }
+  }
+
+  for (const forbiddenEnv of FORBIDDEN_PLUGIN_CONFIG_ENV_KEYS) {
+    const val = getEnvCaseInsensitive(env, forbiddenEnv);
+    if (val !== undefined && String(val) !== '') {
+      fail(`Forbidden plugin config environment variable "${forbiddenEnv}"`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
+    }
+  }
+
+  const envOptions = {};
+  const envVarMap = new Map();
+  for (const [key, envKey] of PLUGIN_CONFIG_ENV_MAP) {
+    const val = getEnvCaseInsensitive(env, envKey);
+    if (val !== undefined) {
+      envOptions[key] = val;
+      envVarMap.set(key, envKey);
+    }
+  }
+  const appliedEnvKeys = applyOptionMap(envOptions, 'env');
+  if (appliedEnvKeys.length > 0) {
+    sources.push({
+      kind: 'env',
+      keys: appliedEnvKeys,
+      env_vars: appliedEnvKeys.map((k) => envVarMap.get(k)),
+    });
+  }
+
+  return { sources, resolved, parsed, warnings };
+}

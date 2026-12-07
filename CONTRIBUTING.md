@@ -16,10 +16,26 @@ All PR checks run completely offline with zero network calls and zero paid `agy`
 node scripts/check-syntax.mjs
 node scripts/validate-manifest.mjs
 node scripts/check-docs.mjs
-node --test --test-concurrency=1 tests/agy.test.mjs tests/migrate.test.mjs tests/mod.test.mjs
+node --test --test-concurrency=1 tests/agy-*.test.mjs tests/migrate-*.test.mjs tests/policy*.test.mjs tests/mod.test.mjs
 ```
 
 `npm run check` and `npm test` run the same checks without installing anything.
+
+CI also runs these; none adds a `package.json` dependency:
+
+```bash
+npm run typecheck    # checkJs with a pinned TypeScript, installed into node_modules/.cache/
+npm run contract     # hooks/register.mjs against the Claude Code engine API types
+claude plugin test . # tests/plugin/*.test.ts through the engine's test kit
+```
+
+`npm run typecheck` fails only on the paths `scripts/typecheck.mjs` lists as required clean and reports error counts for the rest; keep new modules clean and add them to that list. The contract test compares against the types Claude Code writes to `.claude-plugin/types/` when it loads the plugin (set `CLAUDE_CODE_TYPES` to use another copy) and skips the comparison when none are present.
+
+To find behaviour the tests do not pin down, run mutation testing on one module; it works on a temporary copy of the repository and reports each surviving mutant:
+
+```bash
+npm run mutate -- --file scripts/lib/permissions.mjs --test "node --test --test-concurrency=1 tests/agy-permissions.test.mjs" --max 20 --seed 1
+```
 
 `claude plugin validate --strict .` is the authoritative manifest check when the Claude Code CLI is available; `scripts/validate-manifest.mjs` and `scripts/check-docs.mjs` cover common structural and documentation failures offline, though not the validator's mod-code rules. The tests set `CLAUDE_AGY_TEST_ISOLATED=1` so they never read your own Claude or Antigravity settings.
 

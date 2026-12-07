@@ -1,0 +1,280 @@
+/**
+ * Command-line parsing for the migration CLI and the --only category groups.
+ */
+
+import { VALID_AGENTS_MODES, VALID_APPLY_PERMISSIONS } from './constants.mjs';
+import { validateCliPath } from './path-guard.mjs';
+
+// Friendly --only groups mapped to the category names plan operations carry.
+const ONLY_GROUPS = Object.freeze({
+  skills: [
+    'standalone_skill', 'skill_frontmatter', 'skill_missing_manifest', 'skill_symlink',
+    'plugin_skill', 'plugin_skill_frontmatter',
+  ],
+  commands: [
+    'standalone_command', 'standalone_command_frontmatter', 'standalone_command_syntax',
+    'standalone_command_collision', 'project_command', 'project_command_frontmatter',
+    'project_command_syntax', 'project_command_collision', 'plugin_command',
+    'plugin_command_frontmatter', 'plugin_command_syntax', 'plugin_command_collision',
+  ],
+  rules: ['user_claude_rule', 'project_claude_rule', 'rule_collision', 'rule_symlink', 'claude_rule_size'],
+  claude_md: ['user_claude_md', 'project_claude_md', 'claude_md_size', 'circular_include'],
+  agents: [
+    'custom_agent', 'custom_agents', 'project_agent', 'agent_link_frontmatter',
+    'agent_collision', 'agent_symlink',
+  ],
+  mcp: [
+    'mcp', 'mcp_servers', 'mcp_launcher', 'workspace_mcp', 'agy_mcp_config', 'plugin_mcp',
+    'plugin_mcp_entry', 'plugin_mcp_support', 'mcp_collision', 'mcp_headers', 'mcp_secrets',
+  ],
+  plugins: [
+    'plugins', 'claude_plugin', 'native_plugin_import', 'plugin_skill', 'plugin_command',
+    'plugin_hooks', 'plugin_mcp', 'plugin_mcp_entry', 'plugin_mcp_support', 'plugin_symlink',
+    'disabled_plugin', 'plugin_scope',
+  ],
+  hooks: ['hooks', 'hooks_unmapped', 'plugin_hooks'],
+  permissions: ['permissions', 'permissions_merge', 'permissions_widening'],
+  memory: ['user_memory_chunked', 'user_memory_collision', 'user_memory_symlink', 'private_auto_memory'],
+  settings: ['settings', 'claude_settings', 'claude_json', 'agy_settings'],
+});
+
+function parseOnlyGroups(value) {
+  const names = String(value || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (names.length === 0) throw new Error('--only requires at least one category');
+  const groups = new Set();
+  for (const name of names) {
+    const group = name === 'instructions' ? 'claude_md' : name;
+    if (!Object.prototype.hasOwnProperty.call(ONLY_GROUPS, group)) {
+      throw new Error(
+        `Invalid --only category "${name}": expected one of ${Object.keys(ONLY_GROUPS).join(', ')}, instructions`,
+      );
+    }
+    groups.add(group);
+  }
+  return groups;
+}
+
+export function onlyCategorySet(groups) {
+  if (!groups || groups.size === 0) return null;
+  const set = new Set();
+  for (const group of groups) {
+    for (const category of ONLY_GROUPS[group] || []) set.add(category);
+  }
+  return set;
+}
+
+export const USAGE_TEXT = `Usage: node scripts/migrate.mjs [options]
+
+Safely plan (dry-run by default) and optionally apply a reversible migration
+of compatible Claude Code assets to Antigravity CLI (agy).
+
+Options:
+  --apply                          Execute the planned changes (requires --plan-id <id>)
+  --plan-id <8-hex>                SHA-256 plan confirmation ID from dry-run output
+  --status                         Read-only manifest, apply-state and backup report
+  --restore <backup-id>            Plan (or with --apply, execute) restoration of a backup
+  --only <categories>              Limit migration to comma-separated groups: skills, commands,
+                                   rules, claude_md, agents, mcp, plugins, hooks, permissions,
+                                   memory, settings (instructions is an alias for claude_md)
+  --include-repos                  Include project-level CLAUDE.md, .claude/rules, .claude/commands,
+                                   <repo>/.mcp.json, repo permissions, and (with --include-agents) .claude/agents
+  --include-agents                 Opt into custom agent migration (~/.claude/agents/*.md
+                                   and with --include-repos, <repo>/.claude/agents/*.md)
+  --agents-mode <convert|link>     How agents migrate (default: convert; link writes a live pointer
+                                   in ~/.gemini/config/agents.json when --experimental-json-registry
+                                   is active). Implies --include-agents.
+  --include-user-memory            Opt into migrating machine-local home-directory auto-memory ONLY
+                                   (~/.claude/projects/<encoded-home>/memory/*.md -> claude-user rules;
+                                   repo auto-memory is NEVER copied into git-tracked repos)
+  --apply-permissions <off|deny-ask|all>
+                                   Permission parity mode for ~/.gemini/antigravity-cli/settings.json
+                                   (default: off = review-only proposed-permissions.json + MIGRATION_NOTES.md;
+                                   deny-ask = safe tightening-only merge of deny+ask rules;
+                                   all = merge scoped allow+ask+deny with widening warning & wildcard guard)
+  --use-native-import              Stage enabled non-denied Claude plugins into an isolated temp HOME
+                                   and import via official \`agy plugin import claude\`, then enforce
+                                   the self-delegation denylist and disable hooks.json -> hooks.proposed.json
+  --experimental-json-registry     Opt into skills.json / agents.json live pointers. Both the JSON
+                                   manifests and directory discovery are documented; copying stays the
+                                   default because it is portable across AGY builds.
+  --project <dir>                  Explicit project repo root (repeatable; otherwise reads
+                                   recorded repos from ~/.claude.json when --include-repos is set)
+  --uninstall                      Plan (or with --apply, execute) surgical rollback using manifest.json
+  --home <dir>                     Override home directory (primarily for offline testing)
+  --gemini-config <dir>            Override ~/.gemini/config (primarily for offline testing)
+  --gemini-settings <file>         Override ~/.gemini/antigravity-cli/settings.json (primarily for testing)
+  --exclude <name>                 Additional skill/plugin name to exclude (repeatable)
+  --json                           Output full structured JSON report
+  --help                           Show usage
+`;
+
+export function parseCliArgs(argv) {
+  const opts = {
+    apply: false,
+    planId: null,
+    includeRepos: false,
+    includeAgents: false,
+    agentsMode: 'convert',
+    agentsModeExplicit: false,
+    includeUserMemory: false,
+    applyPermissions: 'off',
+    useNativeImport: false,
+    experimentalJsonRegistry: false,
+    projects: [],
+    uninstall: false,
+    home: null,
+    geminiConfig: null,
+    geminiSettings: null,
+    excludes: [],
+    status: false,
+    restore: null,
+    only: null,
+    human: false,
+    json: false,
+    help: false,
+  };
+
+  const valueFlags = new Set([
+    '--plan-id',
+    '--restore',
+    '--only',
+    '--agents-mode',
+    '--apply-permissions',
+    '--project',
+    '--home',
+    '--gemini-config',
+    '--gemini-settings',
+    '--exclude',
+  ]);
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const raw = argv[i];
+    let flag = raw;
+    let inlineVal = null;
+
+    if (raw.startsWith('--') && raw.includes('=')) {
+      const idx = raw.indexOf('=');
+      flag = raw.slice(0, idx);
+      inlineVal = raw.slice(idx + 1);
+    }
+
+    const takeValue = () => {
+      if (inlineVal !== null) return inlineVal;
+      if (i + 1 >= argv.length) {
+        throw new Error(`Missing value for option ${flag}`);
+      }
+      i += 1;
+      return argv[i];
+    };
+
+    if (inlineVal !== null && !valueFlags.has(flag)) {
+      throw new Error(`Option ${flag} does not accept a value`);
+    }
+
+    switch (flag) {
+      case '--apply':
+        opts.apply = true;
+        break;
+      case '--plan-id':
+        opts.planId = takeValue().trim();
+        break;
+      case '--include-repos':
+        opts.includeRepos = true;
+        break;
+      case '--include-agents':
+        opts.includeAgents = true;
+        break;
+      case '--agents-mode': {
+        const val = takeValue().trim().toLowerCase();
+        if (!VALID_AGENTS_MODES.includes(val)) {
+          throw new Error(`Invalid --agents-mode value "${val}": expected "convert" or "link"`);
+        }
+        opts.agentsMode = val;
+        opts.agentsModeExplicit = true;
+        break;
+      }
+      case '--include-user-memory':
+        opts.includeUserMemory = true;
+        break;
+      case '--apply-permissions': {
+        const val = takeValue().trim().toLowerCase();
+        if (!VALID_APPLY_PERMISSIONS.includes(val)) {
+          throw new Error(`Invalid --apply-permissions value "${val}": expected "off", "deny-ask", or "all"`);
+        }
+        opts.applyPermissions = val;
+        break;
+      }
+      case '--use-native-import':
+        opts.useNativeImport = true;
+        break;
+      case '--experimental-json-registry':
+        opts.experimentalJsonRegistry = true;
+        break;
+      case '--project':
+        opts.projects.push(validateCliPath(takeValue(), '--project'));
+        break;
+      case '--uninstall':
+        opts.uninstall = true;
+        break;
+      case '--home':
+        opts.home = validateCliPath(takeValue(), '--home');
+        break;
+      case '--gemini-config':
+        opts.geminiConfig = validateCliPath(takeValue(), '--gemini-config');
+        break;
+      case '--gemini-settings':
+        opts.geminiSettings = validateCliPath(takeValue(), '--gemini-settings');
+        break;
+      case '--exclude':
+        opts.excludes.push(takeValue());
+        break;
+      case '--only':
+        opts.only = parseOnlyGroups(takeValue());
+        break;
+      case '--restore': {
+        const val = takeValue().trim();
+        if (!val) throw new Error('--restore requires a backup ID from --status');
+        opts.restore = val;
+        break;
+      }
+      case '--status':
+        opts.status = true;
+        break;
+      case '--human':
+        opts.human = true;
+        break;
+      case '--json':
+        opts.json = true;
+        break;
+      case '--help':
+      case '-h':
+        opts.help = true;
+        break;
+      default:
+        throw new Error(`Unknown option: ${raw}`);
+    }
+  }
+
+  // The specific selection flags carry their include flag so a user does not
+  // silently get a plan that omits the assets they named.
+  if (opts.projects.length > 0) opts.includeRepos = true;
+  if (opts.agentsModeExplicit) opts.includeAgents = true;
+
+  if (opts.status && (opts.apply || opts.uninstall || opts.restore)) {
+    throw new Error('--status is read-only and cannot be combined with --apply, --uninstall, or --restore');
+  }
+  if (opts.restore && opts.uninstall) {
+    throw new Error('--restore cannot be combined with --uninstall');
+  }
+  if (opts.only && (opts.uninstall || opts.restore)) {
+    throw new Error('--only applies to migration plans and cannot be combined with --uninstall or --restore');
+  }
+  if (opts.restore && !opts.apply && opts.planId) {
+    throw new Error('--plan-id requires --apply');
+  }
+
+  return opts;
+}

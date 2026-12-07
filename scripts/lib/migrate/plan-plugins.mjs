@@ -1,0 +1,533 @@
+/**
+ * Plans installed Claude Code plugins as claude-<slug> AGY plugins, or as native
+ * imports with --use-native-import.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { convertCommandMarkdownToSkill } from './asset-convert.mjs';
+import { AGY_PLUGIN_ROOT_TOKEN } from './constants.mjs';
+import {
+  allocateUniqueSlug,
+  findClaudeOnlyFrontmatterKeys,
+  parseFrontmatter,
+} from './frontmatter.mjs';
+import {
+  isDirectory,
+  isRegularFile,
+  normalizePathForCompare,
+  pathExists,
+  readJsonSafe,
+  readUtf8Safe,
+  safeRealpath,
+  safeSlug,
+  sha256Hex,
+  toPosixPath,
+} from './fs-utils.mjs';
+import { convertHooksObject } from './hooks.mjs';
+import { transformMcpServer } from './mcp-transform.mjs';
+import { isDeniedName, isInsideRoot, resolveContainedRealpath } from './path-guard.mjs';
+import {
+  computePluginTreeSha256,
+  discoverInstalledPlugins,
+  isSafeRelativePath,
+  walkSafePluginDirectory,
+} from './plugin-discovery.mjs';
+
+/**
+ * Installed Claude Plugins (~/.claude/plugins/)
+ */
+export function planInstalledPlugins(ctx) {
+  const { copiedPluginFiles, denySetLower, enabledPluginsMap, mcpCtx, nativePluginImports, parity,
+    paths, skippedDenied, stageJsonArrayPointer, stageTextFile, staysBehind, unchangedItems,
+    useJsonRegistry, useNativeImport, warnings, youCheck } = ctx;
+  const installedPlugins = discoverInstalledPlugins(paths, enabledPluginsMap, warnings);
+  parity.plugins.discovered = installedPlugins.length;
+  const usedPluginSlugs = new Set(['claude-user']);
+  const stagedSupportFiles = new Set();
+
+  for (const plugin of installedPlugins) {
+    if (!plugin.enabled) {
+      staysBehind.push({
+        category: 'disabled_plugin',
+        path: plugin.installPath,
+        name: plugin.fullKey,
+        reason: 'Explicitly disabled in Claude Code enabledPlugins settings.',
+      });
+      continue;
+    }
+
+    const pluginRootReal = safeRealpath(plugin.installPath);
+    const pluginManifestPath = path.join(plugin.installPath, '.claude-plugin', 'plugin.json');
+    let pluginManifest = null;
+    if (pathExists(pluginManifestPath)) {
+      const containedManifest = resolveContainedRealpath(pluginRootReal, pluginManifestPath);
+      if (!containedManifest) {
+        warnings.push({
+          category: 'plugin_symlink',
+          target: pluginManifestPath,
+          message: 'Skipped external/escaping symlink for plugin manifest outside plugin root.',
+        });
+      } else if (isRegularFile(containedManifest)) {
+        const parsed = readJsonSafe(containedManifest);
+        if (parsed.ok && parsed.data && typeof parsed.data === 'object' && !Array.isArray(parsed.data)) {
+          pluginManifest = parsed.data;
+        }
+      }
+    }
+
+    if (plugin.scope && plugin.scope !== 'user') {
+      warnings.push({
+        category: 'plugin_scope',
+        target: plugin.fullKey,
+        message: `Skipped ${plugin.scope}-scoped plugin "${plugin.fullKey}": promoting it would make a project-local plugin global. Install it per project instead.`,
+      });
+      continue;
+    }
+
+    const denyCandidates = [
+      plugin.fullKey,
+      plugin.pluginName,
+      plugin.dirName,
+      pluginManifest && pluginManifest.name,
+      path.basename(plugin.installPath),
+    ].filter(Boolean);
+
+    if (denyCandidates.some((c) => isDeniedName(c, denySetLower))) {
+      skippedDenied.push({
+        category: 'claude_plugin',
+        name: plugin.fullKey,
+        source: plugin.installPath,
+        reason: 'Excluded via self-delegation / recursive-import denylist.',
+      });
+      continue;
+    }
+
+    // Build collision-free slug keyed by <name>@<marketplace>
+    const baseSlug =
+      plugin.marketplace && plugin.marketplace !== 'local'
+        ? `${safeSlug(plugin.pluginName)}-${safeSlug(plugin.marketplace)}`
+        : safeSlug(plugin.pluginName);
+    const prefixedSlug = baseSlug.startsWith('claude-') ? baseSlug : `claude-${baseSlug}`;
+    let agyPluginName = prefixedSlug;
+    if (usedPluginSlugs.has(agyPluginName)) {
+      agyPluginName = `${prefixedSlug}-${sha256Hex(plugin.fullKey).slice(0, 6)}`;
+    }
+    usedPluginSlugs.add(agyPluginName);
+
+    const targetPluginDir = path.join(paths.pluginsDir, agyPluginName);
+
+    if (useNativeImport) {
+      nativePluginImports.push({
+        fullKey: plugin.fullKey,
+        pluginName: plugin.pluginName,
+        marketplace: plugin.marketplace || '',
+        installPath: plugin.installPath,
+        targetPluginName: agyPluginName,
+        targetPluginDir,
+        contentSha256: computePluginTreeSha256(plugin.installPath),
+        category: 'native_plugin_import',
+        detail: `Stage ${plugin.fullKey} into isolated temp HOME/USERPROFILE, import via official \`agy plugin import claude\`, enforce self-delegation denylist, and rewrite any imported hooks.json to disabled hooks.proposed.json`,
+      });
+      parity.plugins.planned += 1;
+      continue;
+    }
+
+    let pluginArtifactCount = 0;
+    let pluginLivePointerCount = 0;
+    let pluginPlannedCount = 0;
+    const createdSkillSlugs = new Set();
+
+    // Plugin skills: live pointer when --experimental-json-registry is set, otherwise copied
+    const pluginSkillsSrc = path.join(plugin.installPath, 'skills');
+    if (pathExists(pluginSkillsSrc)) {
+      const skillsReal = resolveContainedRealpath(pluginRootReal, pluginSkillsSrc);
+      if (!skillsReal) {
+        warnings.push({
+          category: 'plugin_symlink',
+          target: pluginSkillsSrc,
+          message: 'Skipped external/escaping symlink for plugin skills directory pointing outside plugin root.',
+        });
+      } else if (isDirectory(skillsReal)) {
+        const visitedDirs = new Set([pluginRootReal, skillsReal]);
+        const skillFiles = [];
+        walkSafePluginDirectory(
+          skillsReal,
+          pluginRootReal,
+          path.join(targetPluginDir, 'skills'),
+          '',
+          skillFiles,
+          warnings,
+          visitedDirs
+        );
+
+        const nonDeniedSkillFiles = [];
+        const seenDeniedSkillNames = new Set();
+        for (const sf of skillFiles) {
+          const topSegment = sf.relPath.split('/')[0];
+          if (isDeniedName(topSegment, denySetLower)) {
+            if (!seenDeniedSkillNames.has(topSegment.toLowerCase())) {
+              seenDeniedSkillNames.add(topSegment.toLowerCase());
+              skippedDenied.push({
+                category: 'plugin_skill',
+                name: `${plugin.fullKey}:${topSegment}`,
+                source: sf.source,
+                reason: 'Excluded via self-delegation / recursive-import denylist.',
+              });
+            }
+            continue;
+          }
+          createdSkillSlugs.add(topSegment.toLowerCase());
+
+          if (path.basename(sf.source) === 'SKILL.md') {
+            const parsedFm = parseFrontmatter(readUtf8Safe(sf.source));
+            const ignoredKeys = findClaudeOnlyFrontmatterKeys(parsedFm);
+            if (ignoredKeys.length > 0) {
+              warnings.push({
+                category: 'plugin_skill_frontmatter',
+                target: sf.source,
+                message: `Plugin skill "${plugin.fullKey}:${topSegment}" uses Claude-only frontmatter ignored by AGY: ${ignoredKeys.join(', ')}.`,
+              });
+            }
+          }
+          nonDeniedSkillFiles.push(sf);
+        }
+
+        if (useJsonRegistry) {
+          if (nonDeniedSkillFiles.length > 0) {
+            const posixPluginSkills = toPosixPath(pluginSkillsSrc);
+            const ptrStatus = stageJsonArrayPointer(
+              paths.skillsJsonPath,
+              pluginSkillsSrc,
+              'plugin_skills_link',
+              `Register live plugin skills directory (${posixPluginSkills}) from ${plugin.fullKey} in skills.json (zero copy)`,
+              'skills_json'
+            );
+            pluginLivePointerCount += 1;
+            if (ptrStatus === 'planned') {
+              pluginPlannedCount += 1;
+            }
+          }
+        } else {
+          for (const sf of nonDeniedSkillFiles) {
+            const buf = fs.readFileSync(sf.source);
+            const hash = sha256Hex(buf);
+            const targetResolved = path.resolve(sf.target);
+            if (isRegularFile(targetResolved) && sha256Hex(fs.readFileSync(targetResolved)) === hash) {
+              unchangedItems.push({
+                category: 'plugin_skill',
+                target: targetResolved,
+                detail: `Plugin skill file ${sf.relPath} already up to date`,
+              });
+              pluginArtifactCount += 1;
+            } else {
+              copiedPluginFiles.push({
+                source: sf.source,
+                target: targetResolved,
+                sha256: hash,
+                category: 'plugin_skill',
+                detail: `Copy plugin skill file ${sf.relPath} from ${plugin.fullKey}`,
+              });
+              pluginArtifactCount += 1;
+              pluginPlannedCount += 1;
+            }
+          }
+        }
+      }
+    }
+
+    // Convert commands/*.md -> skills/<slug>/SKILL.md
+    const pluginCommandsSrc = path.join(plugin.installPath, 'commands');
+    if (pathExists(pluginCommandsSrc)) {
+      const commandsReal = resolveContainedRealpath(pluginRootReal, pluginCommandsSrc);
+      if (!commandsReal) {
+        warnings.push({
+          category: 'plugin_symlink',
+          target: pluginCommandsSrc,
+          message: 'Skipped external/escaping symlink for plugin commands directory pointing outside plugin root.',
+        });
+      } else if (isDirectory(commandsReal)) {
+        const visitedCmdDirs = new Set([pluginRootReal, commandsReal]);
+        const cmdFiles = [];
+        walkSafePluginDirectory(
+          commandsReal,
+          pluginRootReal,
+          path.join(targetPluginDir, '_commands_staging'),
+          '',
+          cmdFiles,
+          warnings,
+          visitedCmdDirs
+        );
+
+        for (const cf of cmdFiles) {
+          if (!cf.relPath.toLowerCase().endsWith('.md')) continue;
+          const cmdRelNoExt = cf.relPath.slice(0, -3);
+          const rawCmdSlug = safeSlug(cmdRelNoExt.replace(/\//g, '-'));
+          if (isDeniedName(rawCmdSlug, denySetLower)) {
+            skippedDenied.push({
+              category: 'plugin_command',
+              name: `${plugin.fullKey}:${rawCmdSlug}`,
+              source: cf.source,
+              reason: 'Excluded via self-delegation / recursive-import denylist.',
+            });
+            continue;
+          }
+
+          let finalSlug = rawCmdSlug;
+          if (createdSkillSlugs.has(finalSlug)) {
+            const allocated = allocateUniqueSlug(`cmd-${rawCmdSlug}`, createdSkillSlugs);
+            finalSlug = allocated.slug;
+            warnings.push({
+              category: 'plugin_command_collision',
+              target: cf.source,
+              message: `Command "${rawCmdSlug}" collided with an existing skill in ${plugin.fullKey}; migrated as skills/${finalSlug}/SKILL.md.`,
+            });
+          } else {
+            createdSkillSlugs.add(finalSlug);
+          }
+
+          const converted = convertCommandMarkdownToSkill(finalSlug, cmdRelNoExt, readUtf8Safe(cf.source));
+          if (converted.ignoredKeys.length > 0) {
+            warnings.push({
+              category: 'plugin_command_frontmatter',
+              target: cf.source,
+              message: `Converted command "${cmdRelNoExt}" stripped Claude-only frontmatter: ${converted.ignoredKeys.join(', ')}.`,
+            });
+          }
+          if (converted.usesArguments) {
+            warnings.push({
+              category: 'plugin_command_syntax',
+              target: cf.source,
+              message: `Converted command "${cmdRelNoExt}" references Claude $ARGUMENTS/$1 placeholders; verify prompt instructions in AGY.`,
+            });
+          }
+
+          const st = stageTextFile(
+            path.join(targetPluginDir, 'skills', finalSlug, 'SKILL.md'),
+            converted.skillMd,
+            'plugin_command',
+            `Convert command ${cf.relPath} from ${plugin.fullKey} -> skills/${finalSlug}/SKILL.md`
+          );
+          pluginArtifactCount += 1;
+          if (st !== 'unchanged') pluginPlannedCount += 1;
+        }
+      }
+    }
+
+    // Compatible plugin .mcp.json (rewriting ${CLAUDE_PLUGIN_ROOT} -> ${PLUGIN_ROOT})
+    let pluginRawMcp = null;
+    const pluginMcpFile = path.join(plugin.installPath, '.mcp.json');
+    if (pathExists(pluginMcpFile)) {
+      const mcpReal = resolveContainedRealpath(pluginRootReal, pluginMcpFile);
+      if (!mcpReal) {
+        warnings.push({
+          category: 'plugin_symlink',
+          target: pluginMcpFile,
+          message: 'Skipped external/escaping symlink for plugin .mcp.json pointing outside plugin root.',
+        });
+      } else if (isRegularFile(mcpReal)) {
+        const parsed = readJsonSafe(mcpReal);
+        if (parsed.ok && parsed.data) {
+          pluginRawMcp = parsed.data.mcpServers || parsed.data;
+        } else if (!parsed.ok) {
+          warnings.push({
+            category: 'plugin_mcp',
+            target: pluginMcpFile,
+            message: `Could not parse plugin .mcp.json: ${parsed.error}`,
+          });
+        }
+      }
+    } else if (pluginManifest && pluginManifest.mcpServers && typeof pluginManifest.mcpServers === 'object') {
+      pluginRawMcp = pluginManifest.mcpServers;
+    }
+
+    if (pluginRawMcp && typeof pluginRawMcp === 'object' && !Array.isArray(pluginRawMcp)) {
+      // A server whose command or args point at a bundled script only works if
+      // that script is staged alongside the rewritten ${PLUGIN_ROOT} config.
+      // Support files are collected first and committed only after every server
+      // has been validated, so a rejected server leaves no partial staging.
+      const pendingSupportFiles = [];
+      // A bundled command must never be able to replace the migrated plugin's
+      // own manifest, MCP config or hook config.
+      const isReservedPluginDestination = (rel) => {
+        const lower = rel.toLowerCase();
+        return (
+          lower === 'plugin.json' ||
+          lower === 'mcp_config.json' ||
+          lower === '.mcp.json' ||
+          lower === 'hooks/hooks.json' ||
+          lower.startsWith('.claude-plugin/')
+        );
+      };
+      const stagePluginRootReferences = (srvName, transformed) => {
+        const values = [
+          transformed.command,
+          ...(Array.isArray(transformed.args) ? transformed.args : []),
+          ...Object.values(transformed.env || {}),
+        ];
+        for (const value of values) {
+          if (typeof value !== 'string' || !/\$\{(?:CLAUDE_)?PLUGIN_ROOT\}/.test(value)) continue;
+          let rel = value.replace(/^\$\{(?:CLAUDE_)?PLUGIN_ROOT\}/, '');
+          // On Windows the plugin writes backslash separators; on POSIX a
+          // backslash is an ordinary file-name character and stays put.
+          if (process.platform === 'win32') rel = rel.replace(/\\/g, '/');
+          rel = rel.replace(/^\/+/, '');
+          if (!rel || !isSafeRelativePath(rel)) {
+            return `${srvName}: unsafe bundled path "${value}"`;
+          }
+          if (isReservedPluginDestination(rel)) {
+            return `${srvName}: bundled path "${rel}" would overwrite a plugin control file`;
+          }
+          const source = path.resolve(plugin.installPath, rel);
+          const sourceReal = resolveContainedRealpath(pluginRootReal, source);
+          if (!sourceReal || !isRegularFile(sourceReal)) {
+            return `${srvName}: bundled file "${rel}" does not exist`;
+          }
+          const dest = path.join(targetPluginDir, rel.split('/').join(path.sep));
+          if (!isInsideRoot(path.resolve(targetPluginDir), path.resolve(dest))) {
+            return `${srvName}: bundled path "${rel}" escapes the migrated plugin directory`;
+          }
+          const key = normalizePathForCompare(dest);
+          if (!stagedSupportFiles.has(key)) {
+            pendingSupportFiles.push({
+              source: sourceReal,
+              target: dest,
+              sha256: sha256Hex(fs.readFileSync(sourceReal)),
+              category: 'plugin_mcp_support',
+              detail: `Copy ${rel} required by ${srvName} MCP server`,
+            });
+          }
+        }
+        return null;
+      };
+
+      const pluginMcpOut = {};
+      for (const srvName of Object.keys(pluginRawMcp).sort()) {
+        const transformed = transformMcpServer(
+          srvName,
+          pluginRawMcp[srvName],
+          `${plugin.fullKey}/.mcp.json`,
+          mcpCtx,
+          { rewritePluginRoot: true }
+        );
+        if (transformed) {
+          const missing = stagePluginRootReferences(srvName, transformed);
+          if (missing) {
+            warnings.push({
+              category: 'plugin_mcp_entry',
+              target: `${plugin.fullKey}/${srvName}`,
+              message: `Skipped MCP server: ${missing}. The rewritten ${AGY_PLUGIN_ROOT_TOKEN} path would not resolve in the migrated plugin.`,
+            });
+            continue;
+          }
+          pluginMcpOut[srvName] = transformed;
+        }
+      }
+      for (const support of pendingSupportFiles) {
+        const key = normalizePathForCompare(support.target);
+        if (stagedSupportFiles.has(key)) continue;
+        stagedSupportFiles.add(key);
+        copiedPluginFiles.push(support);
+      }
+      if (Object.keys(pluginMcpOut).length > 0) {
+        const st = stageTextFile(
+          path.join(targetPluginDir, 'mcp_config.json'),
+          `${JSON.stringify({ mcpServers: pluginMcpOut }, null, 2)}\n`,
+          'plugin_mcp',
+          `Migrate ${Object.keys(pluginMcpOut).length} MCP server(s) from ${plugin.fullKey}`
+        );
+        pluginArtifactCount += 1;
+        if (st !== 'unchanged') pluginPlannedCount += 1;
+      }
+    }
+
+    // Plugin hooks -> strictly disabled hooks.proposed.json (NEVER active hooks.json)
+    const pluginHookSources = [];
+    const pluginHooksFile = path.join(plugin.installPath, 'hooks', 'hooks.json');
+    if (pathExists(pluginHooksFile)) {
+      const hooksReal = resolveContainedRealpath(pluginRootReal, pluginHooksFile);
+      if (!hooksReal) {
+        warnings.push({
+          category: 'plugin_symlink',
+          target: pluginHooksFile,
+          message: 'Skipped external/escaping symlink for plugin hooks.json pointing outside plugin root.',
+        });
+      } else if (isRegularFile(hooksReal)) {
+        const parsed = readJsonSafe(hooksReal);
+        if (parsed.ok && parsed.data) {
+          const hObj = parsed.data.hooks && typeof parsed.data.hooks === 'object' ? parsed.data.hooks : parsed.data;
+          pluginHookSources.push({ source: `${plugin.fullKey}/hooks/hooks.json`, hooks: hObj });
+        } else if (!parsed.ok) {
+          warnings.push({
+            category: 'plugin_hooks',
+            target: pluginHooksFile,
+            message: `Could not parse plugin hooks.json: ${parsed.error}`,
+          });
+        }
+      }
+    }
+    if (pluginManifest && pluginManifest.hooks && typeof pluginManifest.hooks === 'object') {
+      pluginHookSources.push({ source: `${plugin.fullKey}/.claude-plugin/plugin.json`, hooks: pluginManifest.hooks });
+    }
+
+    if (pluginHookSources.length > 0) {
+      const proposedPluginHooks = convertHooksObject(
+        pluginHookSources,
+        warnings,
+        path.join(targetPluginDir, 'hooks.proposed.json')
+      );
+      if (proposedPluginHooks) {
+        parity.hooks.discovered += 1;
+        const st = stageTextFile(
+          path.join(targetPluginDir, 'hooks.proposed.json'),
+          `${JSON.stringify(proposedPluginHooks, null, 2)}\n`,
+          'plugin_hooks',
+          `Write disabled hooks.proposed.json for ${plugin.fullKey}`
+        );
+        pluginArtifactCount += 1;
+        if (st === 'unchanged') {
+          parity.hooks.unchanged += 1;
+        } else {
+          parity.hooks.planned += 1;
+          pluginPlannedCount += 1;
+        }
+      }
+    }
+
+    if (pluginArtifactCount > 0) {
+      const st = stageTextFile(
+        path.join(targetPluginDir, 'plugin.json'),
+        `${JSON.stringify({ name: agyPluginName }, null, 2)}\n`,
+        'claude_plugin',
+        `Create isolated AGY plugin manifest for ${plugin.fullKey} (${agyPluginName})`
+      );
+      if (st !== 'unchanged' || pluginPlannedCount > 0) {
+        parity.plugins.planned += 1;
+      } else {
+        parity.plugins.unchanged += 1;
+      }
+    } else if (pluginLivePointerCount > 0) {
+      if (pluginPlannedCount > 0) {
+        parity.plugins.planned += 1;
+      } else {
+        parity.plugins.unchanged += 1;
+      }
+    } else {
+      staysBehind.push({
+        category: 'claude_plugin',
+        path: plugin.installPath,
+        name: plugin.fullKey,
+        reason: 'Plugin had no compatible skills, commands, MCP servers, or hooks to migrate.',
+      });
+    }
+  }
+
+  if (nativePluginImports.length > 0) {
+    youCheck.push({
+      category: 'native_plugin_import',
+      target: paths.pluginsDir,
+      message: `--use-native-import will stage ${nativePluginImports.length} enabled non-denied Claude plugin(s) into an isolated temp HOME/USERPROFILE, run official \`agy plugin import claude\`, enforce the self-delegation denylist, and rewrite any imported active hooks.json to disabled hooks.proposed.json ("enabled": false) before installing into ${paths.pluginsDir}.`,
+    });
+  }
+}

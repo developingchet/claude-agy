@@ -1,0 +1,267 @@
+/**
+ * Conversion of Claude Code commands, rules, agents and home memory into AGY
+ * skills, rules and subagents.
+ */
+
+import path from 'node:path';
+
+import {
+  AGENT_DROPPED_FIELDS,
+  AGENT_MODEL_MAP,
+  AGENT_TOOL_MAP,
+  AGY_RULE_MAX_BYTES,
+} from './constants.mjs';
+import {
+  extractYamlScalar,
+  extractYamlStringList,
+  findClaudeOnlyFrontmatterKeys,
+  hasCircularAgentsReference,
+  parseFrontmatter,
+} from './frontmatter.mjs';
+import { stripBom } from './fs-utils.mjs';
+
+export function convertCommandMarkdownToSkill(slug, cmdName, rawContent) {
+  const parsed = parseFrontmatter(rawContent);
+  const ignoredKeys = findClaudeOnlyFrontmatterKeys(parsed);
+  if (parsed.hasFrontmatter) {
+    for (const key of parsed.keys) {
+      const lower = key.toLowerCase();
+      if (lower !== 'name' && lower !== 'description' && !ignoredKeys.includes(lower)) {
+        ignoredKeys.push(lower);
+      }
+    }
+  }
+
+  let description = `Migrated from Claude Code command /${cmdName}.`;
+  const parsedDesc = extractYamlScalar(parsed, 'description');
+  if (parsedDesc) {
+    description = parsedDesc;
+  }
+
+  const safeDesc = JSON.stringify(description);
+  const headerLines = ['---', `name: ${slug}`, `description: ${safeDesc}`, '---'];
+  const body = parsed.hasFrontmatter ? parsed.body : stripBom(rawContent);
+  const trimmedBody = body.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/^\n+/, '');
+  const usesArguments = /\$ARGUMENTS\b|\$[1-9]\b/.test(trimmedBody);
+
+  const argNote = usesArguments
+    ? `> **Note:** Migrated from Claude Code command \`/${cmdName}\`. Interpret \`$ARGUMENTS\` / \`$1\` placeholders from the user's request context when running in Antigravity (\`agy\`).\n\n`
+    : '';
+  const bodySection = `${argNote}${trimmedBody}`;
+  const skillMd = `${headerLines.join('\n')}\n\n${bodySection}${bodySection.endsWith('\n') ? '' : '\n'}`;
+
+  return { skillMd, ignoredKeys, usesArguments };
+}
+
+export function convertRuleToAgyReference(label, targetRefPath, rawContent) {
+  const normalized = stripBom(rawContent);
+  const byteSize = Buffer.byteLength(normalized, 'utf8');
+  const parsed = parseFrontmatter(normalized);
+  const globs = extractYamlStringList(parsed, 'paths');
+  const isScoped = globs.length > 0;
+  const hasCircularRef = hasCircularAgentsReference(normalized);
+
+  const frontmatterLines = isScoped
+    ? ['---', 'trigger: glob', `globs: ${JSON.stringify(globs.join(', '))}`, '---']
+    : ['---', 'trigger: always_on', '---'];
+  const ruleMd = `${frontmatterLines.join('\n')}\n@[${label}](${targetRefPath})\n`;
+
+  return { globs, isScoped, byteSize, hasCircularRef, ruleMd };
+}
+
+export function convertCustomAgentMarkdown(slug, rawContent, sourcePath, warnings) {
+  const normalized = stripBom(rawContent);
+  const parsed = parseFrontmatter(normalized);
+
+  const agentName = extractYamlScalar(parsed, 'name') || slug;
+  const description = extractYamlScalar(parsed, 'description') || `Migrated from Claude Code custom agent ${agentName}.`;
+
+  // Map tools
+  const rawTools = extractYamlStringList(parsed, 'tools');
+  const mappedTools = [];
+  const seenTools = new Set();
+  for (const rawTool of rawTools) {
+    const mapped = Object.prototype.hasOwnProperty.call(AGENT_TOOL_MAP, rawTool)
+      ? AGENT_TOOL_MAP[rawTool]
+      : null;
+    if (mapped) {
+      if (!seenTools.has(mapped)) {
+        seenTools.add(mapped);
+        mappedTools.push(mapped);
+      }
+    } else {
+      warnings.push({
+        category: 'agent_tool',
+        target: sourcePath,
+        message: `Custom agent "${agentName}" dropped unknown/unmapped Claude tool "${rawTool}".`,
+      });
+    }
+  }
+
+  // Map model
+  const rawModel = extractYamlScalar(parsed, 'model');
+  let mappedModel = null;
+  if (rawModel) {
+    const lowerModel = rawModel.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(AGENT_MODEL_MAP, lowerModel)) {
+      mappedModel = AGENT_MODEL_MAP[lowerModel];
+    } else {
+      warnings.push({
+        category: 'agent_model',
+        target: sourcePath,
+        message: `Custom agent "${agentName}" uses unmapped custom model ID "${rawModel}"; omitting model field so AGY inherits default.`,
+      });
+    }
+  }
+
+  // Warn explicitly on every dropped Claude-only field
+  const droppedLowerMap = new Map(AGENT_DROPPED_FIELDS.map((f) => [f.toLowerCase(), f]));
+  const emittedDropped = new Set();
+  for (const key of parsed.keys) {
+    const canonical = droppedLowerMap.get(key.toLowerCase());
+    if (canonical && !emittedDropped.has(canonical)) {
+      emittedDropped.add(canonical);
+      warnings.push({
+        category: 'agent_field',
+        target: sourcePath,
+        message: `Custom agent "${agentName}" dropped unsupported Claude-only field "${canonical}" during AGY translation.`,
+      });
+    }
+  }
+
+  const headerLines = [
+    '---',
+    `name: ${agentName}`,
+    `description: ${JSON.stringify(description)}`,
+    'subagent: true',
+  ];
+  if (mappedModel) {
+    headerLines.push(`model: ${mappedModel}`);
+  }
+  if (mappedTools.length > 0) {
+    headerLines.push('tools:');
+    for (const t of mappedTools) {
+      headerLines.push(`  - ${t}`);
+    }
+  }
+  headerLines.push('---');
+
+  const body = parsed.hasFrontmatter ? parsed.body : normalized;
+  const trimmedBody = body.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/^\n+/, '');
+  const agentMd = `${headerLines.join('\n')}\n\n${trimmedBody}${trimmedBody.endsWith('\n') ? '' : '\n'}`;
+
+  return { agentName, agentMd, mappedTools, mappedModel };
+}
+
+export function encodeClaudeProjectPath(dirPath) {
+  const resolved = path.resolve(dirPath);
+  const trimmed = resolved.length > 1 ? resolved.replace(/[\\/]+$/, '') : resolved;
+  return trimmed.replace(/[/\\_.:]/g, '-');
+}
+
+function splitLongLineByUtf8Bytes(line, maxBytes) {
+  const pieces = [];
+  let current = '';
+  let currentBytes = 0;
+  for (const ch of line) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (currentBytes + chBytes > maxBytes && current.length > 0) {
+      pieces.push(current);
+      current = ch;
+      currentBytes = chBytes;
+    } else {
+      current += ch;
+      currentBytes += chBytes;
+    }
+  }
+  if (current.length > 0) pieces.push(current);
+  return pieces;
+}
+
+export function chunkUserMemoryMarkdown(slug, sourceFilename, rawContent) {
+  const normalized = stripBom(rawContent).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const trimmed = normalized.replace(/^\n+/, '');
+  const bodyWithTrailingNewline = trimmed.endsWith('\n') ? trimmed : `${trimmed}\n`;
+  const singleHeader = [
+    '---',
+    'trigger: always_on',
+    '---',
+    '<!-- generated by claude-agy migrate -->',
+    '',
+  ].join('\n');
+
+  const singleFull = `${singleHeader}${bodyWithTrailingNewline}`;
+  const totalBytes = Buffer.byteLength(normalized, 'utf8');
+  if (Buffer.byteLength(singleFull, 'utf8') <= AGY_RULE_MAX_BYTES) {
+    return {
+      files: [{ filename: `claude-memory-${slug}.md`, content: singleFull }],
+      chunked: false,
+      totalBytes,
+    };
+  }
+
+  // Reserve space for multi-part header (generous allowance for part count digits)
+  const makePartHeader = (partNum, totalParts) =>
+    [
+      '---',
+      'trigger: always_on',
+      '---',
+      '<!-- generated by claude-agy migrate -->',
+      `<!-- source: ${sourceFilename} (part ${partNum}/${totalParts}) -->`,
+      '',
+    ].join('\n');
+
+  const reserveHeaderBytes = Buffer.byteLength(makePartHeader(9999, 9999), 'utf8');
+  const maxBodyBytes = Math.max(1024, AGY_RULE_MAX_BYTES - reserveHeaderBytes);
+
+  const lines = bodyWithTrailingNewline.split('\n');
+  if (lines.length > 0 && lines[lines.length - 1] === '') {
+    lines.pop();
+  }
+
+  const rawChunks = [];
+  let currentLines = [];
+  let currentBytes = 0;
+
+  for (const line of lines) {
+    const lineWithNl = `${line}\n`;
+    const lineBytes = Buffer.byteLength(lineWithNl, 'utf8');
+
+    if (lineBytes > maxBodyBytes) {
+      if (currentLines.length > 0) {
+        rawChunks.push(`${currentLines.join('\n')}\n`);
+        currentLines = [];
+        currentBytes = 0;
+      }
+      const subPieces = splitLongLineByUtf8Bytes(line, maxBodyBytes - 1);
+      for (const piece of subPieces) {
+        rawChunks.push(`${piece}\n`);
+      }
+      continue;
+    }
+
+    if (currentBytes + lineBytes > maxBodyBytes && currentLines.length > 0) {
+      rawChunks.push(`${currentLines.join('\n')}\n`);
+      currentLines = [line];
+      currentBytes = lineBytes;
+    } else {
+      currentLines.push(line);
+      currentBytes += lineBytes;
+    }
+  }
+
+  if (currentLines.length > 0) {
+    rawChunks.push(`${currentLines.join('\n')}\n`);
+  }
+
+  const totalParts = rawChunks.length;
+  const files = rawChunks.map((chunkBody, idx) => {
+    const partNum = idx + 1;
+    return {
+      filename: `claude-memory-${slug}-part-${partNum}.md`,
+      content: `${makePartHeader(partNum, totalParts)}${chunkBody}`,
+    };
+  });
+
+  return { files, chunked: true, totalBytes };
+}

@@ -4,21 +4,29 @@ Repository-scoped engineering guide for coding agents and contributors working o
 
 ## Repository Layout
 
-- `package.json` & `.gitattributes` — npm shortcut scripts (`check`, `test`) with no dependencies, and LF normalization for every text file.
+- `package.json` & `.gitattributes` — npm shortcut scripts (`check`, `test`, `typecheck`, `contract`, `mutate`) with no dependencies, and LF normalization for every text file.
 - `demos/` — six 23-second narrated demos (`worker-fix.gif`, `review-to-fix.gif`, `cancellation.gif`, `budget-guard.gif`, `migration.gif`, `first-five-minutes.gif`), their storyboards and fixtures; `live-review.md`, `live-review.gif` and `live-review.cast` keep the raw native review and document live coverage.
 - `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` & `.claude-plugin/icon.png` — Claude Code plugin manifest (`name`, `displayName`, `version`, `repository`, `homepage`, `network.hosts`, `icon`, `types`, `userConfig`), marketplace entry, and plugin icon.
 - `types/index.d.ts` — TypeScript module augmentation declaring the `PluginState['agy']['runs']` schema for `claude plugin validate --strict`.
 - `hooks/hooks.json` & `hooks/register.mjs` — Zero-Haiku Claude Code Mod registering dynamic `agy:general`, `agy:worker`, `agy:reviewer`, and `agy:researcher` subagents, instant slash commands (`/agy-status`, `/agy-pane`, `/agy-doctor`, `/agy-models`, `/agy-quota`, `/agy-runs`, `/agy-agents`, `/agy-conversations`), and a live `AGY run` pane.
-- `scripts/agy.mjs` — Fail-closed wrapper around the official Antigravity CLI (`agy`) supporting `run`, `models`, `agents`, `conversations`, `quota`, `runs`, `doctor`, `kill-pid`, and `kill-pids`.
-- `scripts/lib/` — Pure Node.js helper modules (`acp.mjs`, `journal.mjs`, `models.mjs`, `permissions.mjs`, `review.mjs`, `schema-validate.mjs`, `util.mjs`).
-- `scripts/migrate.mjs` — Standalone, dry-run-first, reversible migration utility from Claude Code assets to Antigravity (`agy`). Kept decoupled from `scripts/agy.mjs`.
+- `scripts/agy.mjs` — Fail-closed wrapper around the official Antigravity CLI (`agy`) supporting `run`, `models`, `agents`, `conversations`, `quota`, `runs`, `doctor`, `kill-pid`, and `kill-pids`. It parses global flags, dispatches subcommands, and re-exports the wrapper API the tests import.
+- `scripts/lib/` — Pure Node.js helper modules (`acp.mjs`, `journal.mjs`, `models.mjs`, `permissions.mjs`, `review.mjs`, `schema-validate.mjs`, `util.mjs`) and the wrapper's modules:
+  - `cli.mjs` (exit codes, `CliError`, JSON output), `host-env.mjs` (WSL detection, scrubbed environment, path validation), `binary.mjs` (binary resolution, version and Auto support, capability probes), `plugin-config.mjs` (option validators, `userConfig` and settings layering);
+  - `run-args.mjs`, `run-preflight.mjs`, `turn.mjs` (stream-json turn and prompt gate), `progress.mjs`, `classify.mjs`, `run-output.mjs`, `envelope.mjs`, `git-snapshot.mjs` and `cmd-run.mjs` for `run`;
+  - `cmd-models.mjs` (`models`, `quota`), `cmd-agents.mjs` (`agents`, `conversations`), `cmd-runs.mjs`, `doctor.mjs`, `process-tree.mjs` (process-tree kill, PID verification) and `cmd-kill.mjs` (`kill-pid`, `kill-pids`).
+- `scripts/migrate.mjs` — Standalone, dry-run-first, reversible migration utility from Claude Code assets to Antigravity (`agy`): the CLI entry, re-exporting the migration API the tests import. Kept decoupled from `scripts/agy.mjs` and its modules; its implementation lives in `scripts/lib/migrate/`:
+  - `cli-args.mjs` (flags, `--only` groups), `constants.mjs` (denylist, field maps, sibling script paths), `fs-utils.mjs` (atomic writes, hashing, canonical JSON, `plan_id`), `path-guard.mjs` (containment, UNC/device path refusal, runtime paths);
+  - `frontmatter.mjs`, `asset-convert.mjs` (commands, rules, agents, memory chunking), `mcp-transform.mjs`, `hooks.mjs` (disabled `hooks.proposed.json`), `permission-patterns.mjs` and `permission-rules.mjs` (permission translation and its widening guards), `plugin-discovery.mjs`;
+  - `build-plan.mjs` runs the planning steps over `plan-context.mjs`: `plan-user-assets.mjs`, `plan-projects.mjs`, `plan-mcp.mjs`, `plan-plugins.mjs`, `plan-permissions.mjs`, `plan-local-state.mjs`, `plan-parity.mjs`, then `only-filter.mjs` and `plan-finalize.mjs` (ordering and `plan_id`);
+  - `apply.mjs`, `manifest.mjs` (manifest and backups), `native-import.mjs` with `agy-binary.mjs`, `uninstall-plan.mjs`, `uninstall-apply.mjs`, `status.mjs`, `restore.mjs`, `output.mjs` and `run.mjs` (the CLI dispatcher).
 - `scripts/mcp-hidden.mjs` — Windows launcher that starts a migrated stdio MCP server without a console window; `migrate.mjs` copies it into `claude-user/` and points each user-scoped stdio server at it.
 - `scripts/validate-manifest.mjs` — Offline structural validation of `plugin.json`, `hooks/hooks.json`, skill frontmatter, and relative `references/` links. It is a fast offline subset, not a replacement for `claude plugin validate --strict`.
 - `scripts/check-syntax.mjs` — Discovers every `**/*.mjs` under the plugin root and runs `node --check` once per file; the CLI only parses the first filename otherwise.
 - `scripts/check-docs.mjs` — Offline documentation check: required community files, relative Markdown links, issue-form structure, and version agreement between `plugin.json` and `package.json`.
+- `scripts/typecheck.mjs` with `jsconfig.json` (scripts, Node types) and `hooks/jsconfig.json` (hooks module, engine types) — checkJs with a pinned TypeScript; `scripts/mutate.mjs` with `scripts/mutate-operators.mjs` — dependency-free mutation testing on a temporary copy of the repository.
 - `skills/delegate/` — `/agy:delegate` skill (`SKILL.md` + `references/cli-and-docs.md`).
 - `skills/migrate/` — `/agy:migrate` skill (`SKILL.md` + `references/mappings.md`).
-- `tests/` — Offline test suite (`agy.test.mjs`, `migrate.test.mjs`, `mod.test.mjs`, `fake-agy.mjs`) and opt-in live drift suite (`live-drift.test.mjs`).
+- `tests/` — Offline test suite (`agy-*.test.mjs` by wrapper feature with shared helpers in `helpers/agy-harness.mjs`, `migrate-*.test.mjs` by migration feature with shared fixtures in `helpers/migrate-fixtures.mjs`, `mod.test.mjs`, `fake-agy.mjs`), the engine API contract test (`contract.test.mjs` with `contract-types.mjs`), `claude plugin test` files (`plugin/*.test.ts`) and opt-in live drift suite (`live-drift.test.mjs`).
 
 ## Offline Verification Commands
 
@@ -28,7 +36,7 @@ Run syntax checks and the full offline test suite without requiring live `agy` c
 node scripts/check-syntax.mjs
 node scripts/validate-manifest.mjs
 node scripts/check-docs.mjs
-node --test --test-concurrency=1 tests/agy.test.mjs tests/migrate.test.mjs tests/mod.test.mjs
+node --test --test-concurrency=1 tests/agy-*.test.mjs tests/migrate-*.test.mjs tests/policy*.test.mjs tests/mod.test.mjs
 ```
 
 `--test-concurrency=1` keeps the Windows process-tree tests deterministic; they share the host with the CLI suites otherwise.
@@ -36,6 +44,17 @@ node --test --test-concurrency=1 tests/agy.test.mjs tests/migrate.test.mjs tests
 The tests set `CLAUDE_AGY_TEST_ISOLATED=1` so the wrapper never reads the host's real Claude or Antigravity settings. `AGY_BIN` only selects the binary under test and must not change settings, cache, or audit behaviour.
 
 `claude plugin validate --strict .` is the authoritative manifest check when the Claude Code CLI is available; `scripts/validate-manifest.mjs` and `scripts/check-docs.mjs` cover common structural and documentation failures offline, but not the validator's mod-code rules.
+
+Further checks, none of which adds a `package.json` dependency:
+
+```bash
+npm run typecheck    # checkJs with pinned TypeScript; fails only on paths listed in REQUIRED_CLEAN in scripts/typecheck.mjs
+npm run contract     # hooks/register.mjs against the engine API types (skips the comparison when no types are on disk)
+claude plugin test . # tests/plugin/*.test.ts through the engine's test kit
+npm run mutate -- --file scripts/lib/permissions.mjs --test "node --test --test-concurrency=1 tests/agy-permissions.test.mjs" --max 20
+```
+
+`scripts/typecheck.mjs` installs `typescript` and `@types/node` at pinned versions into `node_modules/.cache/`. The engine writes its types to `.claude-plugin/types/` (gitignored) when it loads the plugin; `CLAUDE_CODE_TYPES` points the contract test and the hooks typecheck at another copy. `scripts/mutate.mjs` mutates a temporary copy of the repository, never the working tree; CI runs it only on manual `workflow_dispatch`.
 
 Live drift checks against a real authenticated `agy` binary are strictly opt-in in `tests/live-drift.test.mjs` (`AGY_LIVE=1` for zero-quota probes, `AGY_LIVE=1 AGY_LIVE_TURNS=1` for three single-turn checks that spend quota) and must never run in CI.
 
@@ -75,7 +94,7 @@ Both skills follow <https://agentskills.io/specification> with one Claude Code e
 
 ## PR Checklist
 
-- [ ] Syntax checks and offline `node --test --test-concurrency=1 tests/agy.test.mjs tests/migrate.test.mjs tests/mod.test.mjs` pass.
+- [ ] Syntax checks and offline `node --test --test-concurrency=1 tests/agy-*.test.mjs tests/migrate-*.test.mjs tests/policy*.test.mjs tests/mod.test.mjs` pass.
 - [ ] Changes tested or verified against Linux/WSL/Windows path and process-handling rules.
 - [ ] Security invariants preserved (no permission bypasses, no credential reads, fail-closed Auto).
 - [ ] `README.md`, `SKILL.md`, and `references/` updated for any user-visible flag, exit code, or config change.

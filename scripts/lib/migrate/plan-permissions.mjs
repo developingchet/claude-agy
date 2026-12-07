@@ -1,0 +1,325 @@
+/**
+ * Plans user hooks (disabled hooks.proposed.json) and permission translation:
+ * review-only documents by default, settings merges with --apply-permissions.
+ */
+
+import path from 'node:path';
+
+import { isRegularFile, pathExists, readJsonSafe, safeRealpath } from './fs-utils.mjs';
+import { convertHooksObject } from './hooks.mjs';
+import { resolveContainedRealpath } from './path-guard.mjs';
+import {
+  buildPermissionsNotesMarkdown,
+  translateClaudePermissionRule,
+} from './permission-rules.mjs';
+
+/**
+ * Hooks (~/.claude/settings.json + ~/.claude/settings.local.json)
+ */
+export function planUserHooks(ctx) {
+  const { claudeUserPluginDir, flags, loadedSettings, parity, stageTextFile, warnings } = ctx;
+  const userHookSources = [];
+  for (const sf of loadedSettings) {
+    if (sf.data.hooks && typeof sf.data.hooks === 'object') {
+      userHookSources.push({ source: sf.label, hooks: sf.data.hooks });
+    }
+  }
+
+  if (userHookSources.length > 0) {
+    const proposedUserHooks = convertHooksObject(
+      userHookSources,
+      warnings,
+      path.join(claudeUserPluginDir, 'hooks.proposed.json')
+    );
+    if (proposedUserHooks) {
+      parity.hooks.discovered += 1;
+      flags.needsClaudeUserPlugin = true;
+      const st = stageTextFile(
+        path.join(claudeUserPluginDir, 'hooks.proposed.json'),
+        `${JSON.stringify(proposedUserHooks, null, 2)}\n`,
+        'user_hooks',
+        'Write disabled hooks.proposed.json merged from settings.json and settings.local.json'
+      );
+      if (st === 'unchanged') parity.hooks.unchanged += 1;
+      else parity.hooks.planned += 1;
+    }
+  }
+}
+
+/**
+ * Permissions (allow, ask, deny -> proposed-permissions.json, MIGRATION_NOTES.md,
+ *    and optional safe merge into ~/.gemini/antigravity-cli/settings.json)
+ */
+export function planPermissions(ctx) {
+  const { applyPermissions, claudeUserPluginDir, flags, loadedSettings, options, parity, paths,
+    permissionMerges, resolvedRepos, stageTextFile, unchangedItems, warnings, youCheck } = ctx;
+  const permSources = [...loadedSettings];
+  if (options.includeRepos) {
+    for (const repoRoot of resolvedRepos) {
+      const repoRootReal = safeRealpath(repoRoot);
+      for (const relName of ['settings.json', 'settings.local.json']) {
+        const repoSettingsPath = path.join(repoRoot, '.claude', relName);
+        if (!pathExists(repoSettingsPath)) continue;
+        const settingsReal = resolveContainedRealpath(repoRootReal, repoSettingsPath);
+        if (!settingsReal) {
+          warnings.push({
+            category: 'settings_symlink',
+            target: repoSettingsPath,
+            message: `Skipped external/escaping symlink for ${repoSettingsPath} pointing outside repository root.`,
+          });
+          continue;
+        }
+        if (!isRegularFile(settingsReal)) continue;
+        const parsed = readJsonSafe(settingsReal);
+        if (parsed.ok && parsed.data && typeof parsed.data === 'object') {
+          permSources.push({ path: settingsReal, label: repoSettingsPath, scope: 'project', data: parsed.data });
+        } else if (!parsed.ok) {
+          warnings.push({
+            category: 'settings',
+            target: repoSettingsPath,
+            message: `Failed to parse ${repoSettingsPath}: ${parsed.error}`,
+          });
+        }
+      }
+    }
+  }
+
+  const allowSet = new Set();
+  const askSet = new Set();
+  const denySet = new Set();
+  // Rule origin is kept so a project-scoped allow rule is never promoted into
+  // the user-wide AGY settings file.
+  const permissionScopes = new Map();
+  const permissionBaseDirs = new Map();
+  for (const sf of permSources) {
+    const perms = sf.data.permissions;
+    if (!perms || typeof perms !== 'object') continue;
+    const baseDir = path.dirname(sf.path);
+    const scope = sf.scope === 'project' ? 'project' : 'user';
+    const noteRule = (r, bucket) => {
+      if (typeof r !== 'string' || !r.trim()) return;
+      // Keyed by bucket too: the same rule text in another repo's deny list
+      // must not resolve paths for this repo's allow list.
+      const key = `${bucket}\0${r.trim()}`;
+      const bases = permissionBaseDirs.get(key) || [];
+      // The same rule text can come from several settings files; a relative
+      // path resolves against each of them, so keep every base directory.
+      if (!bases.some((b) => b.dir === baseDir && b.scope === scope)) {
+        bases.push({ dir: baseDir, scope });
+      }
+      permissionBaseDirs.set(key, bases);
+      const scopes = permissionScopes.get(key) || new Set();
+      scopes.add(scope);
+      permissionScopes.set(key, scopes);
+    };
+    if (Array.isArray(perms.allow)) {
+      for (const r of perms.allow) {
+        if (typeof r === 'string' && r.trim()) { allowSet.add(r.trim()); noteRule(r, 'allow'); }
+      }
+    }
+    if (Array.isArray(perms.ask)) {
+      for (const r of perms.ask) {
+        if (typeof r === 'string' && r.trim()) { askSet.add(r.trim()); noteRule(r, 'ask'); }
+      }
+    }
+    if (Array.isArray(perms.deny)) {
+      for (const r of perms.deny) {
+        if (typeof r === 'string' && r.trim()) { denySet.add(r.trim()); noteRule(r, 'deny'); }
+      }
+    }
+  }
+
+  const allowRules = [...allowSet];
+  const askRules = [...askSet];
+  const denyRules = [...denySet];
+  parity.permissions.discovered = allowRules.length + askRules.length + denyRules.length;
+
+  if (parity.permissions.discovered > 0) {
+    const translatedAllow = [];
+    const translatedAsk = [];
+    const translatedDeny = [];
+    const seenTranslated = { allow: new Set(), ask: new Set(), deny: new Set() };
+    const unconvertible = [];
+
+    const translateBucket = (rawList, bucketKey, outArr, opts = {}) => {
+      const onlyScopes = opts.onlyScopes || null;
+      const quiet = opts.quiet === true;
+      const seen = opts.seen || seenTranslated[bucketKey];
+      for (const rawRule of rawList) {
+        if (onlyScopes) {
+          const scopes = permissionScopes.get(`${bucketKey}\0${rawRule}`);
+          if (!scopes || ![...scopes].some((s) => onlyScopes.has(s))) continue;
+        }
+        const allBases = permissionBaseDirs.get(`${bucketKey}\0${rawRule}`) || [{ dir: null, scope: 'user' }];
+        const bases = onlyScopes ? allBases.filter((b) => onlyScopes.has(b.scope)) : allBases;
+        let translatedAny = false;
+        let lastFailure = null;
+        for (const base of bases) {
+          const tr = translateClaudePermissionRule(rawRule, bucketKey, base.dir);
+          if (tr.ok) {
+            translatedAny = true;
+            if (!seen.has(tr.rule)) {
+              seen.add(tr.rule);
+              outArr.push(tr.rule);
+            }
+          } else {
+            lastFailure = tr;
+          }
+        }
+        if (translatedAny) continue;
+        if (quiet) continue;
+        const tr = lastFailure;
+        unconvertible.push({ bucket: bucketKey, rule: rawRule, reason: tr?.reason });
+        warnings.push({
+          category: tr?.blocked_wildcard ? 'permissions_broad_wildcard' : 'permissions_unconvertible',
+          target: paths.geminiCliSettingsPath,
+          message: tr?.blocked_wildcard
+            ? `Refused overly broad allow permission "${rawRule}": ${tr.reason}`
+            : `Could not convert Claude permissions.${bucketKey} rule "${rawRule}": ${tr?.reason}`,
+        });
+      }
+    };
+
+    translateBucket(allowRules, 'allow', translatedAllow);
+    translateBucket(askRules, 'ask', translatedAsk);
+    translateBucket(denyRules, 'deny', translatedDeny);
+
+    // Only user-scoped allow rules may be staged into the user-wide AGY
+    // settings file; a rule found only in a repository's settings stays a
+    // review item for that repository.
+    const translatedAllowUser = [];
+    translateBucket(allowRules, 'allow', translatedAllowUser, {
+      onlyScopes: new Set(['user']),
+      quiet: true,
+      seen: new Set(),
+    });
+    const translatedAllowUserSet = new Set(translatedAllowUser);
+    const translatedAllowProjectOnly = translatedAllow.filter((r) => !translatedAllowUserSet.has(r));
+
+    const proposedPermissions = {
+      allow: translatedAllow,
+      ask: translatedAsk,
+      deny: translatedDeny,
+      project_allow_review_only: translatedAllowProjectOnly,
+      unconvertible,
+    };
+
+    flags.needsClaudeUserPlugin = true;
+    const proposedPermsPath = path.join(claudeUserPluginDir, 'proposed-permissions.json');
+    const stProposed = stageTextFile(
+      proposedPermsPath,
+      `${JSON.stringify(proposedPermissions, null, 2)}\n`,
+      'permissions_proposed',
+      `Write translated proposed-permissions.json (${translatedAllow.length} allow, ${translatedAsk.length} ask, ${translatedDeny.length} deny, ${unconvertible.length} unconvertible)`
+    );
+
+    const notesPath = path.join(claudeUserPluginDir, 'MIGRATION_NOTES.md');
+    const notesContent = buildPermissionsNotesMarkdown(
+      { allow: allowRules, ask: askRules, deny: denyRules },
+      proposedPermissions,
+      applyPermissions,
+      permissionBaseDirs
+    );
+    const stNotes = stageTextFile(
+      notesPath,
+      notesContent,
+      'permissions_notes',
+      `Write human-reviewable MIGRATION_NOTES.md (${allowRules.length} allow, ${askRules.length} ask, ${denyRules.length} deny rules; apply_permissions=${applyPermissions})`
+    );
+
+    if (stProposed === 'unchanged' && stNotes === 'unchanged') {
+      parity.permissions.unchanged += 1;
+    } else {
+      parity.permissions.planned += 1;
+    }
+
+    if (applyPermissions === 'off') {
+      youCheck.push({
+        category: 'permissions',
+        target: notesPath,
+        message: `Discovered ${allowRules.length} allow, ${askRules.length} ask, and ${denyRules.length} deny permission rule(s). Review-only default (--apply-permissions off): wrote proposed-permissions.json and MIGRATION_NOTES.md without modifying settings.json. Pass --apply-permissions deny-ask (safe tightening-only) or --apply-permissions all (with widening review), or enable live zero-sync via userConfig.sync_claude_permissions ("deny-ask" or "all").`,
+      });
+    } else {
+      const settingsFile = path.resolve(paths.geminiCliSettingsPath);
+      const settingsExists = isRegularFile(settingsFile);
+      let existingSettings = {};
+      let canMergeSettings = true;
+
+      if (settingsExists) {
+        const parsedSettings = readJsonSafe(settingsFile, { allowEmptyObject: true });
+        if (parsedSettings.ok && parsedSettings.data && typeof parsedSettings.data === 'object' && !Array.isArray(parsedSettings.data)) {
+          existingSettings = parsedSettings.data;
+        } else {
+          canMergeSettings = false;
+          warnings.push({
+            category: 'agy_settings',
+            target: settingsFile,
+            message: `Existing AGY settings.json could not be parsed (${parsedSettings.error || 'not an object'}); skipping --apply-permissions=${applyPermissions} merge to avoid overwriting malformed JSON.`,
+          });
+        }
+      }
+
+      if (canMergeSettings) {
+        const existingPerms =
+          existingSettings.permissions && typeof existingSettings.permissions === 'object'
+            ? existingSettings.permissions
+            : {};
+        const existingAllowSet = new Set(Array.isArray(existingPerms.allow) ? existingPerms.allow : []);
+        const existingAskSet = new Set(Array.isArray(existingPerms.ask) ? existingPerms.ask : []);
+        const existingDenySet = new Set(Array.isArray(existingPerms.deny) ? existingPerms.deny : []);
+
+        const deltaAllow =
+          applyPermissions === 'all' ? translatedAllowUser.filter((r) => !existingAllowSet.has(r)) : [];
+        const deltaAsk = translatedAsk.filter((r) => !existingAskSet.has(r));
+        const deltaDeny = translatedDeny.filter((r) => !existingDenySet.has(r));
+
+        if (translatedAllowProjectOnly.length > 0) {
+          warnings.push({
+            category: 'permissions_project_allow',
+            target: settingsFile,
+            message: `${translatedAllowProjectOnly.length} allow rule(s) came only from repository settings and are not staged into the user-wide ${settingsFile}; review them in proposed-permissions.json (project_allow_review_only) and apply per repository.`,
+          });
+        }
+
+        if (applyPermissions === 'all' && translatedAllow.length > 0) {
+          warnings.push({
+            category: 'permissions_widening',
+            target: settingsFile,
+            message: `WIDENING WARNING (--apply-permissions all): staging ${deltaAllow.length} scoped allow rule(s) into ${settingsFile} in addition to ask/deny. Review every rule carefully before confirming --plan-id.`,
+          });
+          youCheck.push({
+            category: 'permissions_widening',
+            target: settingsFile,
+            message: `Confirm before --apply: --apply-permissions all will add ${deltaAllow.length} scoped allow, ${deltaAsk.length} ask, and ${deltaDeny.length} deny rule(s) to ${settingsFile} (overly broad wildcards were blocked).`,
+          });
+        }
+
+        const totalDelta = deltaAllow.length + deltaAsk.length + deltaDeny.length;
+        if (totalDelta > 0) {
+          permissionMerges.push({
+            path: settingsFile,
+            mode: applyPermissions,
+            allow: deltaAllow,
+            ask: deltaAsk,
+            deny: deltaDeny,
+            create_if_missing: !settingsExists,
+            category: 'permissions_merge',
+            detail:
+              applyPermissions === 'deny-ask'
+                ? `Merge tightening-only permissions (${deltaAsk.length} ask, ${deltaDeny.length} deny) into ${settingsFile}`
+                : `Merge scoped permissions (${deltaAllow.length} allow, ${deltaAsk.length} ask, ${deltaDeny.length} deny) into ${settingsFile}`,
+          });
+          parity.permissions.applied_rules = totalDelta;
+          parity.permissions.planned += totalDelta;
+        } else {
+          unchangedItems.push({
+            category: 'permissions_merge',
+            target: settingsFile,
+            detail: `All translated ${applyPermissions} permission rule(s) are already present in ${settingsFile}`,
+          });
+          parity.permissions.unchanged += 1;
+        }
+      }
+    }
+  }
+}
