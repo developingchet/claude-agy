@@ -2,11 +2,14 @@ import fs from 'node:fs';
 import { fail } from './cli.mjs';
 import { validateFilePath } from './host-env.mjs';
 import {
+  AUTO_ROUTE_LEVELS,
   EFFORT_LEVELS,
+  ENFORCEMENT_LEVELS,
   MAX_TIMEOUT_SECONDS,
   SYNC_PERMISSIONS_LEVELS,
   TRANSPORT_LEVELS,
   normalizeTimeout,
+  validateAnswerTimeout,
   validateEnumOption,
   validateNonFlagString,
   validateNonNegInt,
@@ -42,6 +45,7 @@ export function parseRunArgs(argv) {
     timeout: null, stallTimeout: 900, jsonSchema: null, outputFile: null,
     allowSlashCommands: false, disableSlashCommands: false, noGitDiff: false,
     pretty: false,
+    enforce: 'agy', autoRoute: 'flag', answerDir: null, answerTimeout: 120, allowUnsandboxed: false,
     explicit: {
       model: false,
       effort: false,
@@ -53,6 +57,9 @@ export function parseRunArgs(argv) {
       digestWarnChars: false,
       redact: false,
       noJournal: false,
+      enforce: false,
+      autoRoute: false,
+      answerTimeout: false,
     },
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -179,6 +186,29 @@ export function parseRunArgs(argv) {
         opts.explicit.stallTimeout = true;
         break;
       }
+      case '--enforce': {
+        opts.enforce = validateEnumOption(nextVal(), '--enforce', ENFORCEMENT_LEVELS, {
+          lowerCase: true,
+          hint: 'Hint: Expected "agy" or "client".',
+        });
+        opts.explicit.enforce = true;
+        break;
+      }
+      case '--auto-route': {
+        opts.autoRoute = validateEnumOption(nextVal(), '--auto-route', AUTO_ROUTE_LEVELS, {
+          lowerCase: true,
+          hint: 'Hint: Expected "flag" or "settings".',
+        });
+        opts.explicit.autoRoute = true;
+        break;
+      }
+      case '--answer-dir': opts.answerDir = nextVal(); break;
+      case '--allow-unsandboxed': opts.allowUnsandboxed = true; break;
+      case '--answer-timeout': {
+        opts.answerTimeout = validateAnswerTimeout(nextVal(), '--answer-timeout');
+        opts.explicit.answerTimeout = true;
+        break;
+      }
       case '--json-schema': opts.jsonSchema = nextVal(); break;
       case '--output-file': opts.outputFile = nextVal(); break;
       case '--allow-slash-commands': noVal(); opts.allowSlashCommands = true; break;
@@ -208,6 +238,7 @@ export function parseRunArgs(argv) {
   if (opts.outputFile !== null) validateFilePath(opts.outputFile, '--output-file');
   if (opts.progressFile !== null) validateFilePath(opts.progressFile, '--progress');
   if (opts.cancelFile !== null) validateFilePath(opts.cancelFile, '--cancel-file');
+  if (opts.answerDir !== null) validateFilePath(opts.answerDir, '--answer-dir');
   return opts;
 }
 
@@ -231,7 +262,11 @@ export function buildAgyArgs(opts, absCwd, absAddDirs, validatedSchema, syncedPe
       : (opts.allowUrl ? READ_ONLY_URL_SETTINGS : READ_ONLY_SETTINGS);
     args.push('--mode', 'plan', '--settings', settingsStr);
   } else {
-    args.push('--mode', 'auto');
+    // The settings route asks for Auto through agentMode inside --settings,
+    // the documented way around a false --mode auto fallback warning.
+    const settingsRoute = opts.autoRoute === 'settings';
+    if (!settingsRoute) args.push('--mode', 'auto');
+    const settingsObj = settingsRoute ? { agentMode: 'auto' } : {};
     if (syncedPerms) {
       const permObj = {};
       if (Array.isArray(syncedPerms.allow) && syncedPerms.allow.length > 0) {
@@ -243,10 +278,9 @@ export function buildAgyArgs(opts, absCwd, absAddDirs, validatedSchema, syncedPe
       if (Array.isArray(syncedPerms.deny) && syncedPerms.deny.length > 0) {
         permObj.deny = [...new Set(syncedPerms.deny)];
       }
-      if (Object.keys(permObj).length > 0) {
-        args.push('--settings', JSON.stringify({ permissions: permObj }));
-      }
+      if (Object.keys(permObj).length > 0) settingsObj.permissions = permObj;
     }
+    if (Object.keys(settingsObj).length > 0) args.push('--settings', JSON.stringify(settingsObj));
   }
   if (!opts.allowSlashCommands) args.push('--disable-slash-commands');
   const seen = new Set();

@@ -7,6 +7,13 @@ import { appendRunEntry, atomicWriteFile, updateRunEntry } from './journal.mjs';
 import { extractAvailableModels } from './models.mjs';
 import { redactSecrets, wrapWithNonce } from './review.mjs';
 
+// Mode a run is recorded under: read-only, client (AGY's default mode with
+// every permission request decided client-side), or auto.
+export function runModeLabel(opts) {
+  if (opts.readOnly) return 'read-only';
+  return opts.enforce === 'client' ? 'client' : 'auto';
+}
+
 // Journal writer for one run. The entry is created once the conversation id is
 // known and completed with the final status; journal failures never fail the run.
 export function createRunJournal(journalCacheDir, runId, absCwd, opts) {
@@ -19,7 +26,7 @@ export function createRunJournal(journalCacheDir, runId, absCwd, opts) {
         run_id: runId,
         conversation_id: cid,
         cwd: absCwd,
-        mode: opts.readOnly ? 'read-only' : 'auto',
+        mode: runModeLabel(opts),
         transport: opts.transport,
         model: opts.model,
         status: 'RUNNING',
@@ -147,6 +154,18 @@ function buildProvenance(ctx) {
     model: finalModel,
     ...(opts.agent ? { agent: opts.agent } : {}),
     ...(opts.transport !== 'acp' && !opts.readOnly ? { init_mode: run.initMode ?? null } : {}),
+    ...(opts.transport !== 'acp' && !opts.readOnly
+      ? {
+        auto_route: opts.autoRoute === 'settings' ? 'settings' : 'flag',
+        // The stream's init reports permission_mode "request-review" whichever
+        // route is used, so the applied mode cannot be shown from the stream.
+        ...(opts.autoRoute === 'settings' ? { auto_mode_proof: 'unverified' } : {}),
+      }
+      : {}),
+    enforcement: opts.enforce === 'client' ? 'client' : 'agy',
+    ...(run.clientPolicy
+      ? { client_policy: { ...run.clientPolicy.provenance, terminal_sandbox: run.terminalSandbox ?? 'unverified' } }
+      : {}),
     ...(resumedFrom ? { resumed_from: resumedFrom } : {}),
     ...(diffSummary ? { diff_summary: diffSummary } : {}),
     ...(syncedPerms
@@ -192,6 +211,18 @@ export function buildRunEnvelope(ctx) {
 
   if (output.schemaErrors) {
     envelope.schema_errors = output.schemaErrors;
+  }
+  if (run.clientPolicy) {
+    const stats = { count: 0, kinds: new Set() };
+    const mask = (value) => (opts.redact ? redactValueDeep(value, stats) : value);
+    envelope.policy_violations = mask(run.clientPolicy.violations);
+    envelope.policy_decisions = mask(run.clientPolicy.decisions);
+    const unreverted = run.clientPolicy.violations.filter((v) => !v.reverted);
+    if (unreverted.length > 0) {
+      envelope.warnings.push(mask(
+        `NOT REVERTED: ${unreverted.length} change(s) refused by the client policy remain in place (${unreverted.map((v) => v.path ?? v.command).join(', ')}); inspect them before continuing.`,
+      ));
+    }
   }
   if (output.authUrl) {
     envelope.auth_url = output.authUrl;

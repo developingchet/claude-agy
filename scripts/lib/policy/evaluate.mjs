@@ -182,7 +182,9 @@ function evaluateCommand(line, shell, set, ctx) {
     if (hit) return decide(list, [hit.source], [`${list} rule ${hit.source} matches`]);
     for (const t of targets) {
       const r = pathDecision(t.tool, t.path, set, ctx);
-      if (r.decision === list) return decide(list, r.matched, [`${t.tool === 'Edit' ? 'write' : 'read'} target ${t.path}: ${r.reasons.join('; ')}`]);
+      // pathDecision also answers ask when no rule covers the path; only a
+      // matching deny or ask rule decides here.
+      if (r.decision === list && r.matched.length) return decide(list, r.matched, [`${t.tool === 'Edit' ? 'write' : 'read'} target ${t.path}: ${r.reasons.join('; ')}`]);
     }
   }
   /** @param {string} reason */

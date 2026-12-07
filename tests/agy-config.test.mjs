@@ -4,7 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { EXIT, loadPluginUserConfig } from '../scripts/agy.mjs';
-import { loadClaudePermissions } from '../scripts/lib/permissions.mjs';
+import { loadClaudePermissions, translateClaudePermissionRule } from '../scripts/lib/permissions.mjs';
 import {
   FAKE_AGY,
   FAKE_GH_TOKEN,
@@ -334,6 +334,9 @@ test('33. userConfig loader precedence (user < project < project.local < CLAUDE_
       default_journal: false,
       default_agent: '',
       sync_claude_permissions: 'off',
+      enforcement: 'agy',
+      auto_route: 'flag',
+      permission_answer_timeout: '120',
     });
     const sourceKinds = (docRes.json?.plugin_config?.sources ?? []).map((s) => s.kind);
     assert.deepEqual(sourceKinds, ['user', 'project', 'project_local', 'env']);
@@ -470,7 +473,8 @@ test('50. project .claude settings cannot enable permission sync, switch transpo
 
     const perms = loadClaudePermissions({ cwd: projectDir, env, homeDir: fakeHome, mode: 'all' });
     assert.deepEqual(perms.allow, []);
-    assert.ok(perms.deny.includes('read_file(.env)'));
+    const envDeny = translateClaudePermissionRule('Read(.env)', { listKind: 'deny', cwd: projectDir, home: fakeHome, settingsDir: projectDir });
+    for (const rule of envDeny.translatedAll) assert.ok(perms.deny.includes(rule), rule);
     assert.ok(perms.warnings.some((w) => /Ignored 1 permissions\.allow rule\(s\) from project settings/.test(w)));
 
     const promptPath = writePromptFile(dir, 'Project settings must not widen.');

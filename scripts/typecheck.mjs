@@ -23,11 +23,17 @@ import { findEngineTypes } from '../tests/contract-types.mjs';
 const TYPESCRIPT_VERSION = '7.0.2';
 const TYPES_NODE_VERSION = '22.20.7';
 const REQUIRED_CLEAN = [
+  'scripts/lib/acp-policy.mjs',
+  'scripts/lib/client-enforcement.mjs',
+  'scripts/lib/client-rules.mjs',
+  'scripts/lib/permission-answers.mjs',
+  'scripts/lib/permissions.mjs',
   'scripts/lib/policy/',
   'scripts/mcp-hidden.mjs',
   'scripts/mutate.mjs',
   'scripts/mutate-operators.mjs',
   'scripts/typecheck.mjs',
+  'scripts/lib/workspace-guard.mjs',
   'tests/plugin/',
 ];
 

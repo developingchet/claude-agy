@@ -3,6 +3,9 @@
 ## Unreleased
 
 - `/agy-pane off` closes the `AGY run` pane and keeps later runs in the session from reopening it; `/agy-pane` opens it again.
+- `--enforce client` (`userConfig.enforcement: "client"`) runs ACP in AGY's `default` mode and decides every command and read AGY asks about with the Claude Code permission rules, answering `allow_once` or `reject_once`. A request no rule decides is asked in Claude Code's approval dialog through an answer file (`--answer-dir`, `--answer-timeout`, default 120 seconds) and denied when nobody answers. AGY does not ask before file writes, so each reported write is checked: one a rule refuses stops the run, is restored from a copy of the workspace taken before the run, and exits `15` with `policy_violations`; a refused write that cannot be restored is reported with `reverted: false`. Client mode launches `agy acp --sandbox` and fails closed with exit `17` where AGY's terminal sandbox is unavailable unless `--allow-unsandboxed` is passed; a command that asks to bypass the sandbox is always asked of the person.
+- `--auto-route settings` (`userConfig.auto_route`) requests stream-json Auto through `"agentMode": "auto"` in the generated `--settings` instead of `--mode auto`, which avoids the false fallback warning of upstream issue #1787. Fallback warnings still stop the run, and the envelope records `provenance.auto_route` and `auto_mode_proof: "unverified"`.
+- Project settings cannot set `enforcement` or `auto_route`.
 
 ## 0.0.4
 

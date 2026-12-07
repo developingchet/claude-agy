@@ -238,6 +238,7 @@ export function probeCliCapabilities(resolved, cleanEnv, timeoutMs = 10000) {
   return {
     help_ok: helpRes.status === 0,
     has_settings: hasHelpFlagToken(helpText, '--settings'),
+    has_sandbox: hasHelpFlagToken(helpText, '--sandbox'),
     missing_required: REQUIRED_HELP_FLAGS.filter((flag) => !hasHelpFlagToken(helpText, flag)),
   };
 }

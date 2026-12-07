@@ -58,6 +58,51 @@ export function applyPluginDefaults(opts, pluginCfg, preWarnings) {
   if (!opts.explicit.syncClaudePermissions) {
     opts.syncClaudePermissions = pluginCfg.resolved.sync_claude_permissions;
   }
+  if (!opts.explicit.enforce) {
+    opts.enforce = pluginCfg.resolved.enforcement ?? 'agy';
+  }
+  if (!opts.explicit.autoRoute) {
+    opts.autoRoute = pluginCfg.resolved.auto_route ?? 'flag';
+  }
+  if (!opts.explicit.answerTimeout && Number.isInteger(pluginCfg.parsed.permission_answer_timeout)) {
+    opts.answerTimeout = pluginCfg.parsed.permission_answer_timeout;
+  }
+}
+
+// Client enforcement runs AGY's ACP `default` mode and decides every request
+// AGY raises, so it needs ACP and does not combine with read-only modes or
+// permission sync. A configured value yields to an explicit flag; two
+// explicit flags that disagree are a usage error.
+export function resolveEnforcement(opts, preWarnings) {
+  if (opts.enforce === 'client') {
+    if (opts.readOnly) {
+      if (opts.explicit.enforce) {
+        fail('--enforce client cannot be combined with --read-only, --isolated or --diff; read-only runs are enforced through AGY --settings.', EXIT.USAGE_ERROR, 'USAGE_ERROR');
+      }
+      opts.enforce = 'agy';
+    } else {
+      if (opts.transport !== 'acp') {
+        if (opts.explicit.transport) {
+          fail('--enforce client requires --transport acp: only ACP lets the client answer AGY permission requests.', EXIT.USAGE_ERROR, 'USAGE_ERROR');
+        }
+        opts.transport = 'acp';
+      }
+      if (opts.syncClaudePermissions !== 'off') {
+        if (opts.explicit.syncClaudePermissions) {
+          fail('--enforce client cannot be combined with --sync-claude-permissions; client enforcement applies the Claude Code rules itself.', EXIT.USAGE_ERROR, 'USAGE_ERROR');
+        }
+        preWarnings.push('Ignored sync_claude_permissions: client enforcement applies the Claude Code rules itself');
+        opts.syncClaudePermissions = 'off';
+      }
+    }
+  }
+  if (opts.allowUnsandboxed && opts.enforce !== 'client') {
+    preWarnings.push('--allow-unsandboxed applies only to --enforce client and was ignored');
+    opts.allowUnsandboxed = false;
+  }
+  if (opts.autoRoute === 'settings' && (opts.transport === 'acp' || opts.readOnly) && opts.explicit.autoRoute) {
+    preWarnings.push('--auto-route settings applies only to stream-json Auto runs and was ignored');
+  }
 }
 
 // Checked after config merges so --transport acp from userConfig/settings
@@ -168,8 +213,20 @@ export function resolveRequestedModel(opts, { resolved, cleanEnv, cacheDir, home
 }
 
 // Refuses a CLI build or host that cannot hold Auto mode. Returns the raw
-// version string for provenance.
-export function checkAutoPreflight({ resolved, cleanEnv, cacheDir, homeDir }, preWarnings) {
+// version string for provenance. Client enforcement runs AGY's default mode
+// with its terminal sandbox, which needs the same host support as Auto; with
+// `sandbox: 'optional'` (--allow-unsandboxed) a missing sandbox is a warning.
+export function checkAutoPreflight({ resolved, cleanEnv, cacheDir, homeDir }, preWarnings, { sandbox = null } = {}) {
+  const refuse = (/** @type {string} */ reason) => {
+    if (sandbox === 'optional') {
+      preWarnings.push(`AGY's terminal sandbox is unavailable, so commands run unsandboxed (--allow-unsandboxed): ${reason}`);
+      return;
+    }
+    const text = sandbox === 'required'
+      ? `Client enforcement needs AGY's terminal sandbox, which this host or CLI cannot provide: ${reason} Hint: Pass --allow-unsandboxed to run commands unsandboxed under the client policy.`
+      : reason;
+    fail(text, EXIT.AUTO_UNAVAILABLE, 'AUTO_UNAVAILABLE');
+  };
   const { version, verRes, viaHelp } = readAgyVersion(resolved, cleanEnv, 10000);
   if (verRes.error?.code === 'ENOENT') fail(verRes.error.message, EXIT.AGY_MISSING, 'AGY_MISSING');
   if (!version) {
@@ -178,13 +235,31 @@ export function checkAutoPreflight({ resolved, cleanEnv, cacheDir, homeDir }, pr
   }
   if (viaHelp) preWarnings.push('agy --version was rejected; version read from agy --help');
   const support = evaluateAutoSupport(version);
-  if (!support.supported) fail(support.reason, EXIT.AUTO_UNAVAILABLE, 'AUTO_UNAVAILABLE');
+  if (!support.supported) refuse(support.reason);
   const autoProbe = loadAutoAvailability(resolved, cleanEnv, cacheDir, homeDir);
   if (autoProbe && autoProbe.auto_available === false) {
     const reason = autoProbe.auto_reason || 'Auto mode reported unavailable by agy /config';
-    fail(`${reason}. Hint: ${DOCTOR_HINT} Or use --read-only.`, EXIT.AUTO_UNAVAILABLE, 'AUTO_UNAVAILABLE');
+    refuse(`${reason}. Hint: ${DOCTOR_HINT} Or use --read-only.`);
   }
   return version.raw;
+}
+
+// Whether `agy acp` can be launched with --sandbox for client enforcement.
+// A build without the flag fails closed unless the sandbox is optional
+// (--allow-unsandboxed); a skipped capability probe launches with the flag.
+export function checkSandboxCapability({ resolved, cleanEnv, cacheDir, homeDir }, sandbox, preWarnings) {
+  const capabilities = loadCliCapabilities(resolved, cleanEnv, cacheDir, homeDir);
+  if (!capabilities || capabilities.has_sandbox !== false) return true;
+  if (sandbox === 'optional') {
+    preWarnings.push('This agy build does not expose --sandbox, so commands run unsandboxed (--allow-unsandboxed)');
+    return false;
+  }
+  fail(
+    "Client enforcement needs AGY's terminal sandbox, but this agy build does not expose --sandbox. Hint: Upgrade agy, or pass --allow-unsandboxed to run commands unsandboxed under the client policy.",
+    EXIT.AUTO_UNAVAILABLE,
+    'AUTO_UNAVAILABLE',
+  );
+  return false;
 }
 
 export function checkSettingsCapability({ resolved, cleanEnv, cacheDir, homeDir }) {

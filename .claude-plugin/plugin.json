@@ -99,6 +99,32 @@
         "all"
       ],
       "default": "off"
+    },
+    "enforcement": {
+      "type": "string",
+      "title": "Permission enforcement for Auto roles",
+      "description": "agy (default): AGY enforces its own policy in native Auto mode. client: run over ACP in AGY's default mode and decide every command and read AGY asks about with your Claude Code permission rules; writes are audited after the fact, stopped and reverted when a rule refuses them, and unmatched requests are asked in Claude Code. Read-only roles are unaffected.",
+      "options": [
+        "agy",
+        "client"
+      ],
+      "default": "agy"
+    },
+    "auto_route": {
+      "type": "string",
+      "title": "How stream-json requests Auto mode",
+      "description": "flag (default): pass --mode auto and stop on any fallback warning. settings: request Auto through agentMode inside the generated --settings (the upstream workaround for a false --mode auto warning); still stops on any fallback warning, and the applied mode is recorded as unverified.",
+      "options": [
+        "flag",
+        "settings"
+      ],
+      "default": "flag"
+    },
+    "permission_answer_timeout": {
+      "type": "number",
+      "title": "Permission question timeout (seconds)",
+      "description": "Under client enforcement, how long a permission question waits for your answer before it is denied (default 120, 1-3600).",
+      "default": 120
     }
   }
 }

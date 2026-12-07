@@ -184,9 +184,14 @@ function extractAuthDetails(errObj, stderrText) {
 }
 
 /**
- * Execute a single fail-closed Auto-mode delegation turn over `agy acp`.
- * Launches `agy acp` in an empty temporary directory and refuses any
- * client-side permission prompts instead of widening permissions.
+ * Execute a single delegation turn over `agy acp`, launched in an empty
+ * temporary directory. In Auto mode every client-side permission prompt is
+ * refused instead of widening permissions. With a `policyBroker` the session
+ * runs in AGY's `default` mode and the broker decides each prompt and audits
+ * each tool call; a refused write stops the run at once. `sandbox` launches
+ * that session with AGY's terminal sandbox (`--sandbox`); AGY ignores the
+ * flag where the sandbox is unavailable and then stops offering `auto`, so a
+ * session without `auto` fails closed when the sandbox is required.
  */
 export async function runAgyAcpTurn({
   agyInvocation,
@@ -204,8 +209,13 @@ export async function runAgyAcpTurn({
   killProcessTree = null,
   addDirs = [],
   agent = null,
+  policyBroker = null,
+  sandbox = null,
 } = {}) {
   const startedAt = Date.now();
+  const targetMode = policyBroker ? 'default' : 'auto';
+  const brokerAbort = new AbortController();
+  let brokerPending = 0;
   const killFn = typeof killProcessTree === 'function' ? killProcessTree : defaultKillProcessTree;
   const emptyLaunchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-agy-acp-'));
 
@@ -224,6 +234,8 @@ export async function runAgyAcpTurn({
     stepsSeen: 0,
     autoUnavailable: false,
     autoUnavailableReason: null,
+    policyStopped: false,
+    terminalSandbox: null,
     timedOut: false,
     timeoutKind: null,
     canceled: false,
@@ -325,6 +337,7 @@ export async function runAgyAcpTurn({
   const finishClosed = (reasonMsg) => {
     if (closed) return;
     closed = true;
+    brokerAbort.abort();
     if (drainTimer) {
       clearTimeout(drainTimer);
       drainTimer = null;
@@ -357,6 +370,7 @@ export async function runAgyAcpTurn({
   const triggerCancel = (kind) => {
     if (canceling || closed) return;
     canceling = true;
+    brokerAbort.abort();
     if (kind === 'signal') {
       st.canceled = true;
     } else {
@@ -380,7 +394,8 @@ export async function runAgyAcpTurn({
 
   const resetStallTimer = () => {
     if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
-    if (stallTimeoutMs > 0 && !canceling && !closed) {
+    // A question waiting for the person is not a stalled session.
+    if (stallTimeoutMs > 0 && !canceling && !closed && brokerPending === 0) {
       stallTimer = setTimeout(() => {
         triggerCancel('stall');
       }, stallTimeoutMs);
@@ -403,12 +418,52 @@ export async function runAgyAcpTurn({
     }
   });
 
+  const replyPermission = (id, option) => {
+    writeMessage({
+      jsonrpc: '2.0',
+      id,
+      result: option
+        ? { outcome: { outcome: 'selected', optionId: option.optionId ?? option.kind } }
+        : { outcome: { outcome: 'cancelled' } },
+    });
+  };
+
+  // Client enforcement answers allow_once or reject_once only; allow_always
+  // would let AGY skip the policy for later calls. No allow_once option means
+  // no allow.
+  const brokerPermission = (id, params, toolName, options) => {
+    const allowOnce = options.find((o) => o && o.kind === 'allow_once');
+    const rejectOnce = options.find((o) => o && o.kind === 'reject_once');
+    if (st.policyStopped) {
+      deniedActions.push(toolName);
+      replyPermission(id, rejectOnce);
+      return;
+    }
+    brokerPending += 1;
+    if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+    Promise.resolve()
+      .then(() => policyBroker.decide(params, brokerAbort.signal))
+      .catch(() => ({ decision: 'deny' }))
+      .then((record) => {
+        brokerPending -= 1;
+        if (closed) return;
+        const allow = record?.decision === 'allow' && allowOnce && !st.policyStopped;
+        if (!allow) deniedActions.push(toolName);
+        replyPermission(id, allow ? allowOnce : rejectOnce);
+        resetStallTimer();
+      });
+  };
+
   // Auto mode over ACP cannot reproduce native Auto's approval policy from the
   // client side, and approving prompts client-side would widen permissions.
   const handlePermissionRequest = (id, params) => {
     const toolCall = params?.toolCall && typeof params.toolCall === 'object' ? params.toolCall : {};
     const toolName = String(toolCall.title || toolCall.name || toolCall.kind || params?.tool || 'unknown_tool');
     const options = Array.isArray(params?.options) ? params.options : [];
+    if (policyBroker) {
+      brokerPermission(id, params, toolName, options);
+      return;
+    }
     const rejectOnce = options.find((o) => o && (o.kind === 'reject_once' || o.optionId === 'reject_once'));
 
     deniedActions.push(toolName);
@@ -433,6 +488,16 @@ export async function runAgyAcpTurn({
     const kind = update.sessionUpdate ?? update.type ?? null;
     resetStallTimer();
 
+    if (policyBroker && (kind === 'tool_call' || kind === 'tool_call_update') && !st.policyStopped) {
+      let verdict = { kill: false };
+      try { verdict = policyBroker.audit(update); } catch { verdict = { kill: true }; }
+      if (verdict.kill) {
+        st.policyStopped = true;
+        brokerAbort.abort();
+        void triggerKill();
+      }
+    }
+
     if (kind === 'agent_message_chunk') {
       const chunk = extractChunkText(update);
       if (chunk) responseParts.push(chunk);
@@ -454,15 +519,17 @@ export async function runAgyAcpTurn({
       latestUsage = update.usage ?? update;
     } else if (kind === 'current_mode_update') {
       const updatedMode = update.currentModeId ?? update.modeId ?? update.mode ?? update.value ?? update.currentValue;
+      // Under client enforcement a switch at any point would stop AGY from
+      // asking, so it ends the run; in Auto mode only a switch before step 1.
       if (
-        st.stepsSeen === 0
+        (st.stepsSeen === 0 || policyBroker)
         && !st.autoUnavailable
         && typeof updatedMode === 'string'
         && updatedMode.trim()
-        && updatedMode.trim().toLowerCase() !== 'auto'
+        && updatedMode.trim().toLowerCase() !== targetMode
       ) {
         st.autoUnavailable = true;
-        st.autoUnavailableReason = `ACP session switched to mode "${updatedMode.trim()}" instead of "auto" before step 1`;
+        st.autoUnavailableReason = `ACP session switched to mode "${updatedMode.trim()}" instead of "${targetMode}"${policyBroker ? '' : ' before step 1'}`;
         void triggerKill();
       }
     }
@@ -537,7 +604,7 @@ export async function runAgyAcpTurn({
     if (HOST_SANDBOX_RE.test(line) && AGY_STATE_DIR_RE.test(line)) {
       st.hostSandboxDenied = true;
     }
-    if (st.stepsSeen === 0 && !st.autoUnavailable && AUTO_UNAVAILABLE_PATTERNS.some((re) => re.test(line))) {
+    if (targetMode === 'auto' && st.stepsSeen === 0 && !st.autoUnavailable && AUTO_UNAVAILABLE_PATTERNS.some((re) => re.test(line))) {
       st.autoUnavailable = true;
       st.autoUnavailableReason = line.trim();
       void triggerKill();
@@ -573,6 +640,7 @@ export async function runAgyAcpTurn({
     const acpLaunchArgs = ['acp'];
     for (const dir of addDirs) acpLaunchArgs.push('--add-dir', dir);
     if (agent) acpLaunchArgs.push('--agent', agent);
+    if (sandbox?.flag) acpLaunchArgs.push('--sandbox');
 
     child = spawn(
       agyInvocation.command,
@@ -651,7 +719,7 @@ export async function runAgyAcpTurn({
       errBuf = lines.pop() ?? '';
       if (errBuf.length > MAX_STDERR_TAIL_BYTES) errBuf = errBuf.slice(-4096);
       for (const line of lines) inspectStderrLine(line);
-      if (errBuf && st.stepsSeen === 0 && !st.autoUnavailable) inspectStderrLine(errBuf);
+      if (errBuf && st.stepsSeen === 0 && !st.autoUnavailable && targetMode === 'auto') inspectStderrLine(errBuf);
     });
 
     child.on('error', (err) => {
@@ -731,21 +799,35 @@ export async function runAgyAcpTurn({
       return finalizeResult();
     }
 
-    // 3. Structural Auto verification (fail closed)
+    // 3. Structural mode verification (fail closed)
     const modeInfo = extractModeConfig(sessionRes);
-    const hasAuto = modeInfo.advertisedModes.some((m) => m.toLowerCase() === 'auto');
-    if (modeInfo.advertisedModes.length === 0 || !hasAuto) {
+    const hasTarget = modeInfo.advertisedModes.some((m) => m.toLowerCase() === targetMode);
+    if (modeInfo.advertisedModes.length === 0 || !hasTarget) {
       st.autoUnavailable = true;
       st.autoUnavailableReason = modeInfo.advertisedModes.length === 0
-        ? 'ACP session did not advertise available modes; failing closed for auto mode'
-        : 'ACP session does not advertise auto mode';
+        ? `ACP session did not advertise available modes; failing closed for ${targetMode} mode`
+        : `ACP session does not advertise ${targetMode} mode`;
       await triggerKill();
       await exitPromise;
       return finalizeResult();
     }
 
-    // 4. Configure Auto mode
-    const targetMode = 'auto';
+    // AGY offers `auto` only where its terminal sandbox works, so a session
+    // that lacks it would run sandbox-requested commands unsandboxed.
+    if (sandbox) {
+      const sandboxed = sandbox.flag && modeInfo.advertisedModes.some((m) => m.toLowerCase() === 'auto');
+      st.terminalSandbox = sandboxed ? 'on' : 'unavailable';
+      if (!sandboxed && sandbox.required) {
+        st.autoUnavailable = true;
+        st.autoUnavailableReason = "SANDBOX_UNAVAILABLE: the ACP session does not offer auto mode, so AGY's terminal sandbox is unavailable and client enforcement does not run commands unsandboxed. Pass --allow-unsandboxed to accept unsandboxed commands";
+        await triggerKill();
+        await exitPromise;
+        return finalizeResult();
+      }
+      if (!sandboxed) warnings.push("AGY's terminal sandbox is unavailable in this session; commands run unsandboxed (--allow-unsandboxed)");
+    }
+
+    // 4. Configure the session mode
     let modeSetRes = null;
     try {
       if (modeInfo.hasConfigMode || !modeInfo.hasLegacyModes) {
@@ -774,7 +856,7 @@ export async function runAgyAcpTurn({
         || /mode.*auto|auto.*not.*(?:available|supported)/i.test(msg)
       ) {
         st.autoUnavailable = true;
-        st.autoUnavailableReason = st.autoUnavailableReason || msg || 'ACP session rejected auto mode';
+        st.autoUnavailableReason = st.autoUnavailableReason || msg || `ACP session rejected ${targetMode} mode`;
         await triggerKill();
         await exitPromise;
         return finalizeResult();
@@ -788,9 +870,9 @@ export async function runAgyAcpTurn({
     // notification, or a stderr fallback still stop the run.
     const markReportedNonAuto = (res) => {
       const reported = extractReportedMode(res, modeInfo.modeConfigId);
-      if (reported && reported.toLowerCase() !== 'auto' && !st.autoUnavailable) {
+      if (reported && reported.toLowerCase() !== targetMode && !st.autoUnavailable) {
         st.autoUnavailable = true;
-        st.autoUnavailableReason = `ACP session reported mode "${reported}" instead of "auto"`;
+        st.autoUnavailableReason = `ACP session reported mode "${reported}" instead of "${targetMode}"`;
       }
     };
     markReportedNonAuto(modeSetRes);
@@ -836,7 +918,7 @@ export async function runAgyAcpTurn({
           type: 'init',
           sessionId,
           model: st.model,
-          mode: 'auto',
+          mode: policyBroker ? 'client' : 'auto',
           stepsSeen: st.stepsSeen,
         });
       } catch {}
@@ -859,7 +941,8 @@ export async function runAgyAcpTurn({
     const stopReason = promptRes?.stopReason ?? promptRes?.stop_reason ?? null;
     const failedStopReason = typeof stopReason === 'string'
       && /^(?:error|cancelled|canceled|refusal)$/i.test(stopReason);
-    const okStatus = !st.canceled && !st.timedOut && !st.autoUnavailable && !failedStopReason && deniedActions.length === 0;
+    const okStatus = !st.canceled && !st.timedOut && !st.autoUnavailable && !st.policyStopped
+      && !failedStopReason && deniedActions.length === 0;
     st.result = {
       event: 'result',
       status: okStatus ? 'SUCCESS' : 'ERROR',
@@ -893,7 +976,7 @@ export async function runAgyAcpTurn({
   } catch (err) {
     if (err?.rpcError) {
       st.agyError = err.rpcError;
-    } else if (!st.agyError && !st.spawnError && !st.canceled && !st.timedOut && !st.autoUnavailable) {
+    } else if (!st.agyError && !st.spawnError && !st.canceled && !st.timedOut && !st.autoUnavailable && !st.policyStopped) {
       st.agyError = { message: err?.message || String(err) };
     }
     if (deniedActions.length > 0 && !st.result) {

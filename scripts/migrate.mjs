@@ -20,7 +20,6 @@ export { buildMigrationPlan } from './lib/migrate/build-plan.mjs';
 export { parseCliArgs } from './lib/migrate/cli-args.mjs';
 export { SELF_DELEGATION_DENYLIST } from './lib/migrate/constants.mjs';
 export { computePlanId, stripBom } from './lib/migrate/fs-utils.mjs';
-export { normalizeAgyPathPattern, resolveClaudePathPattern } from './lib/migrate/permission-patterns.mjs';
 export { translateClaudePermissionRule } from './lib/migrate/permission-rules.mjs';
 export { applyRestorePlan, buildRestorePlan } from './lib/migrate/restore.mjs';
 export { runMigrate } from './lib/migrate/run.mjs';

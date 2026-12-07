@@ -26,5 +26,6 @@ export { canonicalProgram, interpreterFamily, programBaseName } from './programs
 export { parseClaudeRule, ruleMatchesArgv } from './rules.mjs';
 export { compileRuleSet, evaluate } from './evaluate.mjs';
 export { compileForAgy } from './compile-agy.mjs';
+export { AGY_ACTIONS, translateClaudeRule } from './translate.mjs';
 export { interpreterCanaries } from './canaries.mjs';
 export { resolveRequestPath, resolveRulePath, toPosixForm } from './paths.mjs';

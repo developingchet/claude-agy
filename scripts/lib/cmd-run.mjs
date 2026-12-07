@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { resolveAgyBinary } from './binary.mjs';
 import { classifyOutcome } from './classify.mjs';
+import { applyClientOutcome, prepareClientEnforcement } from './client-enforcement.mjs';
 import { EXIT, emitJson, fail, readJsonFileSafe } from './cli.mjs';
 import { tryParseJsonFromResponse } from './envelope.mjs';
 import { snapshotGitWorkspace } from './git-snapshot.mjs';
@@ -21,6 +22,7 @@ import {
   buildRunEnvelope,
   collectChangedFiles,
   createRunJournal,
+  runModeLabel,
   finalizeResponseText,
   redactRunOutput,
   writeOutputFile,
@@ -31,9 +33,11 @@ import {
   assertAcpTransportPolicy,
   buildDiffPrompt,
   checkAutoPreflight,
+  checkSandboxCapability,
   checkSettingsCapability,
   loadSyncedPermissions,
   reconcileRequestedEffort,
+  resolveEnforcement,
   resolveRequestedModel,
   resolveResumeLast,
 } from './run-preflight.mjs';
@@ -42,11 +46,14 @@ import { runAgyTurn } from './turn.mjs';
 async function runAcpTransport(ctx) {
   const { opts, resolved, execCwd, effectivePrompt, cleanEnv, absCancelFile, absAddDirs, parsedSchema } = ctx;
   const { preWarnings, progressTracker, streamProgress, journal } = ctx;
-  const acpSettings = readJsonFileSafe(path.join(getEffectiveHomeDir(), '.gemini', 'antigravity-cli', 'settings.json'));
+  const client = opts.enforce === 'client'
+    ? prepareClientEnforcement({ opts, cwd: execCwd, addDirs: absAddDirs, homeDir: ctx.homeDir, env: process.env, preWarnings })
+    : null;
+  const acpSettings = client ? null : readJsonFileSafe(path.join(getEffectiveHomeDir(), '.gemini', 'antigravity-cli', 'settings.json'));
   const acpDenyAsk = (Array.isArray(acpSettings?.permissions?.deny) ? acpSettings.permissions.deny.length : 0)
     + (Array.isArray(acpSettings?.permissions?.ask) ? acpSettings.permissions.ask.length : 0);
   if (acpDenyAsk > 0) {
-    preWarnings.push(`ACP did not apply ${acpDenyAsk} permissions.deny/ask rule(s) from settings.json in testing; use stream-json when those rules must block commands.`);
+    preWarnings.push(`ACP did not apply ${acpDenyAsk} permissions.deny/ask rule(s) from settings.json in testing; use stream-json or --enforce client when those rules must block commands.`);
   }
   if (parsedSchema) {
     preWarnings.push('--json-schema is validated locally after ACP response');
@@ -55,7 +62,7 @@ async function runAcpTransport(ctx) {
     preWarnings.push('ACP transport passes --add-dir at launch; the session itself is created in --cwd');
   }
   const { runAgyAcpTurn } = await import('./acp.mjs');
-  const run = await runAgyAcpTurn({
+  const turnArgs = {
     agyInvocation: resolved,
     cwd: execCwd,
     promptText: effectivePrompt,
@@ -75,7 +82,17 @@ async function runAcpTransport(ctx) {
       streamProgress?.onAcpUpdate(info);
     },
     killProcessTree,
-  });
+    policyBroker: client?.broker ?? null,
+    sandbox: client ? ctx.sandbox : null,
+  };
+  let run = null;
+  try {
+    run = await runAgyAcpTurn(turnArgs);
+  } finally {
+    // Refused writes are reverted only after the process tree has stopped.
+    const report = client?.finish() ?? null;
+    if (run && report) run.clientPolicy = report;
+  }
   if (
     parsedSchema
     && run.result
@@ -108,7 +125,7 @@ function runStreamJsonTransport(ctx) {
 
 function progressMeta(opts) {
   return {
-    mode: opts.readOnly ? 'read-only' : 'auto',
+    mode: runModeLabel(opts),
     transport: opts.transport,
     conversationId: opts.resume,
     model: opts.model,
@@ -163,6 +180,7 @@ export async function cmdRun(argv) {
     preWarnings.push(...pluginCfg.warnings);
   }
   applyPluginDefaults(opts, pluginCfg, preWarnings);
+  resolveEnforcement(opts, preWarnings);
   assertAcpTransportPolicy(opts);
   const syncedPerms = loadSyncedPermissions(opts, absCwd, homeDir, preWarnings);
   reconcileRequestedEffort(opts, preWarnings);
@@ -185,8 +203,14 @@ export async function cmdRun(argv) {
     const probeCtx = { resolved, cleanEnv, cacheDir, homeDir };
 
     if (opts.model) resolveRequestedModel(opts, probeCtx, preWarnings);
-    const agyVersion = opts.readOnly ? null : checkAutoPreflight(probeCtx, preWarnings);
-    if (opts.readOnly || opts.syncClaudePermissions !== 'off') checkSettingsCapability(probeCtx);
+    const sandboxNeed = opts.enforce === 'client' ? (opts.allowUnsandboxed ? 'optional' : 'required') : null;
+    const agyVersion = opts.readOnly ? null : checkAutoPreflight(probeCtx, preWarnings, { sandbox: sandboxNeed });
+    const sandbox = sandboxNeed
+      ? { flag: checkSandboxCapability(probeCtx, sandboxNeed, preWarnings), required: sandboxNeed === 'required' }
+      : null;
+    const generatesSettings = opts.readOnly || opts.syncClaudePermissions !== 'off'
+      || (opts.transport !== 'acp' && opts.autoRoute === 'settings');
+    if (generatesSettings) checkSettingsCapability(probeCtx);
 
     const { effectivePrompt, diffSummary } = opts.diff
       ? buildDiffPrompt(opts, absCwd, cleanEnv, promptText, preWarnings)
@@ -211,20 +235,23 @@ export async function cmdRun(argv) {
 
     const turnCtx = {
       opts, resolved, execCwd, effectivePrompt, cleanEnv, absCancelFile, absAddDirs, parsedSchema, validatedSchema,
-      syncedPerms, preWarnings, progressTracker, streamProgress, journal,
+      syncedPerms, preWarnings, progressTracker, streamProgress, journal, homeDir, sandbox,
     };
     const run = opts.transport === 'acp'
       ? await runAcpTransport(turnCtx)
       : await runStreamJsonTransport(turnCtx);
 
     const changedFiles = opts.noGitDiff ? null : collectChangedFiles(isolatedSnap, preGit, absCwd, opts.readOnly);
-    const outcome = classifyOutcome({ ...run, parsedSchema, readOnly: opts.readOnly });
+    const outcome = applyClientOutcome(
+      classifyOutcome({ ...run, parsedSchema, readOnly: opts.readOnly }),
+      run.clientPolicy ?? null,
+    );
     const { output, responseNonce } = prepareRunOutput(run, outcome, opts, preWarnings);
 
     const durationMs = Date.now() - startedAt;
     const finalConvId = run.result?.conversation_id ?? run.conversationId ?? null;
     const finalModel = run.result?.model ?? run.model ?? opts.model ?? null;
-    const modeLabel = opts.readOnly ? 'read-only' : 'auto';
+    const modeLabel = runModeLabel(opts);
 
     const envelope = buildRunEnvelope({
       opts, run, outcome, output, changedFiles, responseNonce, modeLabel, finalConvId, finalModel,

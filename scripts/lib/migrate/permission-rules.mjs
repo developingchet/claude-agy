@@ -1,214 +1,53 @@
 /**
- * Translation of single Claude permission rules into AGY permission rules, and the
- * MIGRATION_NOTES.md review document for the permission set.
+ * Translation of single Claude permission rules into AGY permission rules through
+ * the parsed-command policy engine, and the MIGRATION_NOTES.md review document for
+ * the permission set.
  */
 
-import {
-  BROAD_ALLOW_REASON,
-  INTERPRETER_ALLOW_REASON,
-  claudeCommandPatternToRegex,
-  claudePathEscapesBase,
-  commandPatternRunsInterpreter,
-  isOverlyBroadCommandPattern,
-  isOverlyBroadFilePattern,
-  isOverlyBroadMcpTarget,
-  isOverlyBroadReadUrlPattern,
-  matchesInterpreterCanary,
-  normalizeAgyPathPattern,
-  resolveClaudePathPattern,
-  validateAllowRegex,
-} from './permission-patterns.mjs';
+import { translateClaudeRule } from '../policy/translate.mjs';
 
-export function translateClaudePermissionRule(rule, bucket = 'allow', baseDir = null) {
-  const s = String(rule || '').trim();
-  if (!s) {
-    return { ok: false, original: s, reason: 'Empty permission rule.' };
+/**
+ * Where a rule's paths resolve. A rule from user settings has no fixed working
+ * directory, so its relative paths become targets relative to the AGY workspace
+ * root; a rule from a repository's settings resolves against that repository.
+ * @typedef {object} RuleContext
+ * @property {string} [cwd] working directory for relative path rules
+ * @property {string} [settingsDir] directory that `/path` rules anchor at
+ * @property {string} [home] home directory for `~/` rules
+ * @property {string} [platform] Node platform name; `win32` selects Windows path handling
+ */
+
+/**
+ * Translate one Claude permission rule. Allow rules that could widen what Claude
+ * Code allows are refused with `blocked_wildcard: true`; deny and ask rules
+ * compile to forms that match at least what Claude Code matches.
+ * @param {unknown} rule
+ * @param {'allow'|'ask'|'deny'} [bucket]
+ * @param {RuleContext|null} [context]
+ */
+export function translateClaudePermissionRule(rule, bucket = 'allow', context = null) {
+  const s = typeof rule === 'string' ? rule.trim() : '';
+  const ctx = context || {};
+  const res = translateClaudeRule(s, bucket, {
+    platform: (ctx.platform || process.platform) === 'win32' ? 'win32' : 'posix',
+    cwd: ctx.cwd,
+    settingsDir: ctx.settingsDir,
+    home: ctx.home,
+    workspaceRelative: !ctx.cwd,
+  });
+  if (res.ok) {
+    return { ok: true, original: s, rule: res.rules[0], rules: res.rules, notes: res.notes };
   }
-  if (s.includes('\0')) {
-    return { ok: false, blocked_wildcard: bucket === 'allow', original: s, reason: 'Permission rule contains NUL byte.' };
+  if (!res.reportable) {
+    return { ok: false, original: s, reason: `No Antigravity permission rule equivalent (${res.reason}).` };
   }
-
-  // Read(<glob>) or read_file(<glob>) -> read_file(<normalized>)
-  const readMatch = s.match(/^(?:Read|read_file)\(([\s\S]*)\)$/);
-  if (readMatch) {
-    if (bucket === 'allow' && claudePathEscapesBase(readMatch[1], baseDir)) {
-      return {
-        ok: false,
-        blocked_wildcard: true,
-        original: s,
-        reason: `Refused relative allow rule escaping base directory "${s}".`,
-      };
-    }
-    const normalized = normalizeAgyPathPattern(resolveClaudePathPattern(readMatch[1], baseDir));
-    if (!normalized) {
-      return { ok: false, blocked_wildcard: bucket === 'allow', original: s, reason: 'Empty Read/read_file(...) path pattern.' };
-    }
-    if (bucket === 'allow' && isOverlyBroadFilePattern(normalized)) {
-      return {
-        ok: false,
-        blocked_wildcard: true,
-        original: s,
-        reason: BROAD_ALLOW_REASON,
-      };
-    }
-    return { ok: true, original: s, rule: `read_file(${normalized})` };
+  if (bucket === 'allow') {
+    return { ok: false, blocked_wildcard: true, original: s, reason: `Refused allow rule: ${res.reason}.`, detail: res.reason };
   }
-
-  // Edit(<glob>), Write(<glob>), MultiEdit(<glob>), write_file(<glob>) -> write_file(<normalized>)
-  const writeMatch = s.match(/^(?:Edit|Write|MultiEdit|write_file)\(([\s\S]*)\)$/);
-  if (writeMatch) {
-    if (bucket === 'allow' && claudePathEscapesBase(writeMatch[1], baseDir)) {
-      return {
-        ok: false,
-        blocked_wildcard: true,
-        original: s,
-        reason: `Refused relative allow rule escaping base directory "${s}".`,
-      };
-    }
-    const normalized = normalizeAgyPathPattern(resolveClaudePathPattern(writeMatch[1], baseDir));
-    if (!normalized) {
-      return { ok: false, blocked_wildcard: bucket === 'allow', original: s, reason: 'Empty Edit/Write/MultiEdit/write_file(...) path pattern.' };
-    }
-    if (bucket === 'allow' && isOverlyBroadFilePattern(normalized)) {
-      return {
-        ok: false,
-        blocked_wildcard: true,
-        original: s,
-        reason: BROAD_ALLOW_REASON,
-      };
-    }
-    return { ok: true, original: s, rule: `write_file(${normalized})` };
-  }
-
-  // Bash(<pat>), PowerShell(<pat>), command(<pat>) -> command(regex:<escaped-glob-or-validated-regex>)
-  const cmdMatch = s.match(/^(?:Bash|PowerShell|command)\(([\s\S]*)\)$/);
-  if (cmdMatch) {
-    const inner = cmdMatch[1].trim();
-    if (!inner) {
-      return { ok: false, blocked_wildcard: bucket === 'allow', original: s, reason: 'Empty Bash/PowerShell/command(...) pattern.' };
-    }
-    if (/^regex:/i.test(inner)) {
-      const body = inner.slice(6).trim();
-      if (bucket === 'allow') {
-        const check = validateAllowRegex(body);
-        if (!check.ok) {
-          return {
-            ok: false,
-            blocked_wildcard: Boolean(check.blocked_wildcard),
-            original: s,
-            reason: check.reason,
-          };
-        }
-        return { ok: true, original: s, rule: `command(regex:${check.body})` };
-      }
-      if (!body) {
-        return { ok: false, original: s, reason: 'Empty regex command pattern.' };
-      }
-      try {
-        new RegExp(body);
-      } catch (err) {
-        return {
-          ok: false,
-          original: s,
-          reason: `Invalid regex in command rule: ${err instanceof Error ? err.message : String(err)}`,
-        };
-      }
-      return { ok: true, original: s, rule: `command(regex:${body})` };
-    }
-
-    if (bucket === 'allow' && isOverlyBroadCommandPattern(inner)) {
-      return {
-        ok: false,
-        blocked_wildcard: true,
-        original: s,
-        reason: BROAD_ALLOW_REASON,
-      };
-    }
-    const regex = claudeCommandPatternToRegex(inner, { chainingSafe: bucket === 'allow' });
-    if (
-      bucket === 'allow'
-      && (commandPatternRunsInterpreter(inner) || matchesInterpreterCanary(new RegExp(regex)))
-    ) {
-      return { ok: false, blocked_wildcard: true, original: s, reason: INTERPRETER_ALLOW_REASON };
-    }
-    return { ok: true, original: s, rule: `command(regex:${regex})` };
-  }
-
-  // mcp__<server>__<tool> -> mcp(<server>/<tool>)
-  const mcpToolMatch = s.match(/^mcp__((?:(?!__)[^()])+?)__((?:(?!__)[^()])+)$/);
-  if (mcpToolMatch) {
-    const server = mcpToolMatch[1].trim();
-    const tool = mcpToolMatch[2].trim();
-    if (bucket === 'allow' && isOverlyBroadMcpTarget(`${server}/${tool}`)) {
-      return {
-        ok: false,
-        blocked_wildcard: true,
-        original: s,
-        reason: BROAD_ALLOW_REASON,
-      };
-    }
-    return { ok: true, original: s, rule: `mcp(${server}/${tool})` };
-  }
-
-  // mcp__<server> -> mcp(<server>/*)
-  const mcpServerMatch = s.match(/^mcp__((?:(?!__)[^()])+)$/);
-  if (mcpServerMatch) {
-    const server = mcpServerMatch[1].trim();
-    if (bucket === 'allow' && isOverlyBroadMcpTarget(`${server}/*`)) {
-      return {
-        ok: false,
-        blocked_wildcard: true,
-        original: s,
-        reason: BROAD_ALLOW_REASON,
-      };
-    }
-    return { ok: true, original: s, rule: `mcp(${server}/*)` };
-  }
-
-  // AGY native mcp(<server>/<tool>)
-  const rawMcpMatch = s.match(/^mcp\(([\s\S]*)\)$/);
-  if (rawMcpMatch) {
-    const inner = rawMcpMatch[1].trim();
-    if (!inner) {
-      return { ok: false, blocked_wildcard: bucket === 'allow', original: s, reason: 'Empty mcp(...) rule.' };
-    }
-    if (bucket === 'allow' && isOverlyBroadMcpTarget(inner)) {
-      return {
-        ok: false,
-        blocked_wildcard: true,
-        original: s,
-        reason: BROAD_ALLOW_REASON,
-      };
-    }
-    return { ok: true, original: s, rule: `mcp(${inner})` };
-  }
-
-  // AGY native read_url(<url-glob>)
-  const rawReadUrlMatch = s.match(/^read_url\(([\s\S]*)\)$/);
-  if (rawReadUrlMatch) {
-    const inner = rawReadUrlMatch[1].trim();
-    if (!inner) {
-      return { ok: false, blocked_wildcard: bucket === 'allow', original: s, reason: 'Empty read_url(...) rule.' };
-    }
-    if (bucket === 'allow' && isOverlyBroadReadUrlPattern(inner)) {
-      return {
-        ok: false,
-        blocked_wildcard: true,
-        original: s,
-        reason: BROAD_ALLOW_REASON,
-      };
-    }
-    return { ok: true, original: s, rule: `read_url(${inner})` };
-  }
-
-  return {
-    ok: false,
-    original: s,
-    reason: 'No exact 1:1 Antigravity permission rule equivalent (unscoped bare tool name or Claude-specific matcher).',
-  };
+  return { ok: false, original: s, reason: `Cannot be expressed as an Antigravity rule: ${res.reason}.` };
 }
 
-export function buildPermissionsNotesMarkdown(rawBuckets, translated, applyPermissionsMode, permissionBaseDirs = new Map()) {
+export function buildPermissionsNotesMarkdown(rawBuckets, translated, applyPermissionsMode, permissionContexts = new Map()) {
   const modeSummary =
     applyPermissionsMode === 'deny-ask'
       ? '> **Safe tightening-only apply mode (`--apply-permissions deny-ask`):** Translated `permissions.deny` and `permissions.ask` rules are staged for merge into `~/.gemini/antigravity-cli/settings.json`; `permissions.allow` rules are NOT auto-applied.'
@@ -227,7 +66,11 @@ export function buildPermissionsNotesMarkdown(rawBuckets, translated, applyPermi
     '',
     '## Windows Compatibility Warning (`agy v1.5.8+`)',
     '',
-    'On Windows (`agy v1.5.8+`), `PowerShell` and `cmd.exe` **disable command prefix matching** and require either **exact full-line matches** or explicit `regex:` patterns. All `Bash(...)` and `PowerShell(...)` rules below are therefore translated into anchored `command(regex:^...$)` patterns intended to match the same full command line on Linux, WSL, and Windows, and file paths strip Windows drive letters (`C:`) / Git Bash prefixes (`//c/`) with POSIX `/` slashes.',
+    'On Windows (`agy v1.5.8+`), `PowerShell` and `cmd.exe` **disable command prefix matching** and require either **exact full-line matches** or explicit `regex:` patterns. Allow rules below are therefore translated into anchored `command(regex:^...$)` patterns that match the same full command line on Linux, WSL, and Windows; deny and ask rules add an unanchored regex so they also match inside chained commands. File paths are written in POSIX form without Windows drive letters (`C:`); relative paths from user settings are relative to the AGY workspace root, and paths from repository settings resolve against that repository.',
+    '',
+    '## How Rules Are Translated',
+    '',
+    'Each rule is parsed rather than pattern-matched. An allow rule translates only when its literal words name the program and everything that decides what runs (launchers such as `timeout` or `sudo`, a package-manager subcommand, an interpreter\'s script or module); a wildcard in the program name, a wildcard that reaches what runs, and inline code (`bash -c`, `node -e`, `python -c`) are refused. WebFetch allow rules are refused because AGY `read_url` also matches subdomains. Path allow rules that cover a drive, the home directory or a top-level directory, or climb above their base with `..`, are refused. Refused rules are listed below with the reason.',
     '',
     '## Transport Caveat',
     '',
@@ -242,12 +85,12 @@ export function buildPermissionsNotesMarkdown(rawBuckets, translated, applyPermi
       lines.push('_None found in scanned Claude settings files._');
     } else {
       for (const rawRule of rawList) {
-        const bases = permissionBaseDirs.get(`${bucketKey}\0${rawRule}`) || [{ dir: null, scope: 'user' }];
+        const bases = permissionContexts.get(`${bucketKey}\0${rawRule}`) || [{ ctx: null, scope: 'user' }];
         const rendered = [];
         let failure = null;
         for (const base of bases) {
-          const tr = translateClaudePermissionRule(rawRule, bucketKey, base.dir);
-          if (tr.ok) rendered.push(tr.rule);
+          const tr = translateClaudePermissionRule(rawRule, bucketKey, base.ctx);
+          if (tr.ok) rendered.push(...tr.rules.filter((r) => !rendered.includes(r)));
           else failure = tr;
         }
         if (rendered.length > 0) {

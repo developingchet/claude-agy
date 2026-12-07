@@ -152,7 +152,7 @@ test('57. --redact scrubs secrets from denied_actions and warnings', async () =>
     assert.equal(res.code, EXIT.PERMISSION_DENIED, JSON.stringify(res.json));
     assert.equal(res.json.denied_actions.length, 1);
     assert.match(res.json.denied_actions[0], /\[REDACTED:GITHUB_TOKEN\]/);
-    assert.ok(res.json.warnings.some((w) => /Refused overly broad allow rule/.test(w) && /\[REDACTED:GITHUB_TOKEN\]/.test(w)));
+    assert.ok(res.json.warnings.some((w) => /Refused allow rule/.test(w) && /\[REDACTED:GITHUB_TOKEN\]/.test(w)));
     assert.equal(JSON.stringify(res.json).includes(FAKE_GH_TOKEN), false);
   });
 });

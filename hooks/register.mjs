@@ -159,7 +159,7 @@ function modelNamesEffort(model) {
   return /(?:^|[-\s])(?:low|medium|high|xhigh|max)$/.test(value) || /\((?:low|medium|high|xhigh|max)\)$/.test(value);
 }
 
-function buildRunArgv(scriptPath, activeCwd, cancelPath, role, conversationId, options) {
+function buildRunArgv(scriptPath, activeCwd, cancelPath, role, conversationId, options, answerDir = '') {
   const argv = [
     'node',
     scriptPath,
@@ -197,16 +197,31 @@ function buildRunArgv(scriptPath, activeCwd, cancelPath, role, conversationId, o
   // ACP cannot apply AGY's --settings policy, so read-only roles and any synced
   // permission policy pin stream-json, even when ACP is configured through
   // userConfig or CLAUDE_PLUGIN_OPTION_* (which the Mod cannot see here).
-  const wantsSync = opts.sync_claude_permissions === 'deny-ask' || opts.sync_claude_permissions === 'all';
+  // Client enforcement applies the Claude rules itself over ACP; the wrapper
+  // picks the transport, and permission sync does not apply.
+  const clientEnforced = isAutoRole(role) && opts.enforcement === 'client';
+  const wantsSync = !clientEnforced && (opts.sync_claude_permissions === 'deny-ask' || opts.sync_claude_permissions === 'all');
   if (!isAutoRole(role)) {
     argv.push('--transport', 'stream-json');
+  } else if (clientEnforced) {
+    argv.push('--enforce', 'client');
   } else if (opts.default_transport === 'acp') {
     argv.push('--transport', wantsSync ? 'stream-json' : 'acp');
+  }
+  if (isAutoRole(role) && answerDir) {
+    argv.push('--answer-dir', answerDir);
+  }
+  const answerTimeout = String(opts.permission_answer_timeout ?? '').trim();
+  if (clientEnforced && answerTimeout && answerTimeout !== '120') {
+    argv.push('--answer-timeout', answerTimeout);
+  }
+  if (isAutoRole(role) && !clientEnforced && opts.auto_route === 'settings') {
+    argv.push('--auto-route', 'settings');
   }
   if (typeof opts.default_agent === 'string' && opts.default_agent.trim()) {
     argv.push('--agent', opts.default_agent.trim());
   }
-  if (opts.sync_claude_permissions === 'deny-ask' || opts.sync_claude_permissions === 'all') {
+  if (wantsSync) {
     argv.push('--sync-claude-permissions', opts.sync_claude_permissions);
   }
   if (typeof opts.timeout === 'string' && opts.timeout.trim()) {
@@ -581,12 +596,19 @@ function formatCommandOutput(subcmd, stdout, stderr, exitCode) {
   return JSON.stringify(parsed, null, 2);
 }
 
+function approvalTarget(approval) {
+  const target = approval.command || approval.path || approval.url || '';
+  return target ? `${approval.tool || 'tool'}: ${target}` : (approval.tool || 'tool');
+}
+
 function buildToolUseBadge(run) {
   const parts = [`AGY ${run.role || 'worker'}`];
   if (run.mode) parts.push(run.mode);
   if (run.model) parts.push(run.model);
   if (Number.isFinite(run.steps) && run.steps > 0) parts.push(`${run.steps} step${run.steps === 1 ? '' : 's'}`);
-  if (run.activeTool) {
+  if (run.pendingApproval) {
+    parts.push(`awaiting approval (${approvalTarget(run.pendingApproval)})`);
+  } else if (run.activeTool) {
     parts.push(`running ${run.activeTool}`);
   } else if (run.status) {
     parts.push(run.status);
@@ -596,6 +618,9 @@ function buildToolUseBadge(run) {
 
 function buildSpinnerMessage(run) {
   const roleLabel = run.role || 'worker';
+  if (run.pendingApproval) {
+    return `AGY ${roleLabel}: awaiting approval for ${approvalTarget(run.pendingApproval)}`;
+  }
   if (run.activeTool) {
     const stepSuffix = Number.isFinite(run.steps) && run.steps > 0 ? ` (step ${run.steps})` : '';
     return `AGY ${roleLabel}: ${run.activeTool}${stepSuffix}`;
@@ -927,6 +952,32 @@ async function resolveActiveCwd($, run) {
   return '';
 }
 
+// One permission question from a client-enforced run: the person answers in
+// Claude Code's own dialog and the wrapper reads the answer file. A dismissed
+// dialog, a -p session or a failed write is a deny.
+async function answerPermissionRequest($, run, ev, answerDir) {
+  if (!answerDir || typeof ev.id !== 'string' || !/^perm-[A-Za-z0-9-]{8,80}$/.test(ev.id)) return 'deny';
+  const role = run.role || 'worker';
+  const target = approvalTarget(ev);
+  const rule = ev.rule ? ` Matched rule: ${ev.rule}.` : '';
+  const reason = ev.reason ? ` (${ev.reason})` : '';
+  const where = ev.sandbox_bypass === true ? ' outside the terminal sandbox, with full disk and network access' : '';
+  const question = `AGY ${role} asks to use ${target}${where}${reason}.${rule} Allow it once?`;
+  let decision = 'deny';
+  try {
+    const choice = await $.ui.ask(question, { options: ['Allow once', 'Deny'], header: 'AGY approve' });
+    decision = choice === 'Allow once' ? 'allow' : 'deny';
+  } catch {
+    decision = 'deny';
+  }
+  try {
+    await $.fs.write(joinPath(answerDir, `${ev.id}.json`), `${JSON.stringify({ decision })}\n`);
+  } catch {
+    return 'deny';
+  }
+  return decision;
+}
+
 async function writeCancelSignal($, cancelPath) {
   if (!cancelPath) return;
   try {
@@ -1188,8 +1239,19 @@ function applyProgressEvent(currentRun, ev) {
   } else if (ev.event === 'heartbeat') {
     if (Number.isFinite(ev.elapsed_ms)) next.elapsedMs = ev.elapsed_ms;
     if (Number.isFinite(ev.steps)) next.steps = Math.max(next.steps || 0, ev.steps);
+  } else if (ev.event === 'permission_request') {
+    next.pendingApproval = {
+      id: typeof ev.id === 'string' ? ev.id : '',
+      tool: ev.tool || 'tool',
+      command: typeof ev.command === 'string' ? ev.command : '',
+      path: typeof ev.path === 'string' ? ev.path : '',
+      url: typeof ev.url === 'string' ? ev.url : '',
+    };
+  } else if (ev.event === 'permission_resolved') {
+    if (!next.pendingApproval || next.pendingApproval.id === ev.id) next.pendingApproval = null;
   } else if (ev.event === 'done') {
     next.phase = 'done';
+    next.pendingApproval = null;
     next.activeTool = null;
     next.agyPid = null;
     next.agyStartedAt = null;
@@ -1214,6 +1276,12 @@ function progressEventToThinkingText(ev) {
   }
   if (ev.event === 'subagent') {
     return `[AGY subagents] ${ev.active ?? 0}/${ev.count ?? 0} active\n`;
+  }
+  if (ev.event === 'permission_request') {
+    return `[AGY approval] waiting for the person: ${approvalTarget(ev)}\n`;
+  }
+  if (ev.event === 'permission_resolved') {
+    return `[AGY approval] ${ev.decision === 'allow' ? 'allowed' : 'denied'} (${ev.source || 'person'})\n`;
   }
   return '';
 }
@@ -1491,6 +1559,7 @@ export function register(on, options) {
 
     const tempDir = await resolveTempDir($);
     const cancelPath = joinPath(tempDir, `agy-cancel-${sanitizeId(e.agentId)}-${sanitizeId(e.turnId)}.flag`);
+    const answerDir = joinPath(tempDir, `agy-answers-${sanitizeId(e.agentId)}-${sanitizeId(e.turnId)}`);
     const scriptPath = joinPath($.plugin.root, 'scripts/agy.mjs');
     const argv = buildRunArgv(
       scriptPath,
@@ -1499,6 +1568,7 @@ export function register(on, options) {
       run.role,
       run.conversationId,
       requestedModel ? { ...pluginOptions, default_model: requestedModel } : pluginOptions,
+      answerDir,
     );
 
     const startedNow = Date.now();
@@ -1591,6 +1661,11 @@ export function register(on, options) {
             if (thinkingText) {
               emittedThinking = true;
               yield { kind: 'thinking', index: 0, text: thinkingText };
+            }
+            // AGY waits on the answer, so the stream holds here until the
+            // person decides or the wrapper's own deadline denies it.
+            if (ev.event === 'permission_request' && isAutoRole(run.role)) {
+              await answerPermissionRequest($, run, ev, answerDir);
             }
           }
         }

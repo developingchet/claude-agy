@@ -105,6 +105,8 @@ function createModHarness({
   const paneOpens = [];
   const uiLogs = [];
   const paneCloses = [];
+  const uiAsks = [];
+  let askAnswer = async () => { throw new Error('dismissed'); };
   let paneOpenResult = { isPlaced: true };
 
   const stateStore = new Map();
@@ -221,6 +223,10 @@ function createModHarness({
       },
       toast() {},
       status() {},
+      async ask(question, opts) {
+        uiAsks.push({ question, opts });
+        return askAnswer(question, opts);
+      },
     },
   };
 
@@ -372,6 +378,8 @@ function createModHarness({
     paneOpens,
     uiLogs,
     paneCloses,
+    uiAsks,
+    setAskAnswer(fn) { askAnswer = fn; },
     setPaneOpenResult(result) { paneOpenResult = result; },
     setCwd(nextCwd) { currentCwd = nextCwd; },
     dispatch,
@@ -1397,5 +1405,99 @@ test('Mod 6. buildRunArgv does NOT forward manifest defaults as explicit CLI fla
     }
     // Because --transport was omitted, CLAUDE_PLUGIN_OPTION_DEFAULT_TRANSPORT=acp took effect!
     assert.match(step.result.answer, /ACP chunk 1/);
+  });
+});
+
+async function runClientEnforcedTurn(h, dir, agentId, turnId) {
+  await h.dispatch('session.start', { cwd: dir, surface: 'terminal', isInteractive: true }, async (e) => e);
+  await h.dispatch('agent.spawn', { subagentType: 'agy:worker', prompt: 'Build it.', cwd: dir }, async () => ({ agentId }));
+  await h.dispatch('turn.start', { agentId, turnId, text: 'Build it.' }, async (e) => e);
+  return h.dispatchStream('turn.step', { agentId, turnId, index: 0, model: 'test' }, async function* () { throw new Error('core'); });
+}
+
+function clientEnforcedHarness(dir, extraEnv = {}) {
+  const cfg = path.join(dir, 'claude-config');
+  fs.mkdirSync(cfg, { recursive: true });
+  fs.writeFileSync(path.join(cfg, 'settings.json'), JSON.stringify({ permissions: { deny: ['Bash(git push *)'] } }));
+  return createModHarness({
+    cwd: dir,
+    tempDir: dir,
+    options: { enforcement: 'client', permission_answer_timeout: 30, sync_claude_permissions: 'deny-ask' },
+    extraEnv: {
+      CLAUDE_CONFIG_DIR: cfg,
+      ProgramData: path.join(dir, 'no-managed'),
+      FAKE_AGY_SCENARIO: 'acp_client',
+      FAKE_AGY_ACP_STEPS: JSON.stringify([{ type: 'command', command: 'npm run build' }]),
+      ...extraEnv,
+    },
+  });
+}
+
+test('Mod 7. a permission_request from a client-enforced run is asked in Claude Code and answered through the answer file', async () => {
+  await withTempDir(async (dir) => {
+    const h = clientEnforcedHarness(dir);
+    h.setAskAnswer(async () => 'Allow once');
+    const step = await runClientEnforcedTurn(h, dir, 'client-agent', 'client-turn');
+
+    const argv = h.processSpawns.at(-1).argv;
+    assert.equal(argv[argv.indexOf('--enforce') + 1], 'client');
+    assert.equal(argv.includes('--sync-claude-permissions'), false, 'client enforcement replaces permission sync');
+    assert.equal(argv.includes('--transport'), false, 'the wrapper picks ACP for client enforcement');
+    assert.equal(argv[argv.indexOf('--answer-timeout') + 1], '30');
+    const answerDir = argv[argv.indexOf('--answer-dir') + 1];
+    assert.match(answerDir, /agy-answers-client-agent-client-turn$/);
+
+    assert.equal(h.uiAsks.length, 1);
+    assert.match(h.uiAsks[0].question, /npm run build/);
+    assert.deepEqual(h.uiAsks[0].opts.options, ['Allow once', 'Deny']);
+    const answer = h.writtenFiles.find((f) => f.path.startsWith(answerDir));
+    assert.ok(answer, 'an answer file is written');
+    assert.deepEqual(JSON.parse(answer.text), { decision: 'allow' });
+    assert.match(step.result.answer, /npm run build=allowed/);
+    assert.ok(step.chunks.some((c) => c.kind === 'thinking' && /\[AGY approval\] waiting/.test(c.text)));
+  });
+});
+
+test('Mod 8. a dismissed approval dialog writes deny and the run reports the denial; a sandbox bypass is named in the question', async () => {
+  await withTempDir(async (dir) => {
+    const h = clientEnforcedHarness(dir, {
+      FAKE_AGY_ACP_STEPS: JSON.stringify([{ type: 'command', command: 'npm run build', bypass: true }]),
+    });
+    const step = await runClientEnforcedTurn(h, dir, 'deny-agent', 'deny-turn');
+    assert.equal(h.uiAsks.length, 1);
+    assert.match(h.uiAsks[0].question, /outside the terminal sandbox, with full disk and network access/);
+    const answer = h.writtenFiles.find((f) => /agy-answers-deny-agent-deny-turn/.test(f.path));
+    assert.deepEqual(JSON.parse(answer.text), { decision: 'deny' });
+    assert.match(step.result.answer, /PERMISSION_DENIED|denied/i);
+  });
+});
+
+test('Mod 9. badges show a pending approval; read-only roles and auto_route are forwarded correctly', async () => {
+  await withTempDir(async (dir) => {
+    const h = createModHarness({ cwd: dir, tempDir: dir, options: { enforcement: 'client', auto_route: 'settings' } });
+    await h.dispatch('session.start', { cwd: dir, surface: 'terminal', isInteractive: true }, async (e) => e);
+    await h.dispatch('agent.spawn', { subagentType: 'agy:reviewer', prompt: 'Review.', cwd: dir }, async () => ({ agentId: 'ro-agent' }));
+    await h.dispatch('turn.start', { agentId: 'ro-agent', turnId: 'ro-turn', text: 'Review.' }, async (e) => e);
+    await h.dispatchStream('turn.step', { agentId: 'ro-agent', turnId: 'ro-turn', index: 0, model: 'test' }, async function* () { throw new Error('core'); });
+    const roArgv = h.processSpawns.at(-1).argv;
+    assert.equal(roArgv.includes('--enforce'), false);
+    assert.equal(roArgv.includes('--answer-dir'), false);
+    assert.equal(roArgv.includes('--auto-route'), false);
+
+    const h2 = createModHarness({ cwd: dir, tempDir: dir, options: { auto_route: 'settings' } });
+    await runClientEnforcedTurn(h2, dir, 'route-agent', 'route-turn');
+    const routeArgv = h2.processSpawns.at(-1).argv;
+    assert.equal(routeArgv[routeArgv.indexOf('--auto-route') + 1], 'settings');
+    assert.equal(routeArgv.includes('--enforce'), false);
+
+    const spinnerHook = h.hooks.find((x) => x.eventName === 'ui.render' && x.filter?.component === 'Spinner');
+    await h.$.state.set({ plugin: 'agy', key: 'runs' }, {
+      'a-1': {
+        agentId: 'a-1', role: 'worker', status: 'running', toolUseId: 'tu-a-1', mode: 'client', steps: 1,
+        pendingApproval: { id: 'perm-x', tool: 'run_command', command: 'npm run build', path: '', url: '' },
+      },
+    });
+    const rendered = await spinnerHook.handler(h.$, { requestId: 'a-1', props: {} }, async (e) => e);
+    assert.match(rendered.props.message, /awaiting approval for run_command: npm run build/);
   });
 });

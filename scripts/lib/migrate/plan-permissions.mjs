@@ -14,6 +14,19 @@ import {
 } from './permission-rules.mjs';
 
 /**
+ * Where a settings file's path rules resolve. Claude Code anchors `/path` at the
+ * working directory for repository settings and at the settings file's
+ * directory otherwise; user settings have no fixed working directory, so their
+ * relative paths stay relative to the AGY workspace root.
+ */
+function permissionContextFor(sf, scope, homeDir) {
+  if (scope === 'project') {
+    return { cwd: sf.repoRoot, settingsDir: sf.repoRoot, home: homeDir };
+  }
+  return { settingsDir: path.dirname(sf.path), home: homeDir };
+}
+
+/**
  * Hooks (~/.claude/settings.json + ~/.claude/settings.local.json)
  */
 export function planUserHooks(ctx) {
@@ -72,7 +85,7 @@ export function planPermissions(ctx) {
         if (!isRegularFile(settingsReal)) continue;
         const parsed = readJsonSafe(settingsReal);
         if (parsed.ok && parsed.data && typeof parsed.data === 'object') {
-          permSources.push({ path: settingsReal, label: repoSettingsPath, scope: 'project', data: parsed.data });
+          permSources.push({ path: settingsReal, label: repoSettingsPath, scope: 'project', repoRoot: repoRootReal, data: parsed.data });
         } else if (!parsed.ok) {
           warnings.push({
             category: 'settings',
@@ -90,24 +103,25 @@ export function planPermissions(ctx) {
   // Rule origin is kept so a project-scoped allow rule is never promoted into
   // the user-wide AGY settings file.
   const permissionScopes = new Map();
-  const permissionBaseDirs = new Map();
+  const permissionContexts = new Map();
   for (const sf of permSources) {
     const perms = sf.data.permissions;
     if (!perms || typeof perms !== 'object') continue;
-    const baseDir = path.dirname(sf.path);
     const scope = sf.scope === 'project' ? 'project' : 'user';
+    const ctx = permissionContextFor(sf, scope, paths.homeDir);
+    const ctxKey = JSON.stringify(ctx);
     const noteRule = (r, bucket) => {
       if (typeof r !== 'string' || !r.trim()) return;
       // Keyed by bucket too: the same rule text in another repo's deny list
       // must not resolve paths for this repo's allow list.
       const key = `${bucket}\0${r.trim()}`;
-      const bases = permissionBaseDirs.get(key) || [];
+      const bases = permissionContexts.get(key) || [];
       // The same rule text can come from several settings files; a relative
-      // path resolves against each of them, so keep every base directory.
-      if (!bases.some((b) => b.dir === baseDir && b.scope === scope)) {
-        bases.push({ dir: baseDir, scope });
+      // path resolves against each of them, so keep every context.
+      if (!bases.some((b) => b.key === ctxKey && b.scope === scope)) {
+        bases.push({ key: ctxKey, ctx, scope });
       }
-      permissionBaseDirs.set(key, bases);
+      permissionContexts.set(key, bases);
       const scopes = permissionScopes.get(key) || new Set();
       scopes.add(scope);
       permissionScopes.set(key, scopes);
@@ -150,17 +164,18 @@ export function planPermissions(ctx) {
           const scopes = permissionScopes.get(`${bucketKey}\0${rawRule}`);
           if (!scopes || ![...scopes].some((s) => onlyScopes.has(s))) continue;
         }
-        const allBases = permissionBaseDirs.get(`${bucketKey}\0${rawRule}`) || [{ dir: null, scope: 'user' }];
+        const allBases = permissionContexts.get(`${bucketKey}\0${rawRule}`) || [{ ctx: null, scope: 'user' }];
         const bases = onlyScopes ? allBases.filter((b) => onlyScopes.has(b.scope)) : allBases;
         let translatedAny = false;
         let lastFailure = null;
         for (const base of bases) {
-          const tr = translateClaudePermissionRule(rawRule, bucketKey, base.dir);
+          const tr = translateClaudePermissionRule(rawRule, bucketKey, base.ctx);
           if (tr.ok) {
             translatedAny = true;
-            if (!seen.has(tr.rule)) {
-              seen.add(tr.rule);
-              outArr.push(tr.rule);
+            for (const rule of tr.rules) {
+              if (seen.has(rule)) continue;
+              seen.add(rule);
+              outArr.push(rule);
             }
           } else {
             lastFailure = tr;
@@ -174,7 +189,7 @@ export function planPermissions(ctx) {
           category: tr?.blocked_wildcard ? 'permissions_broad_wildcard' : 'permissions_unconvertible',
           target: paths.geminiCliSettingsPath,
           message: tr?.blocked_wildcard
-            ? `Refused overly broad allow permission "${rawRule}": ${tr.reason}`
+            ? `Refused allow permission "${rawRule}": ${tr.detail}`
             : `Could not convert Claude permissions.${bucketKey} rule "${rawRule}": ${tr?.reason}`,
         });
       }
@@ -218,7 +233,7 @@ export function planPermissions(ctx) {
       { allow: allowRules, ask: askRules, deny: denyRules },
       proposedPermissions,
       applyPermissions,
-      permissionBaseDirs
+      permissionContexts
     );
     const stNotes = stageTextFile(
       notesPath,

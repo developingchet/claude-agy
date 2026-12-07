@@ -8,6 +8,10 @@ import { getEnvCaseInsensitive, isTestIsolation, normPath, readJsonSafe } from '
 export const EFFORT_LEVELS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 export const TRANSPORT_LEVELS = new Set(['stream-json', 'acp']);
 export const SYNC_PERMISSIONS_LEVELS = new Set(['off', 'deny-ask', 'all']);
+export const ENFORCEMENT_LEVELS = new Set(['agy', 'client']);
+export const AUTO_ROUTE_LEVELS = new Set(['flag', 'settings']);
+export const DEFAULT_ANSWER_TIMEOUT_SECONDS = 120;
+export const MAX_ANSWER_TIMEOUT_SECONDS = 3600;
 const PLUGIN_CONFIG_DEFAULTS = Object.freeze({
   default_model: '',
   default_effort: '',
@@ -19,6 +23,9 @@ const PLUGIN_CONFIG_DEFAULTS = Object.freeze({
   default_journal: true,
   default_agent: '',
   sync_claude_permissions: 'off',
+  enforcement: 'agy',
+  auto_route: 'flag',
+  permission_answer_timeout: String(DEFAULT_ANSWER_TIMEOUT_SECONDS),
 });
 const PLUGIN_CONFIG_ENV_MAP = Object.freeze([
   ['default_model', 'CLAUDE_PLUGIN_OPTION_DEFAULT_MODEL'],
@@ -31,6 +38,9 @@ const PLUGIN_CONFIG_ENV_MAP = Object.freeze([
   ['default_journal', 'CLAUDE_PLUGIN_OPTION_DEFAULT_JOURNAL'],
   ['default_agent', 'CLAUDE_PLUGIN_OPTION_DEFAULT_AGENT'],
   ['sync_claude_permissions', 'CLAUDE_PLUGIN_OPTION_SYNC_CLAUDE_PERMISSIONS'],
+  ['enforcement', 'CLAUDE_PLUGIN_OPTION_ENFORCEMENT'],
+  ['auto_route', 'CLAUDE_PLUGIN_OPTION_AUTO_ROUTE'],
+  ['permission_answer_timeout', 'CLAUDE_PLUGIN_OPTION_PERMISSION_ANSWER_TIMEOUT'],
 ]);
 const FORBIDDEN_PLUGIN_CONFIG_KEYS = new Set([
   'skip_permissions',
@@ -41,9 +51,12 @@ const FORBIDDEN_PLUGIN_CONFIG_KEYS = new Set([
 ]);
 
 // A cloned repository's .claude/settings*.json may not loosen enforcement.
-// These options decide which permission rules reach AGY and which transport
-// can enforce them, so only user settings and CLAUDE_PLUGIN_OPTION_* set them.
-const PROJECT_IGNORED_PLUGIN_CONFIG_KEYS = new Set(['sync_claude_permissions', 'default_transport']);
+// These options decide which permission rules reach AGY, which transport and
+// which side enforce them, and how Auto mode is requested, so only user
+// settings and CLAUDE_PLUGIN_OPTION_* set them.
+const PROJECT_IGNORED_PLUGIN_CONFIG_KEYS = new Set([
+  'sync_claude_permissions', 'default_transport', 'enforcement', 'auto_route',
+]);
 
 // Project settings may switch these on (more redaction, a fuller run record)
 // but not off.
@@ -138,6 +151,15 @@ export function validateNonNegInt(raw, label, { max = Infinity, rangeDesc = 'an 
   return n;
 }
 
+export function validateAnswerTimeout(raw, label) {
+  const n = validateNonNegInt(raw, label, {
+    max: MAX_ANSWER_TIMEOUT_SECONDS,
+    rangeDesc: `an integer 1..${MAX_ANSWER_TIMEOUT_SECONDS} seconds`,
+  });
+  if (n < 1) fail(`Invalid ${label} (must be an integer 1..${MAX_ANSWER_TIMEOUT_SECONDS} seconds)`);
+  return n;
+}
+
 function validateBooleanValue(raw, label) {
   if (typeof raw === 'boolean') return raw;
   if (typeof raw === 'string') {
@@ -189,6 +211,7 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
     timeout: null,
     stall_timeout: Number(PLUGIN_CONFIG_DEFAULTS.stall_timeout),
     digest_warn_chars: Number(PLUGIN_CONFIG_DEFAULTS.digest_warn_chars),
+    permission_answer_timeout: DEFAULT_ANSWER_TIMEOUT_SECONDS,
   };
 
   const applyOptionMap = (rawOptions, sourceLabel, { projectLayer = false } = {}) => {
@@ -255,6 +278,20 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
           lowerCase: true,
           hint: 'Hint: Expected "off", "deny-ask", or "all".',
         });
+      } else if (key === 'enforcement') {
+        resolved.enforcement = validateEnumOption(val, label, ENFORCEMENT_LEVELS, {
+          lowerCase: true,
+          hint: 'Hint: Expected "agy" or "client".',
+        });
+      } else if (key === 'auto_route') {
+        resolved.auto_route = validateEnumOption(val, label, AUTO_ROUTE_LEVELS, {
+          lowerCase: true,
+          hint: 'Hint: Expected "flag" or "settings".',
+        });
+      } else if (key === 'permission_answer_timeout') {
+        const n = validateAnswerTimeout(val, label);
+        parsed.permission_answer_timeout = n;
+        resolved.permission_answer_timeout = String(n);
       }
       appliedKeys.push(key);
     }

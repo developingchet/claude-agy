@@ -91,12 +91,15 @@ export function simpleGlob(text) {
 }
 
 /**
- * Split a command pattern into tokens. Unquoted `*` is a wildcard; quotes and
- * backslashes make characters literal.
+ * Split a command pattern into tokens. Unquoted `*` is a wildcard; quotes
+ * make characters literal, and so does a backslash in a Bash pattern. In a
+ * PowerShell pattern a backslash is a path separator and stays literal.
  * @param {string} text
+ * @param {import('./words.mjs').ShellKind} shell
  * @returns {{tokens: RuleToken[], hasOperators: boolean, error: string|null}}
  */
-function tokenizePattern(text) {
+function tokenizePattern(text, shell) {
+  const escapes = shell !== 'powershell';
   /** @type {RuleToken[]} */
   const tokens = [];
   /** @type {RuleToken|null} */
@@ -113,7 +116,7 @@ function tokenizePattern(text) {
     const c = text[i];
     if (quote) {
       if (c === quote) quote = '';
-      else if (quote === '"' && c === '\\' && '"\\$`'.includes(text[i + 1] ?? '')) lit(text[++i]);
+      else if (escapes && quote === '"' && c === '\\' && '"\\$`'.includes(text[i + 1] ?? '')) lit(text[++i]);
       else lit(c);
     } else if (c === ' ' || c === '\t') {
       if (cur) tokens.push(cur);
@@ -122,7 +125,7 @@ function tokenizePattern(text) {
       quote = c;
       cur ??= { parts: [], quoted: false };
       cur.quoted = true;
-    } else if (c === '\\' && i + 1 < text.length) {
+    } else if (escapes && c === '\\' && i + 1 < text.length) {
       lit(text[++i]);
     } else if (c === '*') {
       cur ??= { parts: [], quoted: false };
@@ -176,7 +179,7 @@ function emptyRule(source, list) {
 function fillCommand(rule, spec) {
   let pattern = spec.trim();
   if (pattern.endsWith(':*')) pattern = `${pattern.slice(0, -2)} *`;
-  const { tokens, hasOperators, error } = tokenizePattern(pattern);
+  const { tokens, hasOperators, error } = tokenizePattern(pattern, rule.shell ?? 'posix');
   if (error) rule.errors.push(error);
   rule.tokens = tokens;
   rule.hasOperators = hasOperators;

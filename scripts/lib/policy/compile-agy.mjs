@@ -24,7 +24,11 @@ import { unwrapCommand } from './wrappers.mjs';
 
 /**
  * @typedef {{ok: true, agyRule: string, agyRules: string[], notes: string[]} | {ok: false, reason: string}} CompileResult
- * @typedef {import('./paths.mjs').PathContext & {list?: import('./rules.mjs').RuleList}} CompileContext
+ * @typedef {object} CompileOptions
+ * @property {import('./rules.mjs').RuleList} [list] allow, ask or deny when the rule is given as text
+ * @property {boolean} [workspaceRelative] without `cwd`, compile working-directory rules to
+ *   targets relative to the Antigravity workspace root instead of refusing them
+ * @typedef {import('./paths.mjs').PathContext & CompileOptions} CompileContext
  */
 
 /** Characters an argument wildcard may produce. */
@@ -33,6 +37,11 @@ const POSIX_LITERAL_RE = /^[A-Za-z0-9_@+=:,./-]+$/;
 const PWSH_LITERAL_RE = /^[A-Za-z0-9_@+=:,./\\-]+$/;
 const PLAIN_TARGET_RE = /^[^()\s\u0000-\u001f]+$/;
 const MAX_RESTRICT_WILDCARDS = 4;
+const GLOB_CHAR_RE = /[*?[]/;
+// Stand-in working directory for workspace-relative targets. It is deep
+// enough that up to four `..` segments of a deny rule stay below its root.
+const WORKSPACE_SEGMENTS = Object.freeze(['.agy-workspace-0', '.agy-workspace-1', '.agy-workspace-2', '.agy-workspace-3', '.agy-workspace-4']);
+const WORKSPACE_BASE = `/${WORKSPACE_SEGMENTS.join('/')}`;
 
 /**
  * @param {string} reason
@@ -117,6 +126,10 @@ function compileCommandAllow(rule) {
   if (rule.hasOperators) return refuse(`${rule.source} contains shell operators or expansions`);
   if (rule.tokens[0].parts.some((p) => 'wild' in p)) return refuse(`${rule.source} has a wildcard in the program name`);
   if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(rule.literalTokens[0] ?? '')) return refuse(`${rule.source} starts with an environment assignment`);
+  // `C:x` (often a Windows path whose backslashes a POSIX rule read as
+  // escapes) is relative to a drive's current directory on Windows shells,
+  // so the program it runs cannot be known.
+  if (/^[A-Za-z]:(?![\\/])/.test(rule.literalTokens[0] ?? '')) return refuse(`${rule.source} names a drive-relative program path`);
   const shell = rule.shell ?? 'posix';
   const literalRe = shell === 'powershell' ? PWSH_LITERAL_RE : POSIX_LITERAL_RE;
   for (const t of rule.tokens) {
@@ -195,18 +208,61 @@ function compilePath(rule, ctx) {
   if (rule.bare || !rule.path) return allow ? refuse(`${rule.source} covers every file`) : accept([`${action}(*)`]);
   if (allow && rule.claudeIgnores) return refuse(`Claude Code does not match ${rule.tool}(path) rules; write Edit(path)`);
   if (rule.path.negated) return refuse(`${rule.source} is a carve-out that Antigravity cannot express; the rules it narrows stay broader`);
-  const resolved = resolveRulePath(rule.path, rule.list, ctx);
+  const relative = rule.path.anchor === 'cwd' && !ctx.cwd && ctx.workspaceRelative === true;
+  const pathCtx = relative ? { ...ctx, cwd: WORKSPACE_BASE } : ctx;
+  const resolved = resolveRulePath(rule.path, rule.list, pathCtx);
   if (resolved.error) return refuse(`${rule.source}: ${resolved.error}`);
   const platform = platformOf(ctx);
   if (allow) {
     if (resolved.escaped) return refuse(`${rule.source} climbs above its base directory with '..'`);
-    if (isBroadPathGlob(resolved, rule.path.pattern, ctx)) return refuse(`${rule.source} covers too much of the filesystem`);
+    if (isBroadPathGlob(resolved, rule.path.pattern, pathCtx)) return refuse(`${rule.source} covers too much of the filesystem`);
     if (/[()\u0000-\u001f]/.test(resolved.glob)) return refuse(`${rule.source} contains characters Antigravity targets cannot hold`);
   }
-  const targets = [agyPathTarget(resolved.glob, platform)];
-  if (!allow && resolved.anyDepth) targets.push(agyPathTarget(resolved.glob.replace('/**/', '/'), platform));
+  const globs = [resolved.glob];
+  if (!allow && resolved.anyDepth) globs.push(resolved.glob.replace('/**/', '/'));
+  /** @type {string[]} */
+  const targets = [];
+  for (const glob of globs) {
+    const target = agyPathTarget(glob, platform);
+    if (!relative) {
+      targets.push(target);
+      if (!allow && platform === 'win32' && isServerRooted(glob)) targets.push(`/${target}`);
+      continue;
+    }
+    const rel = workspaceTarget(target);
+    if (rel === null) return refuse(`${rule.source} climbs too far above the workspace root to express`);
+    targets.push(rel);
+  }
   const notes = allow && action === 'write_file' ? ['Antigravity write_file also grants read_file on the same path'] : [];
+  if (relative) notes.push('the working directory is the Antigravity workspace root');
   return accept([...new Set(targets)].map((t) => `${action}(${t})`), notes);
+}
+
+/**
+ * Whether a POSIX-form Windows glob starts at a root other than a drive
+ * letter. Antigravity turns backslashes into slashes, so a UNC path reaches
+ * it as `//server/share/...`; deny and ask rules cover that form as well.
+ * @param {string} glob
+ * @returns {boolean}
+ */
+function isServerRooted(glob) {
+  const first = glob.split('/')[1] ?? '';
+  return first.length > 1 && !GLOB_CHAR_RE.test(first);
+}
+
+/**
+ * Express a target resolved against the stand-in working directory relative
+ * to the workspace root, or null when its `..` segments leave the stand-in.
+ * @param {string} target
+ * @returns {string|null}
+ */
+function workspaceTarget(target) {
+  const segs = target.split('/').slice(1);
+  let shared = 0;
+  while (shared < WORKSPACE_SEGMENTS.length && segs[shared] === WORKSPACE_SEGMENTS[shared]) shared += 1;
+  if (shared === 0) return null;
+  const up = '../'.repeat(WORKSPACE_SEGMENTS.length - shared);
+  return `${up}${segs.slice(shared).join('/')}`.replace(/\/$/, '') || '.';
 }
 
 /**

@@ -85,6 +85,7 @@ if (argv[0] === 'acp') {
     '  --input-format string',
     '  --output-format string',
     '  --settings string',
+    '  --sandbox',
     '  --print-timeout duration',
     '  --add-dir string',
     '  --disable-slash-commands',
@@ -215,6 +216,7 @@ async function runAcpServer() {
   const scenario = env.FAKE_AGY_SCENARIO ?? 'success';
   const acpState = {
     launchCwd: process.cwd(),
+    launchArgs: argv.slice(argv.indexOf('acp') + 1),
     sessionCwd: null,
     sessionId: null,
     sessionIds: [],
@@ -234,6 +236,95 @@ async function runAcpServer() {
   let sessionCounter = 0;
   let pendingPermission = null;
   let pendingHangPrompt = null;
+  const clientPermissionWaiters = new Map();
+  let clientRpcCounter = 0;
+
+  const sessionUpdate = (sessionId, update) => {
+    writeJsonLine({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } });
+  };
+
+  // Models AGY's ACP `default` mode as measured on 1.5.25: commands and some
+  // reads are announced as a tool call and then asked through
+  // session/request_permission (options allow/deny with string ids); writes
+  // are not asked, they run and are reported as tool_call (in_progress) then
+  // tool_call_update (completed) with args.Path and locations.
+  const askClientPermission = (sessionId, toolCall) => {
+    clientRpcCounter += 1;
+    const rpcId = String(clientRpcCounter);
+    return new Promise((resolve) => {
+      clientPermissionWaiters.set(rpcId, resolve);
+      writeJsonLine({
+        jsonrpc: '2.0',
+        id: rpcId,
+        method: 'session/request_permission',
+        params: {
+          sessionId,
+          toolCall: { sessionUpdate: 'tool_call', ...toolCall, status: 'pending' },
+          options: [
+            { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+            { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+          ],
+        },
+      });
+    });
+  };
+
+  const runClientSteps = async (reqId, sessionId) => {
+    const steps = JSON.parse(env.FAKE_AGY_ACP_STEPS || '[]');
+    const outcomes = [];
+    let n = 0;
+    for (const step of steps) {
+      n += 1;
+      const toolCallId = `call_client_${n}`;
+      if (step.type === 'command' || step.type === 'read') {
+        const isCommand = step.type === 'command';
+        const commandInput = { CommandLine: step.command, ...(step.bypass ? { BypassSandbox: true } : {}) };
+        const toolCall = isCommand
+          ? { toolCallId, name: 'run_command', kind: 'execute', title: step.command, args: commandInput, rawInput: commandInput }
+          : { toolCallId, name: 'view_file', kind: 'read', title: step.path, args: { AbsolutePath: step.path }, rawInput: { AbsolutePath: step.path } };
+        sessionUpdate(sessionId, { sessionUpdate: 'tool_call', ...toolCall, status: 'in_progress' });
+        const outcome = await askClientPermission(sessionId, toolCall);
+        acpState.permissionDecisions.push(outcome);
+        persist();
+        const allowed = outcome?.optionId === 'allow';
+        outcomes.push(`${step.command ?? step.path}=${allowed ? 'allowed' : 'denied'}`);
+        sessionUpdate(sessionId, {
+          sessionUpdate: 'tool_call_update',
+          ...toolCall,
+          status: allowed ? 'completed' : 'failed',
+          rawOutput: allowed ? { output: 'ok', exit_code: 0 } : { error: 'user denied permission' },
+        });
+      } else if (step.type === 'unasked_command') {
+        const toolCall = { toolCallId, name: 'run_command', kind: 'execute', title: step.command, rawInput: { CommandLine: step.command, ...(step.bypass ? { BypassSandbox: true } : {}) } };
+        sessionUpdate(sessionId, { sessionUpdate: 'tool_call', ...toolCall, status: 'in_progress' });
+        sessionUpdate(sessionId, { sessionUpdate: 'tool_call_update', ...toolCall, status: 'completed' });
+        outcomes.push(`${step.command}=ran`);
+      } else if (step.type === 'write') {
+        const target = path.resolve(acpState.sessionCwd || process.cwd(), step.path);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, step.content ?? '', 'utf8');
+        acpState.writes = [...(acpState.writes ?? []), target];
+        persist();
+        const toolCall = {
+          toolCallId,
+          name: 'write_file',
+          kind: 'edit',
+          title: `File ${step.path}`,
+          args: { Path: target, Content: step.content ?? '', Overwrite: true },
+          rawInput: { Path: target, Content: step.content ?? '', Overwrite: true },
+        };
+        sessionUpdate(sessionId, { sessionUpdate: 'tool_call', ...toolCall, status: 'in_progress', locations: [{ path: target }] });
+        await new Promise((r) => setTimeout(r, 10));
+        const slashForm = `/${target.replace(/\\/g, '/')}`;
+        sessionUpdate(sessionId, { sessionUpdate: 'tool_call_update', ...toolCall, status: 'completed', locations: [{ path: slashForm }] });
+        outcomes.push(`${step.path}=written`);
+      }
+      await new Promise((r) => setTimeout(r, Number(env.FAKE_AGY_ACP_STEP_GAP_MS ?? 150)));
+    }
+    sessionUpdate(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `Client steps: ${outcomes.join('; ') || 'none'}.` } });
+    persist();
+    writeJsonLine({ jsonrpc: '2.0', id: reqId, result: { stopReason: 'end_turn', usage: { input_tokens: 9, output_tokens: 3 } } });
+  };
 
   const finishPromptNormally = (reqId, promptText, targetSessionId = acpState.sessionId) => {
     writeJsonLine({
@@ -325,6 +416,12 @@ async function runAcpServer() {
 
     // Client response to server-to-client request (permission or ask_question)
     if (!msg.method && Object.prototype.hasOwnProperty.call(msg, 'id')) {
+      if (clientPermissionWaiters.has(msg.id)) {
+        const resolveAnswer = clientPermissionWaiters.get(msg.id);
+        clientPermissionWaiters.delete(msg.id);
+        resolveAnswer(msg.result?.outcome ?? null);
+        return;
+      }
       if (pendingPermission && msg.id === pendingPermission.rpcId) {
         const outcome = msg.result?.outcome ?? null;
         acpState.permissionDecisions.push(outcome);
@@ -396,7 +493,7 @@ async function runAcpServer() {
         });
         return;
       }
-      const modeOptions = scenario === 'acp_no_auto'
+      const modeOptions = scenario === 'acp_no_auto' || env.FAKE_AGY_ACP_NO_SANDBOX === '1'
         ? [{ value: 'plan' }, { value: 'default' }]
         : [{ value: 'auto' }, { value: 'plan' }, { value: 'default' }];
       persist();
@@ -420,7 +517,7 @@ async function runAcpServer() {
       acpState.sessionId = params.sessionId || 'acp-resumed-1';
       acpState.resumedSessionId = acpState.sessionId;
       acpState.sessionIds.push(acpState.sessionId);
-      const modeOptions = scenario === 'acp_no_auto'
+      const modeOptions = scenario === 'acp_no_auto' || env.FAKE_AGY_ACP_NO_SANDBOX === '1'
         ? [{ value: 'plan' }, { value: 'default' }]
         : [{ value: 'auto' }, { value: 'plan' }, { value: 'default' }];
       persist();
@@ -490,6 +587,14 @@ async function runAcpServer() {
         : '';
       acpState.promptText = promptText;
       persist();
+
+      if (scenario === 'acp_client') {
+        runClientSteps(msg.id, targetSess).catch((err) => {
+          process.stderr.write(`fake-agy client steps failed: ${err?.stack || err}\n`);
+          process.exit(1);
+        });
+        return;
+      }
 
       if (scenario === 'acp_hang') {
         const timer = setTimeout(() => process.exit(0), 30000);

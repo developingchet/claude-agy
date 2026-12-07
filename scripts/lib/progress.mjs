@@ -258,6 +258,18 @@ function normalizeToolState(rawState, fallback = 'ACTIVE') {
   return s || fallback;
 }
 
+// One `AGY_PROGRESS:` line on stderr. Permission questions use it even
+// without --stream-progress: a person can only answer what they can see.
+export function writeProgressLine(payload) {
+  try {
+    let json = JSON.stringify(payload);
+    if (Buffer.byteLength(json, 'utf8') > 2048 && typeof payload.preview === 'string') {
+      json = JSON.stringify({ ...payload, preview: payload.preview.slice(0, 64) });
+    }
+    process.stderr.write(`AGY_PROGRESS: ${json}\n`);
+  } catch {}
+}
+
 export function createStreamProgressEmitter(enabled, meta, env = process.env) {
   if (!enabled) {
     const noop = () => {};
@@ -278,15 +290,7 @@ export function createStreamProgressEmitter(enabled, meta, env = process.env) {
   const subagentStates = new Map();
   let lastSubagentSig = '';
 
-  const emitLine = (payload) => {
-    try {
-      let json = JSON.stringify(payload);
-      if (Buffer.byteLength(json, 'utf8') > 2048 && typeof payload.preview === 'string') {
-        json = JSON.stringify({ ...payload, preview: payload.preview.slice(0, 64) });
-      }
-      process.stderr.write(`AGY_PROGRESS: ${json}\n`);
-    } catch {}
-  };
+  const emitLine = writeProgressLine;
 
   // started_at lets a later kill-pids call (`<pid>@<started_at>`) tell this
   // process from an unrelated one that reused its PID.
