@@ -596,9 +596,24 @@ function formatCommandOutput(subcmd, stdout, stderr, exitCode) {
   return JSON.stringify(parsed, null, 2);
 }
 
+// Control, bidirectional and zero-width characters become visible escapes, so
+// a request cannot forge lines or hide text in the approval question.
+function visibleText(text) {
+  return String(text)
+    .replace(/\r\n|\r|\n/g, ' \u23CE ')
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
 function approvalTarget(approval) {
-  const target = approval.command || approval.path || approval.url || '';
-  return target ? `${approval.tool || 'tool'}: ${target}` : (approval.tool || 'tool');
+  const paths = Array.isArray(approval.paths) ? approval.paths.filter((p) => typeof p === 'string') : [];
+  let target = approval.command || approval.url || '';
+  if (!target && paths.length > 0) {
+    const more = Number.isFinite(approval.path_count) && approval.path_count > paths.length ? ` and ${approval.path_count - paths.length} more` : '';
+    target = `${paths.join(', ')}${more}`;
+  }
+  if (!target) target = approval.path || '';
+  const tool = visibleText(approval.tool || 'tool');
+  return target ? `${tool}: ${visibleText(target)}` : tool;
 }
 
 function buildToolUseBadge(run) {
@@ -959,8 +974,8 @@ async function answerPermissionRequest($, run, ev, answerDir) {
   if (!answerDir || typeof ev.id !== 'string' || !/^perm-[A-Za-z0-9-]{8,80}$/.test(ev.id)) return 'deny';
   const role = run.role || 'worker';
   const target = approvalTarget(ev);
-  const rule = ev.rule ? ` Matched rule: ${ev.rule}.` : '';
-  const reason = ev.reason ? ` (${ev.reason})` : '';
+  const rule = ev.rule ? ` Matched rule: ${visibleText(ev.rule)}.` : '';
+  const reason = ev.reason ? ` (${visibleText(ev.reason)})` : '';
   const where = ev.sandbox_bypass === true ? ' outside the terminal sandbox, with full disk and network access' : '';
   const question = `AGY ${role} asks to use ${target}${where}${reason}.${rule} Allow it once?`;
   let decision = 'deny';

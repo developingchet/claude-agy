@@ -488,10 +488,13 @@ export async function runAgyAcpTurn({
     const kind = update.sessionUpdate ?? update.type ?? null;
     resetStallTimer();
 
-    if (policyBroker && (kind === 'tool_call' || kind === 'tool_call_update') && !st.policyStopped) {
+    // Tool calls are audited until the tree has exited, not only until the
+    // first stop: a refused write made while the stop is under way must still
+    // be recorded and reverted.
+    if (policyBroker && (kind === 'tool_call' || kind === 'tool_call_update')) {
       let verdict = { kill: false };
       try { verdict = policyBroker.audit(update); } catch { verdict = { kill: true }; }
-      if (verdict.kill) {
+      if (verdict.kill && !st.policyStopped) {
         st.policyStopped = true;
         brokerAbort.abort();
         void triggerKill();

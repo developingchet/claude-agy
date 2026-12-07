@@ -234,6 +234,9 @@ function compilePath(rule, ctx) {
     targets.push(rel);
   }
   const notes = allow && action === 'write_file' ? ['Antigravity write_file also grants read_file on the same path'] : [];
+  if (allow && !relative && platform === 'win32' && globs.some((g) => /^\/[a-z](?:\/|$)/.test(g))) {
+    notes.push('Antigravity drops the drive letter, so the rule also covers the same path on other drives');
+  }
   if (relative) notes.push('the working directory is the Antigravity workspace root');
   return accept([...new Set(targets)].map((t) => `${action}(${t})`), notes);
 }

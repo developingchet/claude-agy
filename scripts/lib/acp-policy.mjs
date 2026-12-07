@@ -6,9 +6,14 @@
 // stream instead: a refused write stops the run at once and is reverted from
 // the pre-run workspace copy when it lies in the workspace.
 //
-// Defaults when no rule matches: a write inside the workspace is allowed, a
-// write outside it is refused (stop, reported unreverted), and a command,
-// read or other request goes to the person.
+// Defaults when no rule matches: a write inside the workspace is allowed
+// unless it touches a protected path (`.git`, agent and editor configuration,
+// agent instruction files), a write outside it is refused (stop, reported
+// unreverted), and a command, read or other request goes to the person.
+//
+// Reads and fetches AGY runs without asking are checked once they finish: one
+// a deny or ask rule covers stops the run. The disclosure cannot be undone;
+// the stop keeps it from going further.
 //
 // Commands run in AGY's terminal sandbox. A command that asks to bypass it
 // (`BypassSandbox`) goes to the person even when an allow rule covers it: the
@@ -37,12 +42,14 @@ import { normalizeReportedPath, resolveRealPath } from './workspace-guard.mjs';
  * @property {string} tool
  * @property {string} target
  * @property {'allow'|'deny'} decision
- * @property {'rule'|'default'|'person'|'timeout'|'no-answer-channel'|'aborted'|'invalid'} source
+ * @property {'rule'|'default'|'person'|'timeout'|'no-answer-channel'|'aborted'|'invalid'|'too-long'} source
  * @property {string|null} rule
  *
  * @typedef {object} PolicyViolation
  * @property {string} tool
+ * @property {'write'|'read'|'fetch'|'command'} access
  * @property {string} [path]
+ * @property {string} [url]
  * @property {string} [command]
  * @property {'deny'|'ask'} decision
  * @property {string|null} rule
@@ -52,12 +59,27 @@ import { normalizeReportedPath, resolveRealPath } from './workspace-guard.mjs';
  */
 
 const WRITE_KINDS = new Set(['edit', 'delete', 'move']);
-const WRITE_TOOL_RE = /^(?:write_file|write_to_file|create_file|edit_file|replace_file_content|multi_replace_file_content|replace_in_file|delete_file|move_file|rename_file)$/i;
+const WRITE_TOOL_RE = /^(?:write_file|write_to_file|create_file|edit_file|replace_file_content|multi_replace_file_content|replace_in_file|delete_file|move_file|rename_file|apply_patch|multi_edit|multiedit|notebook_edit|edit_notebook|str_replace|str_replace_editor|insert_edit_into_file|create_directory|delete_directory)$/i;
 const READ_TOOL_RE = /^(?:view_file|read_file|view_file_outline|list_dir|grep_search|find_by_name)$/i;
 const COMMAND_TOOL_RE = /^(?:run_command|run_shell_command|execute_command)$/i;
 const FETCH_TOOL_RE = /^(?:read_url_content|read_url|fetch_url|web_fetch)$/i;
-const PATH_KEYS = ['Path', 'path', 'TargetFile', 'AbsolutePath', 'file_path', 'filePath', 'SearchPath', 'DirectoryPath', 'Destination', 'Source'];
+const PATH_KEYS = new Set(['Path', 'path', 'TargetFile', 'AbsolutePath', 'file_path', 'filePath', 'SearchPath', 'DirectoryPath', 'Destination', 'Source', 'paths', 'Paths']);
+// Argument names that carry a path whatever tool reports them: FilePath,
+// TargetDirectory, notebook_path, Uri, OldPath and the like.
+const PATH_KEY_RE = /(?:path|uri|directory|destination|target_?file)$/i;
+const PATCH_KEY_RE = /^(?:patch|input|diff|Patch|Input|Diff)$/;
+const BYPASS_KEY_RE = /^bypass_?sandbox$/i;
 const FINISHED_STATUSES = new Set(['completed', 'failed', 'done', 'error']);
+
+// Writes here change what runs or instructs agents later, outside any
+// sandbox; `.git` is also outside the pre-run copy, so a write there cannot
+// be reverted. Without a rule that allows it, such a write is refused.
+const PROTECTED_DIRS = new Set(['.git', '.claude', '.gemini', '.agents', '.vscode', '.idea', '.husky', '.githooks']);
+const PROTECTED_FILES = new Set(['.mcp.json', '.envrc', 'claude.md', 'claude.local.md', 'agents.md', 'gemini.md']);
+
+const COMMAND_SHOW_MAX = 4000;
+const FIELD_SHOW_MAX = 600;
+const PATHS_SHOWN = 8;
 
 /**
  * @param {unknown} v
@@ -68,53 +90,107 @@ function obj(v) {
 }
 
 /**
+ * Paths named in a patch body (`*** Update File: x`, `+++ b/x`).
+ * @param {string} text
+ * @returns {string[]}
+ */
+function patchPaths(text) {
+  /** @type {string[]} */
+  const out = [];
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^\*\*\* (?:Add|Update|Delete) File: (.+)$/.exec(line)
+      ?? /^\*\*\* Move to: (.+)$/.exec(line)
+      ?? /^(?:\+\+\+|---) (?:[ab]\/)?(.+?)(?:\t.*)?$/.exec(line);
+    if (m && m[1].trim() && m[1].trim() !== '/dev/null') out.push(m[1].trim());
+  }
+  return out;
+}
+
+/**
+ * Whether a path lies under a protected directory or is a protected file.
+ * @param {string} p
+ * @returns {boolean}
+ */
+export function isProtectedPath(p) {
+  const segs = p.split(/[\\/]+/).filter(Boolean).map((s) => s.toLowerCase());
+  if (segs.length === 0) return false;
+  if (PROTECTED_FILES.has(segs[segs.length - 1])) return true;
+  return segs.slice(0, -1).some((s) => PROTECTED_DIRS.has(s)) || PROTECTED_DIRS.has(segs[segs.length - 1]);
+}
+
+/**
  * Describe a tool call from a permission request or a session update.
  * @param {unknown} rawCall
+ * @param {{cwd?: string|null}} [opts] session directory relative paths resolve against
  * @returns {ToolRequest}
  */
-export function describeToolCall(rawCall) {
+export function describeToolCall(rawCall, { cwd = null } = {}) {
   const call = obj(rawCall);
   const input = { ...obj(call.args), ...obj(call.rawInput) };
   const tool = String(call.name ?? call.title ?? call.kind ?? 'unknown_tool');
   const kind = String(call.kind ?? '').toLowerCase();
-  /** @type {string[]} */
-  const paths = [];
-  // Both the reported path and its real location are judged, so a link inside
-  // the workspace cannot carry a write past a rule on its target.
-  const addPath = (/** @type {unknown} */ raw) => {
-    const p = normalizeReportedPath(raw);
-    if (!p) return;
-    for (const candidate of [p, resolveRealPath(p)]) {
-      if (!paths.includes(candidate)) paths.push(candidate);
-    }
-  };
-  for (const key of PATH_KEYS) addPath(input[key]);
-  if (Array.isArray(call.locations)) for (const loc of call.locations) addPath(obj(loc).path);
-  const commandText = input.CommandLine ?? input.command ?? input.Command ?? null;
-  const urlText = input.Url ?? input.url ?? input.URL ?? null;
   const name = String(call.name ?? '');
   let reqKind = /** @type {ToolRequest['kind']} */ ('other');
   if (kind === 'execute' || COMMAND_TOOL_RE.test(name)) reqKind = 'command';
   else if (WRITE_KINDS.has(kind) || WRITE_TOOL_RE.test(name)) reqKind = 'write';
   else if (kind === 'fetch' || FETCH_TOOL_RE.test(name)) reqKind = 'fetch';
   else if (kind === 'read' || kind === 'search' || READ_TOOL_RE.test(name)) reqKind = 'read';
+
+  /** @type {string[]} */
+  const paths = [];
+  // Both the reported path and its real location are judged, so a link inside
+  // the workspace cannot carry a write past a rule on its target.
+  const addPath = (/** @type {unknown} */ raw) => {
+    const p = normalizeReportedPath(raw, cwd);
+    if (!p) return;
+    for (const candidate of [p, resolveRealPath(p)]) {
+      if (!paths.includes(candidate)) paths.push(candidate);
+    }
+  };
+  for (const [key, value] of Object.entries(input)) {
+    if (reqKind !== 'command' && (PATH_KEYS.has(key) || PATH_KEY_RE.test(key))) {
+      if (Array.isArray(value)) value.forEach(addPath);
+      else if (typeof value === 'string' && !/[\r\n]/.test(value)) addPath(value);
+    } else if (reqKind === 'write' && PATCH_KEY_RE.test(key) && typeof value === 'string') {
+      patchPaths(value).forEach(addPath);
+    }
+  }
+  if (Array.isArray(call.locations)) for (const loc of call.locations) addPath(obj(loc).path);
+  const commandText = input.CommandLine ?? input.command ?? input.Command ?? null;
+  const urlText = input.Url ?? input.url ?? input.URL ?? null;
+  const bypass = Object.entries(input).some(([k, v]) => BYPASS_KEY_RE.test(k)
+    && (v === true || v === 1 || (typeof v === 'string' && /^(?:true|1|yes)$/i.test(v.trim()))));
   return {
     kind: reqKind,
     tool,
     command: typeof commandText === 'string' ? commandText : null,
     paths,
     url: typeof urlText === 'string' ? urlText : null,
-    bypassSandbox: reqKind === 'command' && (input.BypassSandbox === true || input.bypassSandbox === true || input.BypassSandbox === 'true'),
+    bypassSandbox: reqKind === 'command' && bypass,
   };
 }
 
 /**
- * Keep a progress line under the stream's line budget.
+ * Text as the person will see it: control, bidirectional and zero-width
+ * characters become visible escapes, so a request cannot forge lines or hide
+ * part of itself in the approval question.
  * @param {string} text
  * @returns {string}
  */
-function clip(text) {
-  return text.length > 600 ? `${text.slice(0, 597)}...` : text;
+export function visibleText(text) {
+  return text
+    .replace(/\r\n|\r|\n/g, ' \u23CE ')
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
+/**
+ * @param {string} text
+ * @param {number} [max]
+ * @returns {string}
+ */
+function shown(text, max = FIELD_SHOW_MAX) {
+  const v = visibleText(text);
+  return v.length > max ? `${v.slice(0, max - 3)}...` : v;
 }
 
 /**
@@ -147,10 +223,16 @@ export function createAcpPolicyBroker({
   /** @type {Set<string>} */
   const auditedWrites = new Set();
   /** @type {Set<string>} */
-  const auditedCommands = new Set();
+  const auditedCalls = new Set();
+  /** @type {Set<string>} */
+  const writesWithPaths = new Set();
   let finalized = false;
 
+  const describe = (/** @type {unknown} */ call) => describeToolCall(call, { cwd: ctx.cwd });
   const isInside = (/** @type {string} */ p) => (guard ? guard.isInside(p) : false);
+  // An unmatched write is allowed by default only inside the workspace and
+  // off the protected paths.
+  const defaultAllowsWrite = (/** @type {string} */ p) => isInside(p) && !isProtectedPath(p);
 
   /**
    * Rule decision for a request, before any person is asked.
@@ -181,22 +263,97 @@ export function createAcpPolicyBroker({
   const askPerson = async (req, d, signal) => {
     const base = { tool: req.tool, target: targetOf(req), rule: d.rule };
     if (!answerDir) return { ...base, decision: 'deny', source: 'no-answer-channel' };
+    // A command the question cannot show in full is refused rather than asked
+    // about by its first part.
+    if (req.command !== null && visibleText(req.command).length > COMMAND_SHOW_MAX) {
+      return { ...base, decision: 'deny', source: 'too-long' };
+    }
     const id = newRequestId();
     emit({
       event: 'permission_request',
       id,
-      tool: req.tool,
-      ...(req.command !== null ? { command: clip(req.command) } : {}),
-      ...(req.paths.length > 0 ? { path: clip(req.paths[0]) } : {}),
-      ...(req.url !== null ? { url: clip(req.url) } : {}),
+      tool: shown(req.tool, 120),
+      ...(req.command !== null ? { command: visibleText(req.command) } : {}),
+      ...(req.paths.length > 0 ? {
+        path: shown(req.paths[0]),
+        paths: req.paths.slice(0, PATHS_SHOWN).map((p) => shown(p)),
+        path_count: req.paths.length,
+      } : {}),
+      ...(req.url !== null ? { url: shown(req.url) } : {}),
       ...(req.bypassSandbox ? { sandbox_bypass: true } : {}),
-      reason: clip(d.reason),
-      rule: d.rule,
+      reason: shown(d.reason),
+      rule: d.rule === null ? null : shown(d.rule),
       timeout_ms: answerTimeoutMs,
     });
     const answer = await waitForAnswer({ answerDir, id, timeoutMs: answerTimeoutMs, signal });
     emit({ event: 'permission_resolved', id, decision: answer.decision, source: answer.source });
     return { ...base, decision: answer.decision, source: answer.source };
+  };
+
+  /**
+   * @param {ToolRequest} req
+   * @param {string} callId
+   * @param {Record<string, unknown>} call
+   * @returns {boolean} kill
+   */
+  const auditWrite = (req, callId, call) => {
+    let kill = false;
+    if (req.paths.length > 0) writesWithPaths.add(callId);
+    for (const p of req.paths) {
+      const key = `${callId}\0${p}`;
+      if (auditedWrites.has(key)) continue;
+      auditedWrites.add(key);
+      const d = decidePath('Edit', p, rules, ctx);
+      if (d.decision === 'allow' || (d.decision === 'ask' && !d.ruleMatched && defaultAllowsWrite(p))) continue;
+      let reason = d.reason;
+      if (!d.ruleMatched) reason = isInside(p) ? 'unmatched write to a protected path' : 'unmatched write outside the workspace';
+      violations.push({ tool: req.tool, access: 'write', path: p, decision: d.decision === 'deny' ? 'deny' : 'ask', rule: d.rule, reason, reverted: false });
+      kill = true;
+    }
+    const finished = FINISHED_STATUSES.has(String(call.status ?? '').toLowerCase());
+    if (finished && !writesWithPaths.has(callId) && !auditedCalls.has(callId)) {
+      auditedCalls.add(callId);
+      violations.push({ tool: req.tool, access: 'write', decision: 'ask', rule: null, reason: 'the write names no path the policy can check', reverted: false });
+      kill = true;
+    }
+    return kill;
+  };
+
+  /**
+   * Reads, fetches and commands that ran without a permission request.
+   * @param {ToolRequest} req
+   * @param {string} callId
+   * @returns {boolean} kill
+   */
+  const auditUnasked = (req, callId) => {
+    const key = callId || `${req.kind}\0${targetOf(req)}`;
+    if (auditedCalls.has(key)) return false;
+    auditedCalls.add(key);
+    if (req.kind === 'command') {
+      // A command that finished without a permission request bypassed the
+      // policy; it cannot be undone, so the run stops.
+      const d = decideCommand(req.command ?? '', rules, ctx);
+      if (d.decision === 'allow' && !req.bypassSandbox && callId) return false;
+      const why = !callId ? 'no tool call id' : `${req.bypassSandbox ? 'outside the terminal sandbox: ' : ''}${d.reason}`;
+      violations.push({ tool: req.tool, access: 'command', command: req.command ?? req.tool, decision: d.decision === 'deny' ? 'deny' : 'ask', rule: d.rule, reason: `ran without a permission request (${why})`, reverted: false });
+      return true;
+    }
+    if (req.kind === 'read') {
+      for (const p of req.paths) {
+        const d = decidePath('Read', p, rules, ctx);
+        if (!d.ruleMatched || d.decision === 'allow') continue;
+        violations.push({ tool: req.tool, access: 'read', path: p, decision: d.decision === 'deny' ? 'deny' : 'ask', rule: d.rule, reason: `read without a permission request: ${d.reason}`, reverted: false });
+        return true;
+      }
+      return false;
+    }
+    if (req.kind === 'fetch' && req.url) {
+      const d = decideUrl(req.url, rules);
+      if (!d.ruleMatched || d.decision === 'allow') return false;
+      violations.push({ tool: req.tool, access: 'fetch', url: req.url, decision: d.decision === 'deny' ? 'deny' : 'ask', rule: d.rule, reason: `fetched without a permission request: ${d.reason}`, reverted: false });
+      return true;
+    }
+    return false;
   };
 
   return {
@@ -208,7 +365,7 @@ export function createAcpPolicyBroker({
      */
     async decide(params, signal = null) {
       const call = obj(obj(params).toolCall);
-      const req = describeToolCall(call);
+      const req = describe(call);
       const callId = call.toolCallId ?? call.id;
       if (typeof callId === 'string') answeredCalls.add(callId);
       const ruled = ruleDecision(req);
@@ -219,7 +376,7 @@ export function createAcpPolicyBroker({
       let record;
       if (d.decision === 'allow' || d.decision === 'deny') {
         record = { tool: req.tool, target: targetOf(req), decision: d.decision, source: 'rule', rule: d.rule };
-      } else if (!d.ruleMatched && req.kind === 'write' && req.paths.length > 0 && req.paths.every(isInside)) {
+      } else if (!d.ruleMatched && req.kind === 'write' && req.paths.length > 0 && req.paths.every(defaultAllowsWrite)) {
         record = { tool: req.tool, target: targetOf(req), decision: 'allow', source: 'default', rule: null };
       } else {
         record = await askPerson(req, d, signal);
@@ -230,52 +387,19 @@ export function createAcpPolicyBroker({
 
     /**
      * Audit a `tool_call` or `tool_call_update`. Returns kill: true when the
-     * run must stop at once.
+     * run must stop at once. Keep calling it until the process tree has
+     * exited, so writes made while the stop is under way are still recorded.
      * @param {unknown} update
      * @returns {{kill: boolean}}
      */
     audit(update) {
       const call = obj(update);
-      const req = describeToolCall(call);
+      const req = describe(call);
       const callId = String(call.toolCallId ?? call.id ?? '');
-      let kill = false;
-      if (req.kind === 'write') {
-        for (const p of req.paths) {
-          const key = `${callId}\0${p}`;
-          if (auditedWrites.has(key)) continue;
-          auditedWrites.add(key);
-          const d = decidePath('Edit', p, rules, ctx);
-          const inside = isInside(p);
-          if (d.decision === 'allow' || (d.decision === 'ask' && !d.ruleMatched && inside)) continue;
-          violations.push({
-            tool: req.tool,
-            path: p,
-            decision: d.decision === 'deny' ? 'deny' : 'ask',
-            rule: d.rule,
-            reason: d.ruleMatched ? d.reason : 'unmatched write outside the workspace',
-            reverted: false,
-          });
-          kill = true;
-        }
-      } else if (req.kind === 'command' && callId && !answeredCalls.has(callId) && !auditedCommands.has(callId)
-        && FINISHED_STATUSES.has(String(call.status ?? '').toLowerCase())) {
-        // A command that finished without a permission request bypassed the
-        // policy; it cannot be undone, so the run stops.
-        auditedCommands.add(callId);
-        const d = decideCommand(req.command ?? '', rules, ctx);
-        if (d.decision !== 'allow' || req.bypassSandbox) {
-          violations.push({
-            tool: req.tool,
-            command: req.command ?? req.tool,
-            decision: d.decision === 'deny' ? 'deny' : 'ask',
-            rule: d.rule,
-            reason: `ran without a permission request${req.bypassSandbox ? ' outside the terminal sandbox' : ''}: ${d.reason}`,
-            reverted: false,
-          });
-          kill = true;
-        }
-      }
-      return { kill };
+      if (req.kind === 'write') return { kill: auditWrite(req, callId, call) };
+      const finished = FINISHED_STATUSES.has(String(call.status ?? '').toLowerCase());
+      if (!finished || (callId && answeredCalls.has(callId))) return { kill: false };
+      return { kill: auditUnasked(req, callId) };
     },
 
     /**
@@ -287,7 +411,14 @@ export function createAcpPolicyBroker({
       if (!finalized) {
         finalized = true;
         for (const v of violations) {
-          if (!v.path) continue;
+          if (v.access !== 'write') {
+            v.revert_detail = v.access === 'command' ? 'a command cannot be undone' : 'a disclosure cannot be undone';
+            continue;
+          }
+          if (!v.path) {
+            v.revert_detail = 'no path was reported, so nothing could be restored';
+            continue;
+          }
           const res = guard ? guard.restore(v.path) : { reverted: false, detail: 'no workspace copy was taken' };
           v.reverted = res.reverted;
           v.revert_detail = res.detail;

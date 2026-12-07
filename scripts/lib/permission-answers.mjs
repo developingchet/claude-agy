@@ -27,7 +27,7 @@ export function newRequestId() {
  */
 function readAnswer(file) {
   let st;
-  try { st = fs.statSync(file); } catch { return null; }
+  try { st = fs.lstatSync(file); } catch { return null; }
   if (!st.isFile() || st.size > MAX_ANSWER_BYTES) return { decision: 'deny', source: 'invalid' };
   let text;
   try { text = fs.readFileSync(file, 'utf8'); } catch { return null; }

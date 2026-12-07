@@ -23,6 +23,7 @@ const SKIP_DIRS = new Set(['.git', 'node_modules']);
 /**
  * @typedef {object} GuardRoot
  * @property {string} abs
+ * @property {string} realAbs real path of the root, the base of every manifest key
  * @property {string} key normalized absolute path
  * @property {string|null} realKey normalized real path
  * @property {boolean} git
@@ -59,13 +60,16 @@ function git(cwd, args, env) {
 
 /**
  * Normalize a path as AGY reports it: `file://` URIs and the `/C:/...` form
- * become plain absolute paths.
+ * become plain absolute paths, and a relative path resolves against the
+ * session's working directory. Surrounding whitespace is kept: the file
+ * system keeps it too.
  * @param {unknown} raw
+ * @param {string|null} [base] directory a relative path resolves against
  * @returns {string|null}
  */
-export function normalizeReportedPath(raw) {
+export function normalizeReportedPath(raw, base = null) {
   if (typeof raw !== 'string' || !raw.trim() || raw.includes('\0')) return null;
-  let p = raw.trim();
+  let p = raw;
   if (/^file:\/\//i.test(p)) {
     try {
       p = decodeURIComponent(new URL(p).pathname);
@@ -74,32 +78,44 @@ export function normalizeReportedPath(raw) {
     }
   }
   if (/^\/[A-Za-z]:[\\/]/.test(p)) p = p.slice(1);
-  return path.resolve(p);
+  return base ? path.resolve(base, p) : path.resolve(p);
 }
+
+const MAX_LINK_HOPS = 40;
 
 /**
  * Where a path really lands: the nearest existing ancestor is resolved through
  * symlinks and junctions, and the segments that do not exist yet are appended.
- * A write through a link inside the workspace therefore resolves to the link's
- * target.
+ * A dangling link is followed to its target, so a write through a link inside
+ * the workspace resolves to wherever the link points, existing or not.
  * @param {string} p absolute path
  * @returns {string}
  */
 export function resolveRealPath(p) {
-  const abs = path.resolve(p);
   /** @type {string[]} */
   const rest = [];
-  let cur = abs;
+  const withRest = (/** @type {string} */ base) => (rest.length > 0 ? path.join(base, ...[...rest].reverse()) : base);
+  let cur = path.resolve(p);
+  let hops = 0;
   for (;;) {
     try {
-      const real = fs.realpathSync.native(cur);
-      return rest.length > 0 ? path.join(real, ...rest.reverse()) : real;
-    } catch {
-      const parent = path.dirname(cur);
-      if (parent === cur) return abs;
-      rest.push(path.basename(cur));
-      cur = parent;
+      return withRest(fs.realpathSync.native(cur));
+    } catch {}
+    /** @type {string|null} */
+    let link = null;
+    try {
+      if (fs.lstatSync(cur).isSymbolicLink()) link = fs.readlinkSync(cur);
+    } catch {}
+    if (link !== null) {
+      if (hops >= MAX_LINK_HOPS) return withRest(cur);
+      hops += 1;
+      cur = path.resolve(path.dirname(cur), link);
+      continue;
     }
+    const parent = path.dirname(cur);
+    if (parent === cur) return withRest(cur);
+    rest.push(path.basename(cur));
+    cur = parent;
   }
 }
 
@@ -174,9 +190,13 @@ export function createWorkspaceGuard({ roots, env = process.env, limits = {}, pl
     const abs = path.resolve(rawRoot);
     /** @type {string|null} */
     let realKey = null;
-    try { realKey = normPath(realPathSafe(abs), platform); } catch {}
+    let realAbs = abs;
+    try {
+      realAbs = realPathSafe(abs);
+      realKey = normPath(realAbs, platform);
+    } catch {}
     const listing = listRoot(abs, env, caps.maxFiles);
-    guardRoots.push({ abs, key: normPath(abs, platform), realKey, git: listing.git, complete: listing.complete });
+    guardRoots.push({ abs, realAbs, key: normPath(abs, platform), realKey, git: listing.git, complete: listing.complete });
     if (!listing.complete) stats.truncated = true;
     for (const rel of listing.files) {
       const relNorm = rel.replace(/\\/g, '/');
@@ -186,7 +206,8 @@ export function createWorkspaceGuard({ roots, env = process.env, limits = {}, pl
       try { st = fs.lstatSync(src); } catch { continue; }
       if (!st.isFile()) continue;
       stats.files += 1;
-      const key = normPath(src, platform);
+      // Keyed by the real location, the form restore() looks paths up in.
+      const key = normPath(path.join(realAbs, ...relNorm.split('/')), platform);
       if (st.size > caps.maxFileBytes || stats.bytes + st.size > caps.maxTotalBytes) {
         manifest.set(key, null);
         stats.truncated = true;
@@ -228,7 +249,8 @@ export function createWorkspaceGuard({ roots, env = process.env, limits = {}, pl
    * @returns {'absent'|'unknown'}
    */
   const priorState = (root, abs) => {
-    const rel = path.relative(root.abs, abs).replace(/\\/g, '/');
+    const rel = path.relative(root.realAbs, abs).replace(/\\/g, '/');
+    if (!rel || rel === '..' || rel.startsWith('../') || path.isAbsolute(rel)) return 'unknown';
     if (rel.split('/').some((seg) => SKIP_DIRS.has(seg.toLowerCase()))) return 'unknown';
     if (!root.complete) return 'unknown';
     if (root.git) {
@@ -242,15 +264,12 @@ export function createWorkspaceGuard({ roots, env = process.env, limits = {}, pl
     stats,
     isInside: (p) => rootOf(p) !== null,
     restore(p) {
-      const lexical = path.resolve(p);
-      const root = rootOf(lexical);
+      // Everything happens at the real location: the manifest is keyed by it,
+      // and a path whose directories now lead outside the workspace through a
+      // link is not touched.
+      const abs = resolveRealPath(path.resolve(p));
+      const root = rootOf(abs);
       if (!root) return { reverted: false, action: 'none', detail: 'outside the workspace, no copy was taken' };
-      // Restore through the real location; a path whose parent directories
-      // were swapped for links since the copy resolves elsewhere and is refused.
-      const abs = resolveRealPath(lexical);
-      if (normPath(abs, platform) !== normPath(lexical, platform) && !manifest.has(normPath(lexical, platform))) {
-        return { reverted: false, action: 'none', detail: 'the path resolves through a link; not restored' };
-      }
       /** @type {fs.Stats|null} */
       let lst = null;
       try { lst = fs.lstatSync(abs); } catch {}

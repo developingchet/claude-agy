@@ -4,8 +4,9 @@
 // record into the envelope's policy fields and outcome.
 
 import fs from 'node:fs';
+import path from 'node:path';
 import { createAcpPolicyBroker } from './acp-policy.mjs';
-import { EXIT } from './cli.mjs';
+import { CliError, EXIT } from './cli.mjs';
 import { loadClientRules } from './client-rules.mjs';
 import { validateFilePath } from './host-env.mjs';
 import { writeProgressLine } from './progress.mjs';
@@ -37,11 +38,15 @@ export function prepareClientEnforcement({ opts, cwd, addDirs, homeDir, env, pre
   const platform = process.platform === 'win32' ? 'win32' : 'posix';
   const rules = loadClientRules({ cwd, env, homeDir, includeProjectSettings: !opts.isolated, platform: process.platform });
   preWarnings.push(...rules.warnings);
+  // A settings file that exists but cannot be read may hold deny rules; the
+  // run does not start without them.
+  if (rules.errors.length > 0) {
+    throw new CliError(`${rules.errors.join('; ')}. Client enforcement does not run without every Claude settings file's rules; fix or remove the file.`);
+  }
   /** @type {string|null} */
   let answerDir = null;
   if (opts.answerDir !== null) {
-    answerDir = validateFilePath(opts.answerDir, '--answer-dir');
-    fs.mkdirSync(answerDir, { recursive: true });
+    answerDir = openAnswerDir(validateFilePath(opts.answerDir, '--answer-dir'));
   } else {
     preWarnings.push('No --answer-dir: requests that need a person are denied under client enforcement');
   }
@@ -80,9 +85,51 @@ export function prepareClientEnforcement({ opts, cwd, addDirs, homeDir, env, pre
         };
       } finally {
         guard.cleanup();
+        if (answerDir) closeAnswerDir(answerDir);
       }
     },
   };
+}
+
+/**
+ * Create the answer directory owner-only, or accept an existing one only when
+ * it is a real directory this user owns that nobody else can write to. A
+ * directory someone else made in a shared temporary folder could otherwise
+ * carry answers they wrote.
+ * @param {string} dir
+ * @returns {string}
+ */
+function openAnswerDir(dir) {
+  try {
+    fs.mkdirSync(path.dirname(dir), { recursive: true });
+    fs.mkdirSync(dir, { mode: 0o700 });
+  } catch (err) {
+    if (/** @type {NodeJS.ErrnoException} */ (err)?.code !== 'EEXIST') throw err;
+  }
+  const st = fs.lstatSync(dir);
+  if (!st.isDirectory() || st.isSymbolicLink()) {
+    throw new CliError(`--answer-dir ${dir} is not a plain directory`);
+  }
+  if (process.platform !== 'win32') {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+    if ((uid !== null && st.uid !== uid) || (st.mode & 0o022) !== 0) {
+      throw new CliError(`--answer-dir ${dir} must be owned by this user and not writable by others`);
+    }
+  }
+  return dir;
+}
+
+/**
+ * Remove answers nobody collected, and the directory once it is empty.
+ * @param {string} dir
+ */
+function closeAnswerDir(dir) {
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (/^perm-[A-Za-z0-9-]+\.json$/.test(name)) fs.rmSync(path.join(dir, name), { force: true });
+    }
+    fs.rmdirSync(dir);
+  } catch {}
 }
 
 /**
@@ -96,7 +143,9 @@ export function applyClientOutcome(outcome, report) {
   if (report.violations.length > 0) {
     const unreverted = report.violations.filter((v) => !v.reverted);
     const first = report.violations[0];
-    const what = first.path ? `write to ${first.path}` : `command ${first.command}`;
+    const what = first.access === 'command' ? `command ${first.command}`
+      : first.access === 'fetch' ? `fetch of ${first.url}`
+        : `${first.access} ${first.path ? `of ${first.path}` : 'with no path'}`;
     const tail = unreverted.length > 0
       ? ` ${unreverted.length} change(s) could NOT be reverted; inspect policy_violations and the workspace before continuing.`
       : ' The refused change(s) were reverted.';

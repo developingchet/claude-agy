@@ -22,12 +22,14 @@ import { getEnvCaseInsensitive, isTestIsolation, normPath, readJsonSafe } from '
  * @property {RuleGroup[]} groups
  * @property {string[]} sources
  * @property {string[]} warnings
+ * @property {string[]} errors settings files that exist but could not be read; their rules are unknown
  * @property {{allow: number, ask: number, deny: number}} counts
  *
  * @typedef {object} PolicyContext
  * @property {string} cwd
  * @property {string} home
  * @property {'win32'|'posix'} platform
+ * @property {NodeJS.Platform} [hostPlatform] operating system, for case folding; defaults to this host
  *
  * @typedef {object} PolicyDecision
  * @property {'allow'|'ask'|'deny'} decision
@@ -69,6 +71,8 @@ function ruleStrings(list) {
 export function loadClientRules({ cwd, env = process.env, homeDir = null, includeProjectSettings = true, platform = process.platform }) {
   /** @type {string[]} */
   const warnings = [];
+  /** @type {string[]} */
+  const errors = [];
   const rawConfigDir = getEnvCaseInsensitive(env, 'CLAUDE_CONFIG_DIR');
   const rawAgyHome = getEnvCaseInsensitive(env, 'CLAUDE_AGY_HOME');
   const hasConfigDir = typeof rawConfigDir === 'string' && rawConfigDir.trim() !== '';
@@ -98,7 +102,7 @@ export function loadClientRules({ cwd, env = process.env, homeDir = null, includ
     seen.add(key);
     const res = readJsonSafe(filePath, { requireObject: true });
     if (!res.ok) {
-      warnings.push(`Could not read Claude settings file ${filePath}: ${res.message}`);
+      errors.push(`Could not read Claude settings file ${filePath}: ${res.message}`);
       continue;
     }
     const perms = res.data?.permissions;
@@ -119,7 +123,7 @@ export function loadClientRules({ cwd, env = process.env, homeDir = null, includ
   }
   const counts = { allow: 0, ask: 0, deny: 0 };
   for (const g of groups) for (const list of LISTS) counts[list] += g[list].length;
-  return { groups, sources: groups.map((g) => g.source), warnings, counts };
+  return { groups, sources: groups.map((g) => g.source), warnings, errors, counts };
 }
 
 /**
@@ -213,7 +217,42 @@ export function decidePath(tool, filePath, rules, ctx) {
     g,
     { cwd: ctx.cwd, home: ctx.home, platform: ctx.platform, settingsDir: g.settingsDir },
   ));
-  return combine(results, () => true);
+  /** @type {boolean[]} */
+  const primary = results.map(() => true);
+  // macOS volumes and Windows drives under WSL ignore case, so `SECRET.TXT` is
+  // the file a `secret.txt` deny rule names. Deny and ask rules are also
+  // matched with the path and the rule patterns folded to lower case.
+  if (ctx.platform !== 'win32' && caseInsensitiveVolume(filePath, ctx.hostPlatform ?? process.platform)) {
+    const fold = (/** @type {string} */ v) => v.toLowerCase();
+    for (const g of rules.groups) {
+      results.push(evaluate(
+        { tool, path: fold(filePath) },
+        { ask: g.ask.map(foldRulePattern), deny: g.deny.map(foldRulePattern) },
+        { cwd: fold(ctx.cwd), home: fold(ctx.home), platform: ctx.platform, settingsDir: fold(g.settingsDir) },
+      ));
+      primary.push(false);
+    }
+  }
+  return combine(results, (i) => primary[i]);
+}
+
+/**
+ * @param {string} filePath
+ * @param {NodeJS.Platform} hostPlatform
+ * @returns {boolean}
+ */
+function caseInsensitiveVolume(filePath, hostPlatform) {
+  return hostPlatform === 'darwin' || /^\/mnt\/[a-z](?:\/|$)/i.test(filePath.replace(/\\/g, '/'));
+}
+
+/**
+ * Lower-case the pattern of a rule such as `Edit(~/Secret.TXT)`, keeping the tool name.
+ * @param {string} rule
+ * @returns {string}
+ */
+function foldRulePattern(rule) {
+  const open = rule.indexOf('(');
+  return open < 0 ? rule : `${rule.slice(0, open)}${rule.slice(open).toLowerCase()}`;
 }
 
 /**
