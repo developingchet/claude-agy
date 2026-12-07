@@ -6,6 +6,7 @@ import test from 'node:test';
 import { CliError, EXIT } from '../scripts/lib/cli.mjs';
 import { applyBudgetOutcome, resolveBudgetPlan } from '../scripts/lib/budget/plan.mjs';
 import { familyForModel, loadCostTable, ratesForFamily } from '../scripts/lib/budget/pricing.mjs';
+import { parseQuotaGroups, readQuotaCache, writeQuotaCache as storeQuotaGroups } from '../scripts/lib/budget/quota.mjs';
 import { createBudgetMeter, estimateCostUsd, normalizeUsage } from '../scripts/lib/budget/usage.mjs';
 import { loadRouterConfig } from '../scripts/lib/orchestrate/router.mjs';
 import { loadPluginUserConfig } from '../scripts/lib/plugin-config.mjs';
@@ -203,7 +204,10 @@ test('a cost budget needs a priced model and is not guessed', async () => {
     assert.throws(() => resolveBudgetPlan({ opts: { ...base, model: null }, providerId: 'agy', env, warnings: [] }), /the default model .* has none/);
     assert.throws(() => resolveBudgetPlan({ opts: { ...base, model: 'gemini-4-neon-high' }, providerId: 'agy', env, warnings: [] }), /family "neon" has no price_usd_per_mtok/);
     assert.throws(() => resolveBudgetPlan({ opts: { ...base, model: 'mystery-model' }, providerId: 'agy', env, warnings: [] }), /matches no family/);
-    const plan = resolveBudgetPlan({ opts: { ...base, model: 'gemini-4-hydrogen-low' }, providerId: 'agy', env, warnings: [] });
+    const warnings = [];
+    const plan = resolveBudgetPlan({ opts: { ...base, model: 'gemini-4-hydrogen-low' }, providerId: 'agy', env, warnings });
+    assert.equal(plan.quota, null, 'a cost budget alone checks no quota');
+    assert.deepEqual(warnings, []);
     assert.deepEqual(plan.price, {
       model: 'gemini-4-hydrogen-low',
       family: 'hydrogen',
@@ -410,5 +414,104 @@ test('--min-quota refuses to start below the cached quota and warns when quota i
     const required = await runWrapperAsync([...args, '--require-quota'], { env });
     assert.equal(required.code, EXIT.BUDGET_EXCEEDED, required.stdout);
     assert.match(required.json.error, /--require-quota refuses to start/);
+  });
+});
+
+test('every usage counter name a CLI reports is read', () => {
+  const cases = [
+    [['input_tokens', 'inputTokens', 'prompt_tokens', 'promptTokens', 'promptTokenCount', 'input'], 'input'],
+    [['output_tokens', 'outputTokens', 'completion_tokens', 'completionTokens', 'candidatesTokenCount', 'output'], 'output'],
+    [['thinking_tokens', 'thinkingTokens', 'thought_tokens', 'thoughtTokens', 'thoughtsTokenCount', 'reasoning_tokens', 'reasoningTokens', 'reasoning_output_tokens', 'reasoning'], 'thinking'],
+  ];
+  for (const [keys, field] of cases) {
+    for (const key of keys) assert.equal(normalizeUsage({ [key]: 7 })?.[field], 7, key);
+  }
+  for (const key of ['cache_read_tokens', 'cacheReadTokens', 'cached_input_tokens', 'cachedInputTokens', 'cachedReadTokens', 'cache_read_input_tokens', 'cachedContentTokenCount']) {
+    assert.equal(normalizeUsage({ input_tokens: 1, [key]: 7 })?.cache_read, 7, key);
+  }
+  for (const key of ['total_tokens', 'totalTokens', 'totalTokenCount', 'total']) {
+    assert.equal(normalizeUsage({ [key]: 7 })?.tokens, 7, key);
+  }
+});
+
+test('the meter marks usage live only when it arrives during the turn', () => {
+  const meter = createBudgetMeter({ limits: { ...NO_LIMITS, tokens: 100 } });
+  let changes = 0;
+  meter.onChange(() => { changes += 1; });
+  assert.equal(meter.observeDelta({ used: 10, size: 100 }), null);
+  assert.equal(changes, 0, 'a report without token counters changes nothing');
+  assert.equal(meter.snapshot().live, false);
+  meter.observeTotal({ input_tokens: 5 }, { final: true });
+  assert.equal(meter.snapshot().live, false, 'a final total arrives after the turn');
+  meter.observeTotal({ input_tokens: 6 });
+  assert.equal(meter.snapshot().live, true);
+  assert.equal(changes, 2);
+});
+
+test('cost-table families match model names literally and default to the table\'s provider', () => {
+  const config = {
+    default_provider: 'agy',
+    families: [
+      { id: 'dotted', slug: 'model-1.5-{effort}', efforts: ['low', 'high'] },
+      { id: 'fixed', slug: 'fixed-model', efforts: ['low'] },
+      { id: 'other', provider: 'codex', slug: 'other-{effort}', efforts: ['low'] },
+    ],
+  };
+  assert.equal(familyForModel(config, 'model-1.5-high', 'agy')?.id, 'dotted');
+  assert.equal(familyForModel(config, 'model-1x5-high', 'agy'), null, 'a dot in a slug is not a wildcard');
+  assert.equal(familyForModel(config, 'fixed-model', 'agy')?.id, 'fixed');
+  assert.equal(familyForModel(config, 'fixed-modellow', 'agy'), null);
+  assert.equal(familyForModel(config, 'other-low', 'agy'), null);
+  assert.equal(familyForModel(config, 'other-low', 'codex')?.id, 'other');
+});
+
+test('quota groups keep the smallest remaining fraction of each group', () => {
+  const envelope = (groups) => ({ usage: { parsed: { command: { data: { groups } } } } });
+  assert.deepEqual(parseQuotaGroups({}), {});
+  assert.deepEqual(parseQuotaGroups(envelope([
+    { name: 'Gemini Models', buckets: [{ remaining_fraction: 0.7 }] },
+    { name: 'Claude Models', buckets: [{ remaining_fraction: 0.5 }, { remaining_fraction: 0.2 }, { reset: 'soon' }] },
+    { name: 'GPT Models', buckets: [{ remaining_fraction: 0.2 }] },
+    { name: 'Other', buckets: [{ remaining_fraction: 0.1 }] },
+    { name: 'Gemini Flash', buckets: 'none' },
+    { name: 'Gemini Pro', buckets: [{ reset: 'soon' }] },
+  ])), {
+    gemini: { name: 'Gemini Models', remaining: 0.7 },
+    claude: { name: 'Claude Models', remaining: 0.2 },
+  });
+});
+
+test('the quota cache keeps valid groups and reports its age', async () => {
+  await withTempDir(async (dir) => {
+    const cacheDir = path.join(dir, 'cache');
+    const env = { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_AGY_CACHE_DIR: cacheDir };
+    assert.equal(readQuotaCache(env), null);
+    storeQuotaGroups({}, env);
+    assert.equal(readQuotaCache(env), null, 'an empty result writes nothing');
+    storeQuotaGroups({ gemini: { name: 'Gemini Models', remaining: 0.4 } }, env);
+    assert.deepEqual(readQuotaCache(env)?.groups, { gemini: { name: 'Gemini Models', remaining: 0.4 } });
+
+    writeQuotaCache(cacheDir, { a: null, b: { remaining: 0.5 }, c: { name: 'C', remaining: 'x' }, d: 5 }, 1_000_000);
+    assert.deepEqual(readQuotaCache(env, 1_500_500), { groups: { b: { name: 'b', remaining: 0.5 } }, fetchedAt: 1_000_000, ageSeconds: 501 });
+    assert.equal(readQuotaCache(env, 900_000)?.ageSeconds, 0, 'a fetch time in the future is age zero');
+    fs.writeFileSync(path.join(cacheDir, 'router-quota.json'), JSON.stringify({ groups: { b: { remaining: 0.5 } } }));
+    assert.equal(readQuotaCache(env), null, 'a cache without its fetch time is unreadable');
+  });
+});
+
+test('a quota exactly at the minimum, or a cache exactly at its age limit, still passes', async () => {
+  await withTempDir(async (dir) => {
+    const cacheDir = path.join(dir, 'cache');
+    const env = { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_AGY_CACHE_DIR: cacheDir };
+    const maxAge = loadRouterConfig().quota.budget_cache_seconds;
+    writeQuotaCache(cacheDir, { gemini: { name: 'Gemini Models', remaining: 0.25 } }, Date.now() - maxAge * 1000);
+    const plan = resolveBudgetPlan({
+      opts: { model: 'gemini-4-hydrogen-low', maxTokens: null, maxCost: null, minQuota: 25, requireQuota: true },
+      providerId: 'agy',
+      env,
+      warnings: [],
+    });
+    assert.equal(plan.quota.source, 'cache');
+    assert.equal(plan.quota.remaining_percent, 25);
   });
 });

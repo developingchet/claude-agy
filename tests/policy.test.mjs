@@ -10,6 +10,7 @@ import {
   resolveRequestPath,
   unwrapCommand,
 } from '../scripts/lib/policy/index.mjs';
+import { agyPathTarget, globMatchesPath, resolveRulePath, toPosixForm } from '../scripts/lib/policy/paths.mjs';
 
 const POSIX = { cwd: '/home/u/proj', home: '/home/u', settingsDir: '/home/u/proj', platform: /** @type {const} */ ('posix') };
 const WIN = { cwd: 'C:\\Users\\u\\proj', home: 'C:\\Users\\u', settingsDir: 'C:\\Users\\u\\proj', platform: /** @type {const} */ ('win32') };
@@ -356,4 +357,34 @@ test('compileForAgy keeps deny and ask rules at least as broad as Claude Code', 
   assert.deepEqual(deny('WebFetch(domain:*.example.com)'), ['read_url(example.com)']);
   assert.deepEqual(deny('mcp__x__get_*'), ['mcp(x/*)']);
   assert.deepEqual(compileForAgy('Read(src/**)', { ...WIN, list: 'deny' }).ok && compileForAgy('Read(src/**)', { ...WIN, list: 'deny' }).agyRules, ['read_file(C:/Users/u/proj/**/src/**)', 'read_file(C:/Users/u/proj/src)']);
+});
+
+test('path globs match wildcards and character classes within one segment', () => {
+  const matches = (/** @type {string} */ glob, /** @type {string} */ p) => globMatchesPath(glob, p, 'posix');
+  assert.equal(matches('/w/*.env', '/w/a.env'), true);
+  assert.equal(matches('/w/*.env', '/w/a/b.env'), false, 'a star stays inside its segment');
+  assert.equal(matches('/w/a**b', '/w/aXYb'), true, 'stars inside a segment collapse to one');
+  assert.equal(matches('/w/a?c', '/w/abc'), true);
+  assert.equal(matches('/w/a?c', '/w/abbc'), false);
+  assert.equal(matches('/w/[ab]x', '/w/bx'), true);
+  assert.equal(matches('/w/[ab]x', '/w/cx'), false);
+  assert.equal(matches('/w/[!a]x', '/w/bx'), true);
+  assert.equal(matches('/w/[!a]x', '/w/ax'), false);
+  assert.equal(matches('/w/[x', '/w/[x'), true, 'an unclosed bracket is literal');
+  assert.equal(matches('/w/**/k', '/w/a/b/k'), true);
+  assert.equal(matches('/w/**/k', '/w/k'), true);
+  assert.equal(agyPathTarget('/**', 'posix'), '/', 'a tree at the root names the root, never an empty target');
+  assert.equal(agyPathTarget('/w/**', 'posix'), '/w');
+});
+
+test('path rules and request paths refuse anchors that are not absolute local directories', () => {
+  assert.deepEqual(toPosixForm('', 'posix'), { path: '', network: false, error: 'empty path' });
+  assert.equal(resolveRequestPath('a', { cwd: 'rel/dir', platform: 'posix' }).error, 'relative path without a working directory');
+  assert.equal(resolveRequestPath('a', { cwd: '//srv/share', platform: 'win32' }).error, 'relative path without a working directory');
+  assert.deepEqual(resolveRulePath({ anchor: 'home', pattern: 'x', explicitDot: false }, 'deny', { home: 'relative/home', platform: 'posix' }), {
+    glob: '', escaped: false, anyDepth: false, base: '', error: 'no home directory to resolve the rule against',
+  });
+  assert.deepEqual(resolveRulePath({ anchor: 'cwd', pattern: '**', explicitDot: false }, 'deny', { cwd: '/w', platform: 'posix' }), {
+    glob: '/w/**', escaped: false, anyDepth: false, base: '/w', error: null,
+  }, 'a bare ** already reaches every depth');
 });

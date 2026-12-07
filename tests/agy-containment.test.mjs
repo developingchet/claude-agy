@@ -7,9 +7,10 @@ import test from 'node:test';
 
 import { CliError, EXIT } from '../scripts/lib/cli.mjs';
 import { killNeedsStartTime } from '../scripts/lib/cmd-kill.mjs';
-import { BWRAP_NAMESPACE_FLAGS, buildBwrapArgs } from '../scripts/lib/containment/bwrap-args.mjs';
+import { BWRAP_NAMESPACE_FLAGS, buildBwrapArgs, normalizeMountPath } from '../scripts/lib/containment/bwrap-args.mjs';
 import { captureRunRepoGuard, changedGitControls, gitProtectPaths, hardenedGitRunner } from '../scripts/lib/containment/git-guard.mjs';
 import {
+  HOST_FS,
   assertWritableDirs,
   containInvocation,
   containedEnv,
@@ -18,7 +19,7 @@ import {
   prepareContainment,
 } from '../scripts/lib/containment/index.mjs';
 import { probeBwrap, resolveBwrapBinary } from '../scripts/lib/containment/resolve.mjs';
-import { cliStateLayout } from '../scripts/lib/containment/state-dirs.mjs';
+import { cliStateLayout, otherCliStatePaths } from '../scripts/lib/containment/state-dirs.mjs';
 import { snapshotGitWorkspace } from '../scripts/lib/git-snapshot.mjs';
 import { verifyContainment } from '../scripts/lib/orchestrate/task.mjs';
 import { runVerifyCommand } from '../scripts/lib/orchestrate/verify.mjs';
@@ -683,4 +684,142 @@ test('a contained run writes the workspace but not the rest of the host', { skip
       fs.rmSync(inHome, { force: true });
     }
   });
+});
+
+// ---------------------------------------------------------------------------
+// Fixed tables and helpers
+// ---------------------------------------------------------------------------
+
+test('the sandbox unshares every namespace but the network, dies with its parent and starts a new session', () => {
+  assert.deepEqual([...BWRAP_NAMESPACE_FLAGS], ['--unshare-all', '--share-net', '--die-with-parent', '--new-session']);
+});
+
+test('buildBwrapArgs mounts configuration read-only before and again after the writable directories', () => {
+  const args = buildBwrapArgs({
+    hiddenRoots: [], systemFiles: [], stateMounts: [], configMounts: [{ source: '/home/dev/.config/oc', dest: '/home/dev/.config/opencode' }],
+    runtimePaths: [], readOnlyPaths: [], writableDirs: ['/home/dev'], protectedMounts: [], protectedEmptyDirs: [], gitProtectPaths: [], cwd: '/home/dev',
+  }, ['/usr/bin/opencode']);
+  const config = ['--ro-bind-try', '/home/dev/.config/oc', '/home/dev/.config/opencode'];
+  assert.deepEqual(args.slice(BWRAP_NAMESPACE_FLAGS.length + 7), [
+    ...config, '--bind', '/home/dev', '/home/dev', ...config, '--chdir', '/home/dev', '--', '/usr/bin/opencode',
+  ]);
+});
+
+test('mount paths lose a trailing slash but the root stays the root', () => {
+  assert.equal(normalizeMountPath('/'), '/');
+  assert.equal(normalizeMountPath('/a/b/'), '/a/b');
+  assert.equal(normalizeMountPath('/a/./c/../b'), '/a/b');
+});
+
+test('gitProtectPaths names the repository configuration, hooks, attributes and the pointer file of a linked worktree', () => {
+  withTempDirSync((dir) => {
+    const common = path.join(dir, 'main', '.git');
+    const guard = { root: path.join(dir, 'wt'), gitDir: path.join(common, 'worktrees', 'wt'), commonDir: common, files: {} };
+    const fixed = [
+      path.join(common, 'config'),
+      path.join(common, 'worktrees', 'wt', 'config.worktree'),
+      path.join(common, 'hooks'),
+      path.join(common, 'info', 'attributes'),
+    ];
+    fs.mkdirSync(path.join(dir, 'wt', '.git'), { recursive: true });
+    assert.deepEqual(gitProtectPaths(guard), fixed, 'a .git directory is covered by the paths inside it');
+    fs.rmSync(path.join(dir, 'wt', '.git'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'wt', '.git'), `gitdir: ${guard.gitDir}\n`);
+    assert.deepEqual(gitProtectPaths(guard), [...fixed, path.join(dir, 'wt', '.git')]);
+  });
+});
+
+test('every existing hidden root is hidden and system files are mounted back when they resolve into one', () => {
+  const dirs = ['/tmp', '/var/tmp', '/run', '/mnt', '/media', '/home', '/root', '/home/dev'];
+  const links = { '/etc/resolv.conf': '/mnt/wsl/resolv.conf', '/etc/hosts': '/mnt/wsl/hosts' };
+  const plan = prepare('agy', {}, {
+    realpath: (p) => links[p] ?? p,
+    isFile: (p) => Object.values(links).includes(p),
+    isDirectory: (p) => dirs.includes(p),
+    exists: (p) => p === '/home/dev',
+  });
+  assert.deepEqual([...plan.hiddenRoots], dirs);
+  assert.deepEqual([...plan.systemFiles], ['/mnt/wsl/resolv.conf', '/mnt/wsl/hosts']);
+  for (const dir of ['/media', '/var/tmp', '/var']) {
+    assert.throws(() => assertWritableDirs(plan, [dir], fakeFs([])), isUsageError, dir);
+  }
+});
+
+test('prepareContainment names an unknown mode and a home directory that resolves to the root', () => {
+  assert.throws(
+    () => prepareContainment({ mode: 'chroot', provider: 'agy', env: {}, homeDir: '/home/dev', platform: 'linux' }),
+    (err) => isUsageError(err) && err.status === 'USAGE_ERROR' && /Invalid containment "chroot"/.test(err.message),
+  );
+  assert.throws(
+    () => prepare('agy', {}, fakeFs([], { '/home/dev': '/' }, ['/home/dev'])),
+    (err) => isContainmentRefusal(err) && /resolves to the filesystem root/.test(err.message),
+  );
+});
+
+test('containedEnv keeps every allowlisted variable', () => {
+  const names = [
+    'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TERM', 'COLORTERM', 'NO_COLOR', 'FORCE_COLOR',
+    'LANG', 'LANGUAGE', 'TZ', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME',
+    'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'all_proxy',
+    'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS',
+  ];
+  const env = Object.fromEntries(names.map((name) => [name, `value-${name}`]));
+  assert.deepEqual(containedEnv(env, []), { ...env, TMPDIR: '/tmp' });
+});
+
+test('containInvocation mounts no program path that is not an existing file', () => {
+  const res = containInvocation(PLAN, {
+    command: '/usr/bin/agy', prefixArgs: [], args: [], cwd: '/home/dev/w', writableDirs: ['/home/dev/w'],
+    runtimePaths: ['/opt/absent/tool'],
+  }, fakeFs(['/usr/bin/agy']));
+  assert.ok(!res.args.join(' ').includes('/opt/absent'));
+});
+
+test('the host probe keeps a path it cannot resolve', () => {
+  withTempDirSync((dir) => {
+    const missing = path.join(dir, 'missing');
+    assert.equal(HOST_FS.realpath(missing), missing);
+    assert.equal(HOST_FS.exists(missing), false);
+  });
+});
+
+test('probeBwrap starts true under the run\'s namespace flags without a shell', () => {
+  const calls = [];
+  const ok = (cmd, args, opts) => {
+    calls.push({ args, opts });
+    return args[0] === '--version' ? { status: 0, stdout: 'bubblewrap 0.11.1\n', stderr: '' } : { status: 0, stdout: '', stderr: '' };
+  };
+  assert.deepEqual(probeBwrap('/usr/bin/bwrap', { env: {}, spawnSyncFn: ok, existsSync: (p) => p === '/bin/true' }), { ok: true, version: '0.11.1', reason: null });
+  assert.deepEqual(calls[1].args, [...BWRAP_NAMESPACE_FLAGS, '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--', '/bin/true']);
+  assert.ok(calls.every((c) => c.opts.shell === false));
+  calls.length = 0;
+  probeBwrap('/usr/bin/bwrap', { env: {}, spawnSyncFn: ok, existsSync: () => false });
+  assert.deepEqual(calls[1].args.slice(-3), [process.execPath, '-e', ''], 'without a true binary Node runs an empty script');
+});
+
+test('probeBwrap reports the first line of a failed version check, from stdout when stderr is empty', () => {
+  const fails = (stdout, stderr) => () => ({ status: 1, stdout, stderr });
+  const res = probeBwrap('/usr/bin/bwrap', { env: {}, spawnSyncFn: fails('usage: bwrap [OPTION...]\nmore\n', ''), existsSync: () => true });
+  assert.deepEqual(res, { ok: false, version: null, reason: 'bwrap --version failed: usage: bwrap [OPTION...]' });
+  const long = probeBwrap('/usr/bin/bwrap', { env: {}, spawnSyncFn: fails('', 'x'.repeat(400)), existsSync: () => true });
+  assert.equal(long.reason, `bwrap --version failed: ${'x'.repeat(300)}`);
+});
+
+test('cliStateLayout protects each CLI\'s configuration files and directories', () => {
+  const home = '/home/dev';
+  const paths = (id) => cliStateLayout(id, { homeDir: home, env: {} }).protected.map((p) => `${p.kind}:${p.path}`);
+  assert.deepEqual(paths('codex'), [
+    'file:/home/dev/.codex/config.toml', 'file:/home/dev/.codex/AGENTS.md', 'file:/home/dev/.codex/AGENTS.override.md', 'file:/home/dev/.codex/hooks.json',
+    'dir:/home/dev/.codex/rules', 'dir:/home/dev/.codex/prompts', 'dir:/home/dev/.codex/skills', 'dir:/home/dev/.codex/agents', 'dir:/home/dev/.codex/plugins',
+  ]);
+  assert.deepEqual(paths('copilot'), [
+    'file:/home/dev/.copilot/config.json', 'file:/home/dev/.copilot/mcp-config.json', 'file:/home/dev/.copilot/copilot-instructions.md',
+    'dir:/home/dev/.copilot/agents', 'dir:/home/dev/.copilot/skills', 'dir:/home/dev/.copilot/hooks', 'dir:/home/dev/.copilot/extensions',
+    'dir:/home/dev/.copilot/installed-plugins', 'dir:/home/dev/.copilot/pkg',
+  ]);
+  assert.deepEqual(cliStateLayout('copilot', { homeDir: home, env: {} }).envKeys, ['COPILOT_HOME', 'GH_HOST']);
+  assert.deepEqual(cliStateLayout('opencode', { homeDir: home, env: {} }).stateDirs, [
+    '/home/dev/.local/share/opencode', '/home/dev/.local/state/opencode', '/home/dev/.cache/opencode',
+  ]);
+  assert.deepEqual(otherCliStatePaths('agy', home), ['.codex', '.copilot', '.local/share/opencode', '.local/state/opencode', '.cache/opencode']);
 });

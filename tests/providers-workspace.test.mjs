@@ -6,6 +6,8 @@ import test from 'node:test';
 import { EXIT } from '../scripts/lib/cli.mjs';
 import { readOnlySystemSettings } from '../scripts/lib/providers/gemini.mjs';
 import {
+  ancestorDirs,
+  assertNoCodexProjectConfig,
   assertNoCopilotRepoConfig,
   dotenvKeys,
   geminiProjectEnvFile,
@@ -277,4 +279,42 @@ test('the project environment file is the nearest one and never the user\'s own'
 test('JSON comments are removed outside strings only', () => {
   const text = '{ "a": "http://x//y", /* block */ "b": 1 // line\n}';
   assert.deepEqual(JSON.parse(stripJsonComments(text)), { a: 'http://x//y', b: 1 });
+});
+
+test('copilot repository checks pass empty hook directories and settings files without hooks or plugins', async () => {
+  await withTempDir(async (dir) => {
+    fs.mkdirSync(path.join(dir, '.github', 'hooks'), { recursive: true });
+    fs.mkdirSync(path.join(dir, '.github', 'extensions'), { recursive: true });
+    write(path.join(dir, '.github', 'copilot', 'settings.json'), '{"model":"gpt-5","hooks":{},"enabledPlugins":[]}');
+    assert.doesNotThrow(() => assertNoCopilotRepoConfig(dir));
+    write(path.join(dir, '.github', 'copilot', 'settings.json'), '{"hooks":{"start":[]}}');
+    assert.throws(
+      () => assertNoCopilotRepoConfig(dir),
+      (err) => err.exitCode === EXIT.AUTO_UNAVAILABLE && /settings\.json \(hooks\)/.test(err.message),
+    );
+  });
+});
+
+test('codex project configuration is refused with the reason trust cannot be checked', async () => {
+  await withTempDir(async (dir) => {
+    write(path.join(dir, '.codex', 'config.toml'), 'model = "gpt-5"\n');
+    assert.throws(
+      () => assertNoCodexProjectConfig(dir, { CODEX_HOME: path.join(dir, 'codex-home') }),
+      (err) => err.exitCode === EXIT.AUTO_UNAVAILABLE && /applies project configuration to trusted projects/.test(err.message),
+    );
+  });
+});
+
+test('the user\'s ~/.env is not a project environment file', async () => {
+  await withTempDir(async (dir) => {
+    const home = path.join(dir, 'home');
+    const cwd = path.join(home, 'repo');
+    fs.mkdirSync(cwd, { recursive: true });
+    write(path.join(home, '.env'), 'GEMINI_MODEL=x\n');
+    assert.equal(geminiProjectEnvFile(cwd, home), null);
+  });
+});
+
+test('ancestor walks stop at a directory named in another letter case on Windows', { skip: process.platform === 'win32' ? false : 'Windows paths compare without case' }, () => {
+  assert.deepEqual(ancestorDirs('C:\\a\\b\\c', 'c:\\A'), ['C:\\a\\b\\c', 'C:\\a\\b', 'C:\\a']);
 });

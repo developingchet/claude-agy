@@ -62,6 +62,7 @@ test('compileForAgy covers the UNC form of Windows deny rules on non-drive roots
   /** @param {string} rule */
   const deny = (rule) => rulesOf(compileForAgy(rule, { ...WIN, list: 'deny' }));
   assert.deepEqual(deny('Read(//wsl.localhost/Ubuntu/x/**)'), ['read_file(/wsl.localhost/Ubuntu/x)', 'read_file(//wsl.localhost/Ubuntu/x)']);
+  assert.deepEqual(deny('Read(//sv/x/**)'), ['read_file(/sv/x)', 'read_file(//sv/x)'], 'a two-letter server name is not a drive');
   assert.deepEqual(deny('Read(//c/x/**)'), ['read_file(C:/x)']);
   assert.deepEqual(deny('Read(//c)'), ['read_file(C:/)']);
   assert.deepEqual(deny('Read(//**/.env)'), ['read_file(/**/.env)']);
