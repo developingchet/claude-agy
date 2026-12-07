@@ -104,6 +104,7 @@ async function runAcpTransport(ctx) {
     wrapSpawn: ctx.wrapSpawn,
     budget: ctx.budgetPlan?.meter ?? null,
   };
+  /** @type {import('./acp.mjs').AcpTurnState | null} */
   let run = null;
   try {
     run = await runAgyAcpTurn(turnArgs);
@@ -224,6 +225,7 @@ export async function cmdRun(argv) {
   const adapter = getProvider(opts.provider);
   const isAgy = adapter.id === 'agy';
   applyProviderPolicy(opts, adapter, preWarnings);
+  /** @type {ReturnType<typeof loadSyncedPermissions>} */
   let syncedPerms = null;
   if (isAgy) {
     resolveEnforcement(opts, preWarnings);
@@ -240,6 +242,7 @@ export async function cmdRun(argv) {
   const convLock = acquireResumeLock(opts.resume, cacheDir || journalCacheDir);
   const journal = createRunJournal(journalCacheDir, crypto.randomUUID(), absCwd, opts);
 
+  /** @type {ReturnType<typeof createIsolatedSnapshot> | null} */
   let isolatedSnap = null;
   /** @type {ReturnType<typeof createProgressTracker> | null} */
   let progressTracker = null;
@@ -248,10 +251,15 @@ export async function cmdRun(argv) {
 
   try {
     const absCancelFile = opts.cancelFile !== null ? validateFilePath(opts.cancelFile, '--cancel-file') : null;
+    /** @type {ReturnType<typeof resolveAgyBinary> | null} */
     let resolved = null;
+    /** @type {Record<string, string | undefined> | null} */
     let cleanEnv = null;
+    /** @type {string | null} */
     let agyVersion = null;
+    /** @type {{ flag: boolean, required: boolean } | null} */
     let sandbox = null;
+    /** @type {ReturnType<typeof prepareProvider> | null} */
     let prepared = null;
     if (isAgy) {
       resolved = resolveAgyBinary();
@@ -289,7 +297,9 @@ export async function cmdRun(argv) {
       : { effectivePrompt: promptText, diffSummary: null };
 
     let execCwd = absCwd;
+    /** @type {import('./git-snapshot.mjs').GitSnapshot | null} */
     let preGit = null;
+    /** @type {ReturnType<typeof prepareRunGit> | null} */
     let gitCtx = null;
     if (opts.isolated) {
       isolatedSnap = createIsolatedSnapshot({ cwd: absCwd, gitEnv: cleanEnv });
@@ -299,7 +309,7 @@ export async function cmdRun(argv) {
       // hooks or config; recording the guard first lets the post-run git
       // calls refuse a reconfigured tree instead of running what it names.
       gitCtx = prepareRunGit(absCwd, opts, preWarnings);
-      if (gitCtx.guard && !opts.noGitDiff) preGit = snapshotGitWorkspace(absCwd, process.env, { runGit: gitCtx.runGit });
+      if (gitCtx.guard && gitCtx.runGit && !opts.noGitDiff) preGit = snapshotGitWorkspace(absCwd, process.env, { runGit: gitCtx.runGit });
     }
     const diffGuard = preGit?.isGitRepo && !gitCtx ? captureDiffGuard(absCwd) : null;
 
@@ -329,7 +339,9 @@ export async function cmdRun(argv) {
     let run;
     if (!isAgy) {
       run = await runProviderTransport({
-        adapter, prepared, opts, execCwd, absAddDirs, effectivePrompt, absCancelFile, parsedSchema, preWarnings, wrapSpawn,
+        adapter,
+        prepared: /** @type {ReturnType<typeof prepareProvider>} */ (prepared),
+        opts, execCwd, absAddDirs, effectivePrompt, absCancelFile, parsedSchema, preWarnings, wrapSpawn,
         hooks: {
           budget: budgetPlan?.meter ?? null,
           onChildPid: (pid, startedAtMs) => streamProgress?.emitChildPid(pid, startedAtMs),
@@ -389,8 +401,8 @@ export async function cmdRun(argv) {
       ? {
         ...builtEnvelope,
         changed_files: withRunDiff(builtEnvelope.changed_files, builtEnvelope, {
-          repoRoot: preGit?.repoRoot ?? null,
-          baseHead: preGit?.head ?? null,
+          repoRoot: preGit?.isGitRepo ? preGit.repoRoot : null,
+          baseHead: preGit?.isGitRepo ? preGit.head : null,
           runGit: gitCtx?.runGit ?? null,
           guard: diffGuard,
         }),

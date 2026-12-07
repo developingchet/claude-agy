@@ -27,6 +27,7 @@ export function killNeedsStartTime(baseName) {
 export async function cmdKillPid(rest = []) {
   const { args: rawArgs, pretty } = stripFormatFlags(rest, false);
   const args = [];
+  /** @type {number | null} */
   let startedAt = null;
   for (let i = 0; i < rawArgs.length; i += 1) {
     if (rawArgs[i] === '--started-at') {

@@ -36,8 +36,10 @@ export const emitJson = (obj, pretty = false) => {
   process.stdout.write(`${pretty ? JSON.stringify(obj, null, 2) : JSON.stringify(obj)}\n`);
 };
 
+/** @type {{ name: string, version: string } | null} */
 let cachedPluginMeta = null;
 
+/** @returns {{ name: string, version: string }} */
 export function getPluginMetadata() {
   if (cachedPluginMeta) return cachedPluginMeta;
   const manifestPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '.claude-plugin', 'plugin.json');

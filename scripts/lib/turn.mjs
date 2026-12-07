@@ -19,9 +19,65 @@ import {
 const CANCEL_POLL_INTERVAL_MS = 250;
 const LIVE_AUTH_REQUIRED_RE = /Authentication required/i;
 
+/**
+ * What one stream-json turn observed; the run's outcome is classified from it.
+ *
+ * @typedef {object} StreamTurnState
+ * @property {string | null} conversationId
+ * @property {string | null} model
+ * @property {string | null} agyVersion
+ * @property {number} stepsSeen
+ * @property {Record<string, any> | null} result  The CLI's result event (untyped JSON).
+ * @property {any} agyError  AGY's error object (untyped JSON), or null.
+ * @property {boolean} hostSandboxDenied
+ * @property {boolean} autoUnavailable
+ * @property {string | null} autoUnavailableReason
+ * @property {boolean} initSeen
+ * @property {string | null} initMode
+ * @property {boolean} initMissing
+ * @property {boolean} promptDispatched
+ * @property {number} toolActionsSeen
+ * @property {boolean} authRequired
+ * @property {string | null} authUrl
+ * @property {boolean} dispatched
+ * @property {boolean} canceled
+ * @property {boolean} timedOut
+ * @property {'wall' | 'stall' | null} timeoutKind
+ * @property {boolean} salvaged
+ * @property {boolean} budgetStopped
+ * @property {number | null} childExitCode
+ * @property {NodeJS.Signals | null} childSignal
+ * @property {Error | null} spawnError
+ * @property {string} stderr
+ * @property {string[]} warnings
+ */
+
+/**
+ * @typedef {object} StreamTurnHooks
+ * @property {string | null} [cancelFile]
+ * @property {import('./containment/index.mjs').SpawnWrapper | null} [wrapSpawn]
+ * @property {import('./budget/usage.mjs').BudgetMeter | null} [budget]
+ * @property {string[]} [readOnlyPaths]
+ * @property {(pid: number, startedAtMs: number) => void} [onChildPid]
+ * @property {(conversationId: string, initEvent?: any) => void} [onInit]
+ * @property {(ev: any, stepsSeen: number) => void} [onEvent]
+ */
+
+/**
+ * @param {{ command: string, prefixArgs: string[] }} resolved
+ * @param {string[]} agyArgs
+ * @param {string} promptText
+ * @param {{ readOnly?: boolean, salvageTimeoutMs?: number, stallTimeout: number, timeout: { outerWallMs: number } | null }} opts
+ * @param {string} absCwd
+ * @param {Record<string, string | undefined>} cleanEnv
+ * @param {StreamTurnHooks} [hooks]
+ * @returns {Promise<StreamTurnState>}
+ */
 export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cleanEnv, hooks = {}) {
   return new Promise((resolve) => {
+    /** @type {string[]} */
     const warnings = [];
+    /** @type {StreamTurnState} */
     const st = {
       conversationId: null, model: null, agyVersion: null, stepsSeen: 0, result: null, agyError: null,
       hostSandboxDenied: false, autoUnavailable: false, autoUnavailableReason: null,
@@ -30,13 +86,27 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
       canceled: false, timedOut: false, timeoutKind: null, salvaged: false, budgetStopped: false,
       childExitCode: null, childSignal: null, spawnError: null, stderr: '', warnings,
     };
-    let finished = false, killPromise = null, stdoutBytes = 0, stdoutCapped = false;
+    let finished = false, stdoutBytes = 0, stdoutCapped = false;
+    /** @type {Promise<void> | null} */
+    let killPromise = null;
     let outBuf = '', outLineBytes = 0, dropLine = false, errBuf = '';
     let stderrHead = '', stderrTail = '', stderrTruncated = false;
     let initNotified = false;
     const outDec = new StringDecoder('utf8'), errDec = new StringDecoder('utf8');
-    let stallTimer = null, wallTimer = null, drainTimer = null, salvageTimer = null, cancelPollTimer = null;
-    let promptGateTimer = null, initTimer = null;
+    /** @type {NodeJS.Timeout | null} */
+    let stallTimer = null;
+    /** @type {NodeJS.Timeout | null} */
+    let wallTimer = null;
+    /** @type {NodeJS.Timeout | null} */
+    let drainTimer = null;
+    /** @type {NodeJS.Timeout | null} */
+    let salvageTimer = null;
+    /** @type {NodeJS.Timeout | null} */
+    let cancelPollTimer = null;
+    /** @type {NodeJS.Timeout | null} */
+    let promptGateTimer = null;
+    /** @type {NodeJS.Timeout | null} */
+    let initTimer = null;
 
     const envSalvage = isTestIsolation(cleanEnv) && cleanEnv.AGY_TEST_SALVAGE_MS ? Number(cleanEnv.AGY_TEST_SALVAGE_MS) : NaN;
     const salvageMs = Number.isFinite(opts.salvageTimeoutMs)
@@ -340,7 +410,7 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
     }
 
     resetStall();
-    if (opts.timeout?.outerWallMs > 0) {
+    if (opts.timeout && opts.timeout.outerWallMs > 0) {
       wallTimer = setTimeout(() => { st.timedOut = true; st.timeoutKind = 'wall'; void triggerKill(); }, opts.timeout.outerWallMs);
       wallTimer.unref?.();
     }

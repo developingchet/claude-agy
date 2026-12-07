@@ -43,6 +43,7 @@ export function executeNativePluginImports(nativeImports, paths, denySetLower, m
   const agyBinPath = resolveAgyBinaryForMigrate(process.env, process.platform);
 
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-agy-native-import-'));
+  /** @type {ReturnType<typeof createBackupSnapshot>} */
   let nativeBackupRecord = null;
   try {
     const tempHome = path.join(tempRoot, 'home');
@@ -182,6 +183,7 @@ export function executeNativePluginImports(nativeImports, paths, denySetLower, m
       if (!isDirectory(srcPluginDir)) continue;
 
       let importedManifestName = null;
+      /** @type {string | null} */
       let sanitizedManifestContent = null;
       const collectedHookDocs = [];
       const interceptedHookLabels = [];

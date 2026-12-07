@@ -40,7 +40,65 @@ const DEFAULT_DIFF_PROMPT = 'Review the attached repository diff for bugs, edge 
 const DEFAULT_DIGEST_WARN_CHARS = 12000;
 const DIFF_BASE_REF_RE = /^[A-Za-z0-9._/@~^-]+$/;
 
+/**
+ * Options of one `run`, from its flags; plugin defaults and the preflight
+ * fill in what the flags leave open.
+ *
+ * @typedef {object} RunOptions
+ * @property {string | null} prompt
+ * @property {string | null} promptFile
+ * @property {boolean} stdin
+ * @property {string} cwd
+ * @property {string[]} addDirs
+ * @property {string | null} model
+ * @property {string | null} effort
+ * @property {string | null} agent
+ * @property {string} syncClaudePermissions  off, deny-ask or all
+ * @property {string | null} resume
+ * @property {boolean} resumeLast
+ * @property {boolean} readOnly
+ * @property {boolean} explicitAuto
+ * @property {boolean} allowUrl
+ * @property {boolean} diff
+ * @property {string | null} diffBaseRef
+ * @property {boolean} isolated
+ * @property {string | null} progressFile
+ * @property {boolean} streamProgress
+ * @property {string | null} cancelFile
+ * @property {number} digestWarnChars
+ * @property {boolean} redact
+ * @property {boolean} nonceFence
+ * @property {string} transport  stream-json or acp
+ * @property {boolean} noJournal
+ * @property {ReturnType<typeof normalizeTimeout> | null} timeout
+ * @property {number} stallTimeout  seconds; 0 for none
+ * @property {string | null} jsonSchema
+ * @property {string | null} outputFile
+ * @property {boolean} allowSlashCommands
+ * @property {boolean} disableSlashCommands
+ * @property {boolean} noGitDiff
+ * @property {boolean} pretty
+ * @property {string} enforce  agy or client
+ * @property {string} autoRoute  flag or settings
+ * @property {string | null} answerDir
+ * @property {number} answerTimeout  seconds
+ * @property {boolean} allowUnsandboxed
+ * @property {string} provider
+ * @property {string} contain  off or bwrap
+ * @property {number | null} maxTokens
+ * @property {number | null} maxCost
+ * @property {number | null} minQuota
+ * @property {boolean} requireQuota
+ * @property {number} [salvageTimeoutMs]  Grace after a result event before the turn is salvaged.
+ * @property {Record<string, boolean>} explicit  Options given on the command line, so defaults leave them alone.
+ */
+
+/**
+ * @param {string[]} argv
+ * @returns {RunOptions}
+ */
 export function parseRunArgs(argv) {
+  /** @type {RunOptions} */
   const opts = {
     prompt: null, promptFile: null, stdin: false, cwd: process.cwd(), addDirs: [],
     model: null, effort: null, agent: null, syncClaudePermissions: 'off', resume: null, resumeLast: false,
@@ -53,9 +111,9 @@ export function parseRunArgs(argv) {
     pretty: false,
     enforce: 'agy', autoRoute: 'flag', answerDir: null, answerTimeout: 120, allowUnsandboxed: false,
     provider: 'agy', contain: 'off',
-    maxTokens: /** @type {number | null} */ (null),
-    maxCost: /** @type {number | null} */ (null),
-    minQuota: /** @type {number | null} */ (null),
+    maxTokens: null,
+    maxCost: null,
+    minQuota: null,
     requireQuota: false,
     explicit: {
       provider: false,
@@ -284,6 +342,16 @@ export function parseRunArgs(argv) {
   return opts;
 }
 
+/** @typedef {{ allow?: string[], ask?: string[], deny?: string[] }} PermissionLists */
+
+/**
+ * @param {RunOptions} opts
+ * @param {string} absCwd
+ * @param {string[]} absAddDirs
+ * @param {string | null} validatedSchema
+ * @param {PermissionLists | null} [syncedPerms]
+ * @returns {string[]}
+ */
 export function buildAgyArgs(opts, absCwd, absAddDirs, validatedSchema, syncedPerms = null) {
   const args = ['--input-format', 'stream-json', '--output-format', 'stream-json'];
   if (opts.readOnly) {
@@ -308,8 +376,10 @@ export function buildAgyArgs(opts, absCwd, absAddDirs, validatedSchema, syncedPe
     // the documented way around a false --mode auto fallback warning.
     const settingsRoute = opts.autoRoute === 'settings';
     if (!settingsRoute) args.push('--mode', 'auto');
+    /** @type {Record<string, unknown>} */
     const settingsObj = settingsRoute ? { agentMode: 'auto' } : {};
     if (syncedPerms) {
+      /** @type {PermissionLists} */
       const permObj = {};
       if (Array.isArray(syncedPerms.allow) && syncedPerms.allow.length > 0) {
         permObj.allow = [...new Set(syncedPerms.allow)];

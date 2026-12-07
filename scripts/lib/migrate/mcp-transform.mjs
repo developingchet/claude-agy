@@ -92,6 +92,7 @@ export function transformMcpServer(name, rawConfig, sourceLabel, ctx, options = 
   const hasHttpUrl = typeof cfg.serverUrl === 'string' || typeof cfg.httpUrl === 'string' || typeof cfg.url === 'string';
   const hasCommand = typeof cfg.command === 'string' && cfg.command.trim() !== '';
 
+  /** @type {Record<string, any> | null} */
   let transformed = null;
 
   if (serverType === 'http' || serverType === 'streamable-http' || (!hasCommand && hasHttpUrl)) {

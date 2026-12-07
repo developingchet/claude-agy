@@ -16,6 +16,31 @@ export const DOCKER_CONTAINMENT_REFUSAL = 'Docker containment is not supported: 
 export const PROVIDER_LEVELS = new Set(PROVIDER_IDS);
 export const DEFAULT_ANSWER_TIMEOUT_SECONDS = 120;
 export const MAX_ANSWER_TIMEOUT_SECONDS = 3600;
+/**
+ * Plugin options after layering, in the form `userConfig` stores them.
+ *
+ * @typedef {object} PluginConfigValues
+ * @property {string} default_provider
+ * @property {string} default_model
+ * @property {string} default_effort
+ * @property {string} default_transport
+ * @property {string} timeout
+ * @property {string} stall_timeout
+ * @property {string} digest_warn_chars
+ * @property {boolean} default_redact
+ * @property {boolean} default_journal
+ * @property {string} default_agent
+ * @property {string} sync_claude_permissions
+ * @property {string} enforcement
+ * @property {string} auto_route
+ * @property {string} containment
+ * @property {string} permission_answer_timeout
+ * @property {string} max_tokens
+ * @property {string} max_cost
+ * @property {string} min_quota
+ */
+
+/** @type {Readonly<PluginConfigValues>} */
 const PLUGIN_CONFIG_DEFAULTS = Object.freeze({
   default_provider: DEFAULT_PROVIDER,
   default_model: '',
@@ -320,13 +345,16 @@ function extractPluginConfigOptions(parsed) {
   return null;
 }
 
+/**
+ * @param {{ cwd?: string, env?: NodeJS.ProcessEnv, homeDir?: string | null, includeProjectSettings?: boolean }} [options]
+ */
 export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, homeDir, includeProjectSettings = true } = {}) {
   const effectiveHome = homeDir ?? getEffectiveHomeDir(env);
   const warnings = [];
   const sources = [];
   const resolved = { ...PLUGIN_CONFIG_DEFAULTS };
   const parsed = {
-    timeout: null,
+    /** @type {ReturnType<typeof normalizeTimeout> | null} */ timeout: null,
     stall_timeout: Number(PLUGIN_CONFIG_DEFAULTS.stall_timeout),
     digest_warn_chars: Number(PLUGIN_CONFIG_DEFAULTS.digest_warn_chars),
     permission_answer_timeout: DEFAULT_ANSWER_TIMEOUT_SECONDS,
@@ -359,20 +387,20 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
         fail(`Forbidden plugin config option "${rawKey}" in ${sourceLabel}`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
       }
     }
-    for (const [key] of PLUGIN_CONFIG_ENV_MAP) {
+    for (const [key, envKey] of PLUGIN_CONFIG_ENV_MAP) {
       if (!Object.prototype.hasOwnProperty.call(rawOptions, key) || rawOptions[key] === undefined) continue;
       const val = rawOptions[key];
       const label = `plugin config "${key}" (${sourceLabel})`;
       if (projectLayer && PROJECT_IGNORED_PLUGIN_CONFIG_KEYS.has(key)) {
         warnings.push(
-          `Ignored plugin config "${key}" from project settings (${sourceLabel}); set it in user settings or ${PLUGIN_CONFIG_ENV_MAP.find(([k]) => k === key)[1]}`,
+          `Ignored plugin config "${key}" from project settings (${sourceLabel}); set it in user settings or ${envKey}`,
         );
         continue;
       }
       // The environment may add containment but not remove containment set
       // in user settings.
       if (envLayer && key === 'containment' && resolved.containment !== 'off' && validateContainment(val, label) === 'off') {
-        warnings.push(`Ignored ${PLUGIN_CONFIG_ENV_MAP.find(([k]) => k === key)[1]}=off: containment "${resolved.containment}" from user settings cannot be lowered from the environment`);
+        warnings.push(`Ignored ${envKey}=off: containment "${resolved.containment}" from user settings cannot be lowered from the environment`);
         continue;
       }
       if (projectLayer && PROJECT_ENABLE_ONLY_PLUGIN_CONFIG_KEYS.has(key) && !validateBooleanValue(val, label)) {
@@ -460,6 +488,7 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
   const projectSettingsPath = includeProjectSettings && cwd ? path.resolve(cwd, '.claude', 'settings.json') : null;
   const projectLocalSettingsPath = includeProjectSettings && cwd ? path.resolve(cwd, '.claude', 'settings.local.json') : null;
 
+  /** @type {string | null} */
   let userSettingsPath = null;
   if (!skipUserSettings) {
     if (hasClaudeConfigDir) {

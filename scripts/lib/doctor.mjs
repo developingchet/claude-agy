@@ -162,6 +162,20 @@ function checkGitAvailability(cwd = process.cwd(), env = process.env) {
   return { ok: true, version: verMatch ? verMatch[1] : (out || 'unknown'), error: null };
 }
 
+/**
+ * @typedef {object} DoctorConfigCheck
+ * @property {boolean} ok
+ * @property {number | null} exit_code
+ * @property {boolean} host_sandbox_denied
+ * @property {boolean | null} auto_available
+ * @property {string | null} auto_reason
+ * @property {string | null} agent_mode
+ * @property {unknown} parsed
+ * @property {string | null} raw
+ * @property {string | null} stderr
+ * @property {string | null} error
+ */
+
 export async function cmdDoctor(rest = []) {
   const { args: allArgs, pretty } = stripFormatFlags(rest, Boolean(process.stdout.isTTY));
   const { provider, rest: args } = extractProviderFlag(allArgs);
@@ -215,7 +229,7 @@ export async function cmdDoctor(rest = []) {
       windows_command_rules: [],
       warnings: [],
     }
-    : auditUserSettingsPermissions(homeDir, effPlatform);
+    : auditUserSettingsPermissions(homeDir, /** @type {NodeJS.Platform} */ (effPlatform));
   warnings.push(...pluginCfg.warnings, ...adminSettings.warnings, ...permissionsAudit.warnings);
   const containment = probeContainmentReadiness();
   if (pluginCfg.resolved?.containment === 'bwrap' && !containment.bwrap.available) {
@@ -223,14 +237,23 @@ export async function cmdDoctor(rest = []) {
   }
 
   const report = {
-    ok: false, status: 'AGY_FAILED', exit_code: EXIT.AGY_FAILED,
+    ok: false,
+    status: /** @type {string} */ ('AGY_FAILED'),
+    exit_code: /** @type {number} */ (EXIT.AGY_FAILED),
     plugin_version: pluginMeta.version,
     node_version: process.version,
     platform: effPlatform,
     os_release: effRelease,
-    binary: null, version: null, is_wsl: wsl, wsl_version: wslInfo.wslVersion,
+    binary: /** @type {string | null} */ (null),
+    version: /** @type {string | null} */ (null),
+    is_wsl: wsl,
+    wsl_version: wslInfo.wslVersion,
     git_check: gitCheck,
-    auto_support: null, help_flags: null, capabilities: null, config_check: null, models_check: null,
+    auto_support: /** @type {import('./binary.mjs').AutoSupport | null} */ (null),
+    help_flags: /** @type {{ ok: boolean, missing: string[], error: string | null } | null} */ (null),
+    capabilities: /** @type {import('./capabilities.mjs').CapabilityRecord | null} */ (null),
+    config_check: /** @type {DoctorConfigCheck | null} */ (null),
+    models_check: /** @type {{ ok: boolean, count: number, error: string | null } | null} */ (null),
     plugin_config: {
       sources: pluginCfg.sources,
       resolved: pluginCfg.resolved,

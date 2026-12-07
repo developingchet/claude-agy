@@ -23,6 +23,63 @@ import {
 } from './path-guard.mjs';
 import { findBackupRecord, listBackupRecords } from './status.mjs';
 
+/**
+ * @typedef {object} RestoreFile
+ * @property {string} path
+ * @property {string | null} real_path
+ * @property {string} backup_path
+ * @property {string | null} owning_root
+ * @property {string | null} current_sha256
+ * @property {string | null} backup_sha256
+ * @property {number | null} mode
+ * @property {'restore' | 'skip'} action
+ * @property {string | null} reason
+ */
+
+/**
+ * @typedef {object} RestorePlan
+ * @property {true} ok
+ * @property {ReturnType<typeof resolveRuntimePaths>} paths
+ * @property {string} backup_id
+ * @property {string} backup_dir
+ * @property {string} plan_id
+ * @property {{ restore_files: RestoreFile[] }} operations
+ * @property {Array<{ type: string, target: string, detail: string }>} planned_changes
+ * @property {number} restorable_count
+ * @property {string[]} compatibility_warnings
+ * @property {string} manifest_path
+ */
+
+/** @typedef {{ ok: false, exitCode: number, error: string, available_backups: string[] }} RestoreLookupFailure */
+
+/**
+ * A restore that did not run or stopped partway; which fields are set
+ * depends on how far it got.
+ *
+ * @typedef {object} RestoreResult
+ * @property {false} ok
+ * @property {number} [exitCode]
+ * @property {string} [error]
+ * @property {string[]} [available_backups]
+ * @property {string} [backup_id]
+ * @property {string} [backup_dir]
+ * @property {string} [plan_id]
+ * @property {string} [manifest_path]
+ * @property {string} [expected_plan_id]
+ * @property {string | null} [provided_plan_id]
+ * @property {'partial'} [apply_state]
+ * @property {Array<{ type: string, target: string, from: string }>} [applied_changes]
+ * @property {string | null} [backup_of_restore]
+ */
+
+/**
+ * @typedef {RestorePlan & { applied_changes: Array<{ type: string, target: string, from: string }>, backup_of_restore: string | null }} RestoreApplied
+ */
+
+/**
+ * @param {Record<string, any>} [options]  parsed CLI options
+ * @returns {RestorePlan | RestoreLookupFailure}
+ */
 export function buildRestorePlan(options = {}) {
   const paths = resolveRuntimePaths(options);
   const records = listBackupRecords(paths);
@@ -59,11 +116,14 @@ export function buildRestorePlan(options = {}) {
   const restoreRoots = recordedRoots.length > 0
     ? (recordedRootsChanged ? [] : recordedRoots)
     : defaultRoots;
+  /** @type {RestoreFile[]} */
   const restoreFiles = [];
   for (const file of record.files) {
     const original = path.resolve(file.original);
     const backupPath = resolveContainedRealpath(backupsRoot, path.resolve(file.backup));
+    /** @type {string | null} */
     let owningRoot = null;
+    /** @type {string | null} */
     let realOriginal = null;
     for (const root of restoreRoots) {
       const candidate = resolveContainedDestination(root, original);
@@ -81,14 +141,15 @@ export function buildRestorePlan(options = {}) {
         realOriginal = candidate;
       }
     }
-    const backupContained = Boolean(backupPath) && isRegularFile(backupPath);
+    const backupContained = typeof backupPath === 'string' && backupPath !== '' && isRegularFile(backupPath);
     const currentStat = realOriginal && isRegularFile(realOriginal) ? fs.statSync(realOriginal) : null;
-    const currentHash = currentStat ? sha256Hex(fs.readFileSync(realOriginal)) : null;
+    const currentHash = currentStat && realOriginal ? sha256Hex(fs.readFileSync(realOriginal)) : null;
     const recordedMode = Number.isInteger(file.mode) ? file.mode & 0o777 : null;
     const restoreMode = process.platform === 'win32' ? null : recordedMode ?? 0o600;
     // Backup indexes and recorded roots live in the writable AGY profile, so
     // the original must also be a fixed migration destination.
     const destinationRefusal = unsafeDestinationReason(original, paths);
+    /** @type {string | null} */
     let reason = null;
     if (!backupContained) {
       reason = 'backup file is missing or outside the migration backup directory';
@@ -147,6 +208,10 @@ export function buildRestorePlan(options = {}) {
   };
 }
 
+/**
+ * @param {Record<string, any>} [options]  parsed CLI options
+ * @returns {RestoreResult | RestoreApplied}
+ */
 export function applyRestorePlan(options = {}) {
   const plan = buildRestorePlan(options);
   if (!plan.ok) return plan;

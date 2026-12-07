@@ -8,8 +8,19 @@ const DEFAULT_PROGRESS_HEARTBEAT_MS = 30_000;
 const DEFAULT_STREAM_PROGRESS_HEARTBEAT_MS = 15_000;
 const MAX_STREAM_PREVIEW_CHARS = 160;
 
+/**
+ * A tool call read from an untyped stream-json event.
+ *
+ * @typedef {{ id: unknown, name: unknown, status: unknown, stepIndex: unknown, preview: unknown, hasToolMeta: boolean }} StreamToolCall
+ */
+
+/**
+ * @param {any} ev stream-json event (untyped JSON)
+ * @param {number | null} fallbackStepIndex
+ */
 function extractStreamProgressDetails(ev, fallbackStepIndex) {
   const kind = ev.event ?? ev.type ?? '';
+  /** @type {StreamToolCall | null} */
   let toolCall = null;
   if (kind === 'step_update') {
     const tc = ev.tool_call && typeof ev.tool_call === 'object' ? ev.tool_call : null;
@@ -82,6 +93,7 @@ export function createProgressTracker(progressPath, meta, env = process.env) {
   };
 
   let stopped = false;
+  /** @type {NodeJS.Timeout | null} */
   let heartbeatTimer = null;
 
   const upsertToolCall = (id, name, status) => {
@@ -295,6 +307,7 @@ export function createStreamProgressEmitter(enabled, meta, env = process.env) {
   let stopped = false;
   let initEmitted = false;
   let steps = 0;
+  /** @type {NodeJS.Timeout | null} */
   let heartbeatTimer = null;
   const toolStates = new Map();
   const subagentStates = new Map();
@@ -304,12 +317,12 @@ export function createStreamProgressEmitter(enabled, meta, env = process.env) {
 
   // started_at lets a later kill-pids call (`<pid>@<started_at>`) tell this
   // process from an unrelated one that reused its PID.
-  const emitChildPid = (pid, startedAtMs = null) => {
+  const emitChildPid = (/** @type {number} */ pid, /** @type {number | null} */ startedAtMs = null) => {
     if (stopped || !Number.isInteger(pid) || pid <= 0) return;
     emitLine({
       event: 'child_pid',
       pid,
-      ...(Number.isSafeInteger(startedAtMs) && startedAtMs > 0 ? { started_at: startedAtMs } : {}),
+      ...(typeof startedAtMs === 'number' && Number.isSafeInteger(startedAtMs) && startedAtMs > 0 ? { started_at: startedAtMs } : {}),
     });
   };
 

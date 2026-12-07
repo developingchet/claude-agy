@@ -27,7 +27,8 @@ import { buildExcludeList } from './path-guard.mjs';
 
 /**
  * Check a caller's --plan-id against the plan just rebuilt from live state.
- * @param {{ plan_id: string }} plan
+ * @template {Record<string, any>} P
+ * @param {P} plan
  * @param {Record<string, any>} options
  * @param {{ missing: string, mismatch: string }} messages
  */
@@ -138,6 +139,7 @@ export function executeMigrationPlan(plan, options, hooks = {}) {
   saveManifest(paths.manifestPath, manifest);
 
   const appliedChanges = [];
+  /** @type {ReturnType<typeof createBackupSnapshot>} */
   let nativeBackupRecord = null;
 
   // Manifest writes are checkpoints: saving after every file made apply time

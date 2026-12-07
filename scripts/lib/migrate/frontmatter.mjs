@@ -15,9 +15,12 @@ export function parseFrontmatter(markdown) {
   const rawFrontmatter = match[1];
   const body = normalized.slice(match[0].length);
   const lines = rawFrontmatter.split(/\r?\n/);
+  /** @type {string[]} */
   const keys = [];
+  /** @type {Record<string, string[]>} */
   const fields = {};
 
+  /** @type {string | null} */
   let currentKey = null;
   for (const line of lines) {
     const keyMatch = line.match(/^([A-Za-z0-9_-]+)[ \t]*:[ \t]*(.*)$/);

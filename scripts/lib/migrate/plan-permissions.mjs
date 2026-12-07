@@ -167,6 +167,7 @@ export function planPermissions(ctx) {
         const allBases = permissionContexts.get(`${bucketKey}\0${rawRule}`) || [{ ctx: null, scope: 'user' }];
         const bases = onlyScopes ? allBases.filter((b) => onlyScopes.has(b.scope)) : allBases;
         let translatedAny = false;
+        /** @type {import('./permission-rules.mjs').PermissionRefusal | null} */
         let lastFailure = null;
         for (const base of bases) {
           const tr = translateClaudePermissionRule(rawRule, bucketKey, base.ctx);

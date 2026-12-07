@@ -60,6 +60,7 @@ export function planInstalledPlugins(ctx) {
 
     const pluginRootReal = safeRealpath(plugin.installPath);
     const pluginManifestPath = path.join(plugin.installPath, '.claude-plugin', 'plugin.json');
+    /** @type {Record<string, any> | null} */
     let pluginManifest = null;
     if (pathExists(pluginManifestPath)) {
       const containedManifest = resolveContainedRealpath(pluginRootReal, pluginManifestPath);

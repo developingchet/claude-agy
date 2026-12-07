@@ -155,6 +155,10 @@ function compareVersionTuples(a, b) {
   return 0;
 }
 
+/**
+ * @param {Array<{ id: string, name: string, entry: unknown }>} candidates
+ * @param {string | null} [requestedEffort]
+ */
 function rankCandidates(candidates, requestedEffort = null) {
   const scored = candidates.map((item, idx) => {
     const ver = extractVersionTuple(`${item.id} ${item.name}`);
@@ -177,8 +181,13 @@ function rankCandidates(candidates, requestedEffort = null) {
   return scored[0]?.item ?? null;
 }
 
+/**
+ * @param {string} requested
+ * @returns {{ family: string, requestedEffort: string | null } | null}
+ */
 export function parseModelFamilyAlias(requested) {
   let core = requested.trim().toLowerCase();
+  /** @type {string | null} */
   let requestedEffort = null;
 
   const parenEffort = DISPLAY_EFFORT_RE.exec(core);
@@ -200,13 +209,18 @@ export function parseModelFamilyAlias(requested) {
   return null;
 }
 
+/**
+ * @param {unknown} requested
+ * @param {unknown} models catalog entries: strings or objects with id, slug or name
+ * @param {{ effort?: string | null }} [options]
+ */
 export function resolveModelAlias(requested, models, { effort = null } = {}) {
   const miss = { matched: false, id: null, name: null, entry: null, matchType: null };
   if (typeof requested !== 'string' || !requested.trim() || !Array.isArray(models) || models.length === 0) {
     return miss;
   }
 
-  const normalized = models.map(normalizeModelEntry).filter(Boolean);
+  const normalized = models.map(normalizeModelEntry).filter((item) => item !== null);
   if (normalized.length === 0) return miss;
 
   const optEffort = typeof effort === 'string' && effort.trim() ? effort.trim().toLowerCase() : null;
@@ -267,6 +281,18 @@ export function resolveModelAlias(requested, models, { effort = null } = {}) {
   return { matched: true, id: best.id, name: best.name, entry: best.entry, matchType: 'family_alias' };
 }
 
+/**
+ * @typedef {{ model: string | null, effort: string | null, conflict: false, note?: string }} ModelEffortAgreement
+ * @typedef {{ model: string, effort: string | null | undefined, conflict: true, error: string }} ModelEffortConflict
+ */
+
+/**
+ * Settles an effort encoded in the model name against --effort.
+ *
+ * @param {string | null | undefined} model
+ * @param {string | null | undefined} effort
+ * @returns {ModelEffortAgreement | ModelEffortConflict}
+ */
 export function reconcileModelAndEffort(model, effort) {
   if (!model || typeof model !== 'string') {
     return { model: model ?? null, effort: effort ?? null, conflict: false };

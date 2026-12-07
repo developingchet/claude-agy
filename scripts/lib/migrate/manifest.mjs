@@ -129,6 +129,7 @@ export function createBackupSnapshot(backupsRoot, targetPaths, roots = []) {
     const hashPrefix = sha256Hex(original).slice(0, 8);
     const backupFile = path.join(filesDir, `${String(idx).padStart(3, '0')}-${hashPrefix}-${safeBase}`);
     fs.copyFileSync(original, backupFile);
+    /** @type {number | null} */
     let originalMode = null;
     if (process.platform !== 'win32') {
       try { originalMode = fs.statSync(original).mode & 0o777; } catch {}

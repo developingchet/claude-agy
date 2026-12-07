@@ -42,6 +42,7 @@ function sameFile(a, b) {
 function isCleanupDir(dir, paths) {
   const abs = path.resolve(dir);
   const configDir = path.resolve(paths.geminiConfigDir);
+  /** @type {string | null} */
   let root = null;
   if (isInsideRoot(configDir, abs) && !sameFile(configDir, abs)) root = configDir;
   else if (sameFile(abs, path.dirname(paths.geminiCliSettingsPath))) root = path.dirname(abs);
@@ -379,6 +380,7 @@ export function buildUninstallPlan(options = {}) {
     const isEffectivelyEmpty = joined.trim().length === 0;
     const deleteFile = group.created_file && isEffectivelyEmpty;
 
+    /** @type {string | null} */
     let nextContent = null;
     if (!deleteFile) {
       const trimmedTrailing = joined.replace(/(?:\r?\n)+$/, '');
@@ -433,6 +435,7 @@ export function buildUninstallPlan(options = {}) {
     const currentHash = !refusal && isRegularFile(resolved) ? sha256Hex(fs.readFileSync(resolved)) : null;
     const backup = refusal ? { path: null, sha256: null, mode: null } : findRecordedBackup(manifest, resolved, paths);
     const hashValid = SHA256_RE.test(String(rec.sha256 || ''));
+    /** @type {string | null} */
     let reason = null;
     if (refusal) reason = `not restored: ${refusal}`;
     else if (currentHash === null) {

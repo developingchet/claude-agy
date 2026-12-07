@@ -101,11 +101,11 @@ function checkIssueForm(relativePath) {
   const file = path.join(ROOT, relativePath);
   const text = fs.readFileSync(file, 'utf8');
   checkedForms += 1;
-  for (const [label, pattern] of [
+  for (const [label, pattern] of /** @type {Array<[string, RegExp]>} */ ([
     ['name', /^name:\s*\S/m],
     ['description', /^description:\s*\S/m],
     ['body', /^body:\s*$/m],
-  ]) {
+  ])) {
     if (!pattern.test(text)) errors.push(`${relativePath}: missing top-level "${label}"`);
   }
   const allowedTypes = new Set(['markdown', 'input', 'textarea', 'dropdown', 'checkboxes']);

@@ -24,12 +24,12 @@ node --test --test-concurrency=1 tests/agy-*.test.mjs tests/migrate-*.test.mjs t
 CI also runs these; none adds a `package.json` dependency:
 
 ```bash
-npm run typecheck    # checkJs with a pinned TypeScript, installed into node_modules/.cache/
+npm run typecheck    # checkJs with a pinned TypeScript, installed into a per-user cache
 npm run contract     # hooks/register.mjs against the Claude Code engine API types
 claude plugin test . # tests/plugin/*.test.ts through the engine's test kit
 ```
 
-`npm run typecheck` fails only on the paths `scripts/typecheck.mjs` lists as required clean and reports error counts for the rest; keep new modules clean and add them to that list. The contract test compares against the types Claude Code writes to `.claude-plugin/types/` when it loads the plugin (set `CLAUDE_CODE_TYPES` to use another copy) and skips the comparison when none are present.
+`npm run typecheck` fails on any type error in `scripts/`, `hooks/` or `tests/plugin/` (the paths `scripts/typecheck.mjs` lists as required clean). Type new code with JSDoc (`@param`, `@returns`, `@typedef`, `/** @type {X} */ (expr)` casts) instead of widening it to `any`; keep `any` for untyped JSON such as a CLI's events. The contract test compares against the types Claude Code writes to `.claude-plugin/types/` when it loads the plugin (set `CLAUDE_CODE_TYPES` to use another copy) and skips the comparison when none are present.
 
 To find behaviour the tests do not pin down, run mutation testing on one module; it works on a temporary copy of the repository and reports each surviving mutant:
 

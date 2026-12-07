@@ -12,7 +12,9 @@ const RUN_STATUSES = new Set([
 
 export async function cmdRuns(rest = []) {
   const { args, pretty } = stripFormatFlags(rest, Boolean(process.stdout.isTTY));
+  /** @type {string | null} */
   let cwdFilter = null;
+  /** @type {string | null} */
   let statusFilter = null;
   let limit = 20;
   for (let i = 0; i < args.length; i += 1) {

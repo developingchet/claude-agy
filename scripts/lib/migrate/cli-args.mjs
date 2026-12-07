@@ -39,6 +39,10 @@ const ONLY_GROUPS = Object.freeze({
   settings: ['settings', 'claude_settings', 'claude_json', 'agy_settings'],
 });
 
+/**
+ * @param {unknown} value  comma-separated --only categories
+ * @returns {Set<string>}
+ */
 export function parseOnlyGroups(value) {
   const names = String(value || '')
     .split(',')
@@ -120,7 +124,42 @@ Options:
   --help                           Show usage
 `;
 
+/**
+ * @typedef {object} MigrateCliOptions
+ * @property {boolean} apply
+ * @property {string | null} planId
+ * @property {boolean} includeRepos
+ * @property {boolean} includeAgents
+ * @property {string} agentsMode
+ * @property {boolean} agentsModeExplicit
+ * @property {boolean} includeUserMemory
+ * @property {string} applyPermissions
+ * @property {boolean} useNativeImport
+ * @property {boolean} experimentalJsonRegistry
+ * @property {string[]} projects
+ * @property {boolean} uninstall
+ * @property {string | null} home
+ * @property {string | null} geminiConfig
+ * @property {string | null} geminiSettings
+ * @property {string[]} excludes
+ * @property {string[]} scopeFlags
+ * @property {boolean} sync
+ * @property {boolean} originalFlags
+ * @property {string[]} takeSource
+ * @property {boolean} status
+ * @property {string | null} restore
+ * @property {Set<string> | null} only
+ * @property {boolean} human
+ * @property {boolean} json
+ * @property {boolean} help
+ */
+
+/**
+ * @param {string[]} argv
+ * @returns {MigrateCliOptions}
+ */
 export function parseCliArgs(argv) {
+  /** @type {MigrateCliOptions} */
   const opts = {
     apply: false,
     planId: null,
@@ -168,6 +207,7 @@ export function parseCliArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const raw = argv[i];
     let flag = raw;
+    /** @type {string | null} */
     let inlineVal = null;
 
     if (raw.startsWith('--') && raw.includes('=')) {

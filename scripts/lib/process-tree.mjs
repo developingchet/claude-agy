@@ -94,6 +94,7 @@ export async function killProcessTree(child, platform = process.platform) {
     if (fast.status === 0) return;
     try { process.kill(pid, 'SIGKILL'); } catch {}
 
+    /** @type {number[] | null} */
     let descendants = null;
 
     // Step A: CIM birth-stamp-verified descendant discovery
@@ -160,7 +161,7 @@ export async function killProcessTree(child, platform = process.platform) {
     }
   }
   if (child.exitCode === null && child.signalCode === null) {
-    await new Promise((resolve) => {
+    await new Promise((/** @type {(value?: unknown) => void} */ resolve) => {
       const onExit = () => { clearTimeout(t); resolve(); };
       const t = setTimeout(() => { child.off?.('exit', onExit); resolve(); }, 500);
       if (typeof child.once === 'function') child.once('exit', onExit);
@@ -268,6 +269,12 @@ export function parseStartedAt(raw, label) {
 
 // One snapshot for the whole batch: spawning PowerShell per PID cannot finish
 // inside the Mod's session.end budget.
+/**
+ * @param {number[]} pids
+ * @param {string} [platform]
+ * @param {{ snapshotOnly?: boolean, startTimes?: Map<number, number> | null }} [options]
+ * @returns {Map<number, string>}
+ */
 export function getProcessImageNamesBatch(pids, platform = process.platform, { snapshotOnly = false, startTimes = null } = {}) {
   const names = new Map();
   if (pids.length === 0) return names;

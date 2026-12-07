@@ -6,8 +6,6 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import {
   AGY_STATE_DIR_RE,
-  AUTH_RE,
-  AUTH_URL_RE,
   AUTO_UNAVAILABLE_PATTERNS,
   HOST_SANDBOX_RE,
   MAX_LINE_BYTES,
@@ -15,7 +13,92 @@ import {
   MAX_STDERR_TAIL_BYTES,
   MAX_STDOUT_BYTES,
 } from './util.mjs';
+import {
+  extractAuthDetails,
+  extractChunkText,
+  extractModeConfig,
+  extractReportedMode,
+  findConfigOptionId,
+} from './acp-messages.mjs';
 import { contextMcpToolName, sessionMcpServers } from './context/mcp-launch.mjs';
+
+/** @typedef {import('node:child_process').ChildProcess} ChildProcess */
+/** @typedef {import('node:child_process').ChildProcessWithoutNullStreams} AcpChild */
+
+/**
+ * The part of the client policy broker (acp-policy.mjs) a turn calls.
+ *
+ * @typedef {object} AcpPolicyBroker
+ * @property {(params: unknown, signal?: AbortSignal | null) => Promise<{ decision: string }>} decide
+ * @property {(update: unknown) => { kill: boolean }} audit
+ */
+
+/**
+ * @typedef {object} AcpTurnOptions
+ * @property {{ command: string, prefixArgs?: string[] }} agyInvocation
+ * @property {string} cwd
+ * @property {string} promptText
+ * @property {string | null} [model]
+ * @property {string | null} [effort]
+ * @property {string | null} [resumeId]
+ * @property {number} [timeoutMs]       Wall-clock limit; 0 for none.
+ * @property {number} [stallTimeoutMs]  Limit without output; 0 for none.
+ * @property {NodeJS.ProcessEnv} [env]
+ * @property {((info: Record<string, any>) => void) | null} [onProgress]
+ * @property {((pid: number, startedAtMs: number) => void) | null} [onChildPid]
+ * @property {string | null} [cancelFile]
+ * @property {((child: ChildProcess) => unknown) | null} [killProcessTree]
+ * @property {string[]} [addDirs]
+ * @property {string | null} [agent]
+ * @property {AcpPolicyBroker | null} [policyBroker]
+ * @property {{ flag: boolean, required: boolean } | null} [sandbox]
+ * @property {import('./containment/index.mjs').SpawnWrapper | null} [wrapSpawn]
+ * @property {import('./budget/usage.mjs').BudgetMeter | null} [budget]
+ */
+
+/**
+ * @typedef {object} AcpTurnResult
+ * @property {'result'} event
+ * @property {'SUCCESS' | 'ERROR'} status
+ * @property {string | null} conversation_id
+ * @property {string | null} model
+ * @property {string} response
+ * @property {unknown} structured_output
+ * @property {string[]} denied_actions
+ * @property {string | null} finished_reason
+ * @property {unknown} usage
+ */
+
+/**
+ * What one ACP turn observed; the run's outcome is classified from it.
+ *
+ * @typedef {object} AcpTurnState
+ * @property {string | null} conversationId
+ * @property {string | null} model
+ * @property {AcpTurnResult | null} result
+ * @property {any} agyError  AGY's or the JSON-RPC error object (untyped JSON), or null.
+ * @property {string} stderr
+ * @property {number | null} childExitCode
+ * @property {number} stepsSeen
+ * @property {boolean} autoUnavailable
+ * @property {string | null} autoUnavailableReason
+ * @property {boolean} policyStopped
+ * @property {'on' | 'unavailable' | null} terminalSandbox
+ * @property {boolean} timedOut
+ * @property {'wall' | 'stall' | null} timeoutKind
+ * @property {boolean} canceled
+ * @property {boolean} dispatched
+ * @property {boolean} promptDispatched
+ * @property {number} toolActionsSeen
+ * @property {boolean} hostSandboxDenied
+ * @property {boolean} authRequired
+ * @property {string | null} authUrl
+ * @property {boolean} salvaged
+ * @property {Error | null} spawnError
+ * @property {string[]} warnings
+ * @property {number} durationMs
+ * @property {unknown} [clientPolicy]  Client enforcement report, added by the caller.
+ */
 
 const CANCEL_GRACE_MS = 2000;
 
@@ -43,9 +126,13 @@ function readPluginVersion() {
 
 const PLUGIN_VERSION = readPluginVersion();
 
+/**
+ * @param {ChildProcess} child
+ * @returns {Promise<unknown>}
+ */
 function defaultKillProcessTree(child) {
   const pid = child?.pid;
-  if (!Number.isInteger(pid) || pid <= 0) return Promise.resolve();
+  if (pid === undefined || !Number.isInteger(pid) || pid <= 0) return Promise.resolve();
   try {
     if (process.platform !== 'win32') {
       try { process.kill(-pid, 'SIGTERM'); } catch { try { child.kill('SIGTERM'); } catch {} }
@@ -53,7 +140,7 @@ function defaultKillProcessTree(child) {
       try { child.kill('SIGKILL'); } catch {}
     }
   } catch {}
-  return new Promise((resolve) => {
+  return new Promise((/** @type {(value?: unknown) => void} */ resolve) => {
     if (child.exitCode !== null || child.signalCode !== null) {
       resolve();
       return;
@@ -73,122 +160,6 @@ function defaultKillProcessTree(child) {
   });
 }
 
-function flattenConfigOptionValues(options) {
-  if (!Array.isArray(options)) return [];
-  const values = [];
-  for (const item of options) {
-    if (typeof item === 'string') {
-      values.push(item);
-    } else if (item && typeof item === 'object') {
-      if (Array.isArray(item.options)) {
-        values.push(...flattenConfigOptionValues(item.options));
-      } else {
-        const val = item.value ?? item.id ?? item.modeId ?? item.name;
-        if (typeof val === 'string' && val.trim()) values.push(val.trim());
-      }
-    }
-  }
-  return values;
-}
-
-function extractModeConfig(sessionRes) {
-  const configOptions = Array.isArray(sessionRes?.configOptions) ? sessionRes.configOptions : [];
-  const modeOpt = configOptions.find(
-    (opt) => opt && typeof opt === 'object'
-      && ((opt.id ?? opt.configId) === 'mode' || opt.category === 'mode'),
-  );
-  const configModeValues = modeOpt ? flattenConfigOptionValues(modeOpt.options) : [];
-
-  const availableModesRaw = Array.isArray(sessionRes?.modes?.availableModes)
-    ? sessionRes.modes.availableModes
-    : (Array.isArray(sessionRes?.availableModes) ? sessionRes.availableModes : []);
-  const legacyModeValues = flattenConfigOptionValues(availableModesRaw);
-
-  const advertisedSet = new Set();
-  for (const v of [...configModeValues, ...legacyModeValues]) {
-    advertisedSet.add(v);
-  }
-
-  return {
-    hasConfigMode: Boolean(modeOpt),
-    modeConfigId: modeOpt ? (modeOpt.id ?? modeOpt.configId ?? 'mode') : 'mode',
-    hasLegacyModes: Boolean(sessionRes?.modes) || legacyModeValues.length > 0,
-    advertisedModes: [...advertisedSet],
-  };
-}
-
-function findConfigOptionId(sessionRes, targetIds, fallbackId) {
-  const configOptions = Array.isArray(sessionRes?.configOptions) ? sessionRes.configOptions : [];
-  for (const opt of configOptions) {
-    if (!opt || typeof opt !== 'object') continue;
-    const id = String(opt.id ?? opt.configId ?? '').trim();
-    const cat = String(opt.category ?? '').trim().toLowerCase();
-    if (targetIds.includes(id.toLowerCase()) || targetIds.includes(cat)) {
-      return id || fallbackId;
-    }
-  }
-  return fallbackId;
-}
-
-function extractReportedMode(res, modeConfigId = 'mode') {
-  if (!res || typeof res !== 'object') return null;
-  if (Array.isArray(res.configOptions)) {
-    const modeOpt = res.configOptions.find(
-      (opt) => opt && typeof opt === 'object'
-        && ((opt.id ?? opt.configId) === modeConfigId || (opt.id ?? opt.configId) === 'mode' || opt.category === 'mode'),
-    );
-    if (modeOpt) {
-      const optVal = modeOpt.currentValue ?? modeOpt.value ?? modeOpt.currentModeId ?? modeOpt.modeId;
-      if (typeof optVal === 'string' && optVal.trim()) return optVal.trim();
-    }
-  }
-  const direct = res.currentModeId ?? res.modeId ?? res.currentValue ?? res.mode ?? res.modes?.currentModeId;
-  if (typeof direct === 'string' && direct.trim()) return direct.trim();
-  return null;
-}
-
-function extractChunkText(update) {
-  if (!update || typeof update !== 'object') return '';
-  if (typeof update.text === 'string') return update.text;
-  const content = update.content;
-  if (typeof content === 'string') return content;
-  if (content && typeof content === 'object' && !Array.isArray(content)) {
-    if (content.type === 'text' || content.type === undefined) {
-      return typeof content.text === 'string' ? content.text : '';
-    }
-    return '';
-  }
-  if (Array.isArray(content)) {
-    return content
-      .filter((c) => c && typeof c === 'object' && (c.type === 'text' || c.type === undefined) && typeof c.text === 'string')
-      .map((c) => c.text)
-      .join('');
-  }
-  return '';
-}
-
-function extractAuthDetails(errObj, stderrText) {
-  const parts = [];
-  if (errObj) {
-    if (typeof errObj.message === 'string') parts.push(errObj.message);
-    if (errObj.data && typeof errObj.data === 'object') {
-      if (typeof errObj.data.authUrl === 'string') return { authRequired: true, authUrl: errObj.data.authUrl };
-      if (typeof errObj.data.loginUrl === 'string') return { authRequired: true, authUrl: errObj.data.loginUrl };
-      if (typeof errObj.data.url === 'string' && AUTH_RE.test(JSON.stringify(errObj))) {
-        return { authRequired: true, authUrl: errObj.data.url };
-      }
-      parts.push(JSON.stringify(errObj.data));
-    }
-  }
-  if (stderrText) parts.push(stderrText);
-  const combined = parts.join('\n');
-  const isAuthCode = errObj?.code === -32000 && /auth/i.test(String(errObj?.message || ''));
-  const authRequired = isAuthCode || AUTH_RE.test(combined);
-  if (!authRequired) return { authRequired: false, authUrl: null };
-  const urlMatch = AUTH_URL_RE.exec(combined);
-  return { authRequired: true, authUrl: urlMatch ? urlMatch[0] : null };
-}
-
 /**
  * Execute a single delegation turn over `agy acp`, launched in an empty
  * temporary directory. In Auto mode every client-side permission prompt is
@@ -202,6 +173,9 @@ function extractAuthDetails(errObj, stderrText) {
  * `budget` records the session's usage for the run's budget report; token
  * and cost limits are refused for ACP before launch, since AGY reports the
  * usage only when the turn has ended.
+ *
+ * @param {AcpTurnOptions} options
+ * @returns {Promise<AcpTurnState>}
  */
 export async function runAgyAcpTurn({
   agyInvocation,
@@ -222,8 +196,8 @@ export async function runAgyAcpTurn({
   policyBroker = null,
   sandbox = null,
   wrapSpawn = null,
-  budget = /** @type {import('./budget/usage.mjs').BudgetMeter | null} */ (null),
-} = {}) {
+  budget = null,
+}) {
   const startedAt = Date.now();
   // The workspace context server the `task` command asked for; a resumed
   // session keeps the servers it was created with.
@@ -239,11 +213,15 @@ export async function runAgyAcpTurn({
   const killFn = typeof killProcessTree === 'function' ? killProcessTree : defaultKillProcessTree;
   const emptyLaunchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-agy-acp-'));
 
+  /** @type {string[]} */
   const warnings = [];
+  /** @type {string[]} */
   const deniedActions = [];
+  /** @type {string[]} */
   const responseParts = [];
   const seenToolCalls = new Set();
 
+  /** @type {AcpTurnState} */
   const st = {
     conversationId: resumeId || null,
     model: model || null,
@@ -271,10 +249,15 @@ export async function runAgyAcpTurn({
     durationMs: 0,
   };
 
+  /** @type {AcpChild | null} */
   let child = null;
   let nextRpcId = 1;
+  /** @typedef {{ method: string, resolve: (value: any) => void, reject: (err: Error) => void }} PendingRequest */
+  /** @type {Map<number, PendingRequest>} */
   const pending = new Map();
+  /** @type {string | null} */
   let sessionId = null;
+  /** @type {unknown} */
   let latestUsage = null;
   let stdoutBytes = 0;
   let stdoutCapped = false;
@@ -288,16 +271,23 @@ export async function runAgyAcpTurn({
   const outDec = new StringDecoder('utf8');
   const errDec = new StringDecoder('utf8');
 
+  /** @type {NodeJS.Timeout | null} */
   let wallTimer = null;
+  /** @type {NodeJS.Timeout | null} */
   let stallTimer = null;
+  /** @type {NodeJS.Timeout | null} */
   let cancelKillTimer = null;
+  /** @type {NodeJS.Timeout | null} */
   let drainTimer = null;
+  /** @type {NodeJS.Timeout | null} */
   let cancelPollTimer = null;
   let canceling = false;
   let closed = false;
+  /** @type {Promise<unknown> | null} */
   let killPromise = null;
-  let exitResolve = null;
-  const exitPromise = new Promise((resolve) => { exitResolve = resolve; });
+  /** @type {(value?: unknown) => void} */
+  let exitResolve = () => {};
+  const exitPromise = new Promise((/** @type {(value?: unknown) => void} */ resolve) => { exitResolve = resolve; });
 
   const appendStderr = (str) => {
     if (!str) return;
@@ -387,7 +377,7 @@ export async function runAgyAcpTurn({
     return killPromise;
   };
 
-  const triggerCancel = (kind) => {
+  const triggerCancel = (/** @type {'signal' | 'wall' | 'stall'} */ kind) => {
     if (canceling || closed) return;
     canceling = true;
     brokerAbort.abort();
@@ -423,6 +413,7 @@ export async function runAgyAcpTurn({
     }
   };
 
+  /** @type {(method: string, params: unknown) => Promise<any>} */
   const sendRequest = (method, params) => new Promise((resolve, reject) => {
     if (closed) {
       reject(new Error(`ACP process already closed before ${method}`));
@@ -462,7 +453,7 @@ export async function runAgyAcpTurn({
     brokerPending += 1;
     if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
     Promise.resolve()
-      .then(() => policyBroker.decide(params, brokerAbort.signal))
+      .then(() => /** @type {AcpPolicyBroker} */ (policyBroker).decide(params, brokerAbort.signal))
       .catch(() => ({ decision: 'deny' }))
       .then((record) => {
         brokerPending -= 1;
@@ -626,14 +617,14 @@ export async function runAgyAcpTurn({
 
     // 3. Response to client request (id + result/error)
     if (hasId && pending.has(msg.id)) {
-      const entry = pending.get(msg.id);
+      const entry = /** @type {PendingRequest} */ (pending.get(msg.id));
       pending.delete(msg.id);
       if (msg.error !== undefined && msg.error !== null) {
-        const rpcErr = new Error(
+        const rpcErr = /** @type {Error & { rpcError?: unknown }} */ (new Error(
           typeof msg.error?.message === 'string'
             ? msg.error.message
             : `ACP RPC error for ${entry.method}`,
-        );
+        ));
         rpcErr.rpcError = msg.error;
         entry.reject(rpcErr);
       } else {
@@ -1018,7 +1009,7 @@ export async function runAgyAcpTurn({
     clearTimers();
     try { child.stdin.end(); } catch {}
     if (!closed) {
-      await new Promise((resolve) => {
+      await new Promise((/** @type {(value?: unknown) => void} */ resolve) => {
         const t = setTimeout(resolve, POST_PROMPT_EXIT_GRACE_MS);
         t.unref?.();
         exitPromise.then(() => { clearTimeout(t); resolve(); });

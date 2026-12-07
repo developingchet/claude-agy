@@ -20,7 +20,12 @@ import {
   planUserRules,
 } from './plan-user-assets.mjs';
 
-// Ensure claude-user/plugin.json whenever claude-user has any planned artifact.
+/**
+ * Ensure claude-user/plugin.json whenever claude-user has any planned artifact.
+ *
+ * @param {Record<string, any>} ctx  plan context
+ * @returns {undefined}
+ */
 function stageClaudeUserManifest(ctx) {
   const { claudeUserPluginDir, flags, stageTextFile } = ctx;
   if (flags.needsClaudeUserPlugin) {
@@ -52,10 +57,16 @@ const PLAN_STEPS = Object.freeze([
   buildParityMatrix,
 ]);
 
+/**
+ * @param {Record<string, any>} [options]  parsed CLI options
+ * @returns {Record<string, any>}
+ */
 export function buildMigrationPlan(options = {}) {
+  /** @type {Record<string, any>} */
   let ctx = createPlanContext(options);
   for (const step of PLAN_STEPS) {
-    ctx = { ...ctx, ...step(ctx) };
+    // A step returns the context fields it adds, or nothing.
+    ctx = { ...ctx, .../** @type {Record<string, any> | undefined} */ (step(ctx)) };
   }
   return finalizeMigrationPlan(ctx);
 }

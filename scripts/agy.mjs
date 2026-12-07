@@ -215,7 +215,9 @@ function extractSubcommandHelpFlags(rest) {
 }
 
 export async function main(argv = process.argv.slice(2)) {
+  /** @type {boolean | null} */
   let explicitPretty = null;
+  /** @type {string | null} */
   let sub = null;
   try {
     let idx = 0;
@@ -316,7 +318,7 @@ export async function main(argv = process.argv.slice(2)) {
     }
     let errPretty = explicitPretty !== null
       ? explicitPretty
-      : ((DIAGNOSTIC_SUBCOMMANDS.has(sub) || sub === 'run') && Boolean(process.stdout.isTTY));
+      : (((sub !== null && DIAGNOSTIC_SUBCOMMANDS.has(sub)) || sub === 'run') && Boolean(process.stdout.isTTY));
     for (const tok of argv) {
       if (tok === '--pretty') errPretty = true;
       else if (tok === '--compact') errPretty = false;

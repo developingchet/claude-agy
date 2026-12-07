@@ -256,9 +256,9 @@ export function assertBudgetTransport(opts) {
 
 export function loadSyncedPermissions(opts, absCwd, homeDir, preWarnings) {
   if (opts.syncClaudePermissions === 'off') return null;
-  const effPlatform = (isTestIsolation(process.env) && process.env.AGY_TEST_PLATFORM)
+  const effPlatform = /** @type {NodeJS.Platform} */ ((isTestIsolation(process.env) && process.env.AGY_TEST_PLATFORM)
     ? process.env.AGY_TEST_PLATFORM
-    : process.platform;
+    : process.platform);
   const syncedPerms = loadClaudePermissions({
     cwd: absCwd,
     env: process.env,
@@ -357,6 +357,12 @@ export function resolveRequestedModel(opts, { resolved, cleanEnv, cacheDir, home
 // version string for provenance. Client enforcement runs AGY's default mode
 // with its terminal sandbox, which needs the same host support as Auto; with
 // `sandbox: 'optional'` (--allow-unsandboxed) a missing sandbox is a warning.
+/**
+ * @param {{ resolved: { command: string, prefixArgs: string[], displayPath: string }, cleanEnv: NodeJS.ProcessEnv, cacheDir: string | null, homeDir: string }} probeCtx
+ * @param {string[]} preWarnings
+ * @param {{ sandbox?: 'optional' | 'required' | null }} [options]
+ * @returns {string | null}
+ */
 export function checkAutoPreflight({ resolved, cleanEnv, cacheDir, homeDir }, preWarnings, { sandbox = null } = {}) {
   const refuse = (/** @type {string} */ reason) => {
     if (sandbox === 'optional') {

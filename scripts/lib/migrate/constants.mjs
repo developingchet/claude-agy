@@ -90,6 +90,7 @@ export const HOOK_EVENT_MAP = Object.freeze({
   UserPromptSubmit: 'PreInvocation',
 });
 
+/** @type {ReadonlyArray<[RegExp, string]>} */
 export const TOOL_MATCHER_REPLACEMENTS = Object.freeze([
   [/\bBash\b/g, 'run_command'],
   [/\bRead\b/g, 'view_file'],

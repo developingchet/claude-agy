@@ -40,6 +40,18 @@ export function compareSemver(a, b) {
   return (a.major - b.major) || (a.minor - b.minor) || (a.patch - b.patch);
 }
 
+/**
+ * @typedef {{ platform: string, release: string, build?: number, is_wsl: boolean, wsl_version: number | null, version: string | null }} AutoSupportHost
+ * @typedef {(AutoSupportHost & { supported: true, note?: string }) | (AutoSupportHost & { supported: false, reason: string })} AutoSupport
+ */
+
+/**
+ * Whether this host and CLI version can hold Auto mode.
+ *
+ * @param {string | { major: number, minor: number, patch: number, raw: string } | null | undefined} versionText
+ * @param {{ env?: NodeJS.ProcessEnv, platform?: string, release?: string }} [opts]
+ * @returns {AutoSupport}
+ */
 export function evaluateAutoSupport(versionText, opts = {}) {
   const env = opts.env ?? process.env;
   const allowTestOverrides = isTestIsolation(env);
@@ -152,6 +164,7 @@ export function resolveAgyBinary(opts = {}) {
     for (const c of candidates) {
       if (isFileSafe(c, statFn)) return { command: c, prefixArgs: [], displayPath: c };
     }
+    /** @type {string | null} */
     let foundShim = null;
     for (const dir of pathDirs) {
       const exe = pathApi.join(dir, 'agy.exe');
@@ -168,6 +181,7 @@ export function resolveAgyBinary(opts = {}) {
     }
   } else {
     const wsl = isWsl({ platform, release, env });
+    /** @type {string | null} */
     let wslInteropExe = null;
     const mountedDirs = [];
     for (const dir of pathDirs) {
@@ -207,6 +221,13 @@ export function resolveAgyBinary(opts = {}) {
   fail(`Antigravity CLI (agy) binary not found. Hint: Install agy and ensure it is on PATH (or set AGY_BIN). ${DOCTOR_HINT}`, EXIT.AGY_MISSING, 'AGY_MISSING');
 }
 
+/**
+ * @param {{ command: string, prefixArgs: string[] }} resolved
+ * @param {string[]} args
+ * @param {NodeJS.ProcessEnv} env
+ * @param {number} [timeoutMs]
+ * @returns {import('node:child_process').SpawnSyncReturns<string> & { error?: NodeJS.ErrnoException }}
+ */
 export function runQuickSync(resolved, args, env, timeoutMs = 10000) {
   return spawnSync(resolved.command, [...resolved.prefixArgs, ...args], {
     env, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
@@ -313,8 +334,11 @@ export function extractConfigAutoStatus(cfgParsed) {
     } catch {}
   }
 
+  /** @type {boolean | null} */
   let autoAvailable = null;
+  /** @type {string | null} */
   let autoReason = null;
+  /** @type {string | null} */
   let agentMode = null;
 
   for (const obj of candidates) {

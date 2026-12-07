@@ -157,6 +157,7 @@ function removeLockIfContent(lockPath, expected) {
   } catch {
     return false;
   }
+  /** @type {string | null} */
   let content = null;
   try { content = fs.readFileSync(asidePath, 'utf8'); } catch {}
   if (content === expected) {
@@ -183,6 +184,7 @@ function withRunsLock(runsFile, fn) {
   } catch {}
   const ownContent = `${process.pid} ${crypto.randomUUID()}`;
   const deadline = Date.now() + 2000;
+  /** @type {number | null} */
   let fd = null;
   while (Date.now() < deadline) {
     try {
@@ -256,6 +258,10 @@ export function updateRunEntry(cacheDir, runId, patch) {
   });
 }
 
+/**
+ * @param {string} cacheDir
+ * @param {{ cwd?: string | null, limit?: number, status?: string | null }} [options]
+ */
 export function listRuns(cacheDir, { cwd, limit = 20, status = null } = {}) {
   const runsFile = path.join(cacheDir, 'runs.jsonl');
   const entries = readRunsFile(runsFile);

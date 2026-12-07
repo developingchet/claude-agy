@@ -18,6 +18,50 @@ function fingerprintFile(repoRoot, relPath) {
   catch { return `size:${lst.size}:mtime:${lst.mtimeMs}`; }
 }
 
+/**
+ * Result of one git call. stdout and stderr are strings, or Buffers when the
+ * caller asked runGitSync for `encoding: 'buffer'`; a replacement runner may
+ * return strings either way.
+ *
+ * @template [T=string]
+ * @typedef {{ status: number | null, stdout: T, stderr: T, error?: NodeJS.ErrnoException }} GitRunResult
+ */
+
+/**
+ * @typedef {{
+ *   (cwd: string, args: string[], env: NodeJS.ProcessEnv, opts: { encoding: 'buffer', timeout?: number, maxBuffer?: number }): GitRunResult<string | Buffer>,
+ *   (cwd: string, args: string[], env: NodeJS.ProcessEnv, opts?: { encoding?: 'utf8', timeout?: number, maxBuffer?: number }): GitRunResult<string>,
+ * }} GitRunner
+ */
+
+/**
+ * @typedef {{ xy: string, fp: string, orig: string | null }} SnapshotEntry
+ * @typedef {{ isGitRepo: false } | { isGitRepo: true, repoRoot: string, head: string | null, entries: Map<string, SnapshotEntry>, error: string | null }} GitSnapshot
+ */
+
+/**
+ * @overload
+ * @param {string} cwd
+ * @param {string[]} args
+ * @param {NodeJS.ProcessEnv} env
+ * @param {{ encoding: 'buffer', timeout?: number, maxBuffer?: number }} opts
+ * @returns {GitRunResult<Buffer>}
+ */
+/**
+ * @overload
+ * @param {string} cwd
+ * @param {string[]} args
+ * @param {NodeJS.ProcessEnv} env
+ * @param {{ encoding?: 'utf8', timeout?: number, maxBuffer?: number }} [opts]
+ * @returns {GitRunResult<string>}
+ */
+/**
+ * @param {string} cwd
+ * @param {string[]} args
+ * @param {NodeJS.ProcessEnv} env
+ * @param {{ encoding?: 'buffer' | 'utf8', timeout?: number, maxBuffer?: number }} [opts]
+ * @returns {GitRunResult<string | Buffer>}
+ */
 export function runGitSync(cwd, args, env, opts = {}) {
   const gitEnv = filterEnv(env, (upper) => upper.startsWith('GIT_'));
   return spawnSync('git', ['-c', 'core.fsmonitor=false', '--no-optional-locks', ...args], {
@@ -30,6 +74,12 @@ export function runGitSync(cwd, args, env, opts = {}) {
 
 // `runGit` replaces runGitSync, for a caller that must run git with
 // stronger hardening (a contained run's post-run snapshot).
+/**
+ * @param {string} cwd
+ * @param {NodeJS.ProcessEnv} [env]
+ * @param {{ runGit?: GitRunner }} [options]
+ * @returns {GitSnapshot}
+ */
 export function snapshotGitWorkspace(cwd, env = process.env, { runGit = runGitSync } = {}) {
   const top = runGit(cwd, ['rev-parse', '--show-toplevel'], env, { timeout: 10000 });
   if (top.status !== 0 || !top.stdout?.trim()) return { isGitRepo: false };
@@ -39,10 +89,10 @@ export function snapshotGitWorkspace(cwd, env = process.env, { runGit = runGitSy
 
   const st = runGit(repoRoot, ['status', '--porcelain=v1', '-z', '-uall'], env, { encoding: 'buffer' });
   if (st.status !== 0) {
-    const errMsg = (st.stderr?.toString('utf8') || '').trim() || st.error?.message || `git status exited ${st.status}`;
+    const errMsg = String(st.stderr ?? '').trim() || st.error?.message || `git status exited ${st.status}`;
     return { isGitRepo: true, repoRoot, head, entries: new Map(), error: errMsg };
   }
-  const tokens = st.stdout.toString('utf8').split('\0');
+  const tokens = String(st.stdout).split('\0');
   const entries = new Map();
   const renameOrigs = [];
   for (let i = 0; i < tokens.length; i += 1) {
@@ -50,6 +100,7 @@ export function snapshotGitWorkspace(cwd, env = process.env, { runGit = runGitSy
     if (!rec || rec.length < 4) continue;
     const xy = rec.slice(0, 2);
     const filePath = rec.slice(3);
+    /** @type {string | null} */
     let orig = null;
     if ('RC'.includes(xy[0]) || 'RC'.includes(xy[1])) {
       orig = tokens[i + 1] ?? null;
@@ -66,6 +117,13 @@ export function snapshotGitWorkspace(cwd, env = process.env, { runGit = runGitSy
   return { isGitRepo: true, repoRoot, head, entries, error: null };
 }
 
+/**
+ * @param {GitSnapshot | null | undefined} pre
+ * @param {GitSnapshot | null | undefined} post
+ * @param {boolean} [readOnly]
+ * @param {NodeJS.ProcessEnv} [env]
+ * @param {{ runGit?: GitRunner }} [options]
+ */
 export function diffGitSnapshots(pre, post, readOnly = false, env = process.env, { runGit = runGitSync } = {}) {
   if (!pre?.isGitRepo || !post?.isGitRepo) return { is_git_repo: false };
   const headChanged = pre.head !== post.head;
@@ -102,7 +160,7 @@ export function diffGitSnapshots(pre, post, readOnly = false, env = process.env,
       : ['diff-tree', '--no-ext-diff', '--no-textconv', '--root', '-r', '--no-commit-id', '--name-status', '-z', post.head];
     const diffRes = runGit(post.repoRoot, diffArgs, env, { encoding: 'buffer' });
     if (diffRes.status === 0 && diffRes.stdout) {
-      const toks = diffRes.stdout.toString('utf8').split('\0');
+      const toks = String(diffRes.stdout).split('\0');
       for (let i = 0; i < toks.length; i += 1) {
         const statusTok = toks[i];
         if (!statusTok) continue;

@@ -18,12 +18,18 @@ import { translateClaudeRule } from '../policy/translate.mjs';
  */
 
 /**
+ * @typedef {{ ok: true, original: string, rule: string, rules: string[], notes: string[] }} PermissionTranslation
+ * @typedef {{ ok: false, original: string, reason: string, blocked_wildcard?: boolean, detail?: string }} PermissionRefusal
+ */
+
+/**
  * Translate one Claude permission rule. Allow rules that could widen what Claude
  * Code allows are refused with `blocked_wildcard: true`; deny and ask rules
  * compile to forms that match at least what Claude Code matches.
  * @param {unknown} rule
  * @param {'allow'|'ask'|'deny'} [bucket]
  * @param {RuleContext|null} [context]
+ * @returns {PermissionTranslation | PermissionRefusal}
  */
 export function translateClaudePermissionRule(rule, bucket = 'allow', context = null) {
   const s = typeof rule === 'string' ? rule.trim() : '';
@@ -87,6 +93,7 @@ export function buildPermissionsNotesMarkdown(rawBuckets, translated, applyPermi
       for (const rawRule of rawList) {
         const bases = permissionContexts.get(`${bucketKey}\0${rawRule}`) || [{ ctx: null, scope: 'user' }];
         const rendered = [];
+        /** @type {PermissionRefusal | null} */
         let failure = null;
         for (const base of bases) {
           const tr = translateClaudePermissionRule(rawRule, bucketKey, base.ctx);

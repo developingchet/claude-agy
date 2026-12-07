@@ -37,6 +37,7 @@ export function convertHooksObject(rawHooksSources, warnings, targetLabel) {
         const originalMatcher = typeof entryCopy.matcher === 'string' ? entryCopy.matcher : undefined;
         const mappedMatcher = originalMatcher !== undefined ? mapClaudeToolMatcher(originalMatcher) : undefined;
 
+        /** @type {Record<string, any>} */
         const proposedEntry = {
           enabled: false,
           source,

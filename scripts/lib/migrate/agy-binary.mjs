@@ -72,6 +72,7 @@ export function resolveAgyBinaryForMigrate(env = process.env, platform = process
     }
 
     const rawPath = getEnvCaseInsensitive(env, 'PATH') || '';
+    /** @type {string | null} */
     let foundBatchWrapper = null;
     for (const rawDir of String(rawPath).split(';')) {
       const dir = rawDir.trim().replace(/^"+|"+$/g, '');
@@ -102,6 +103,7 @@ export function resolveAgyBinaryForMigrate(env = process.env, platform = process
   }
 
   const rawPath = getEnvCaseInsensitive(env, 'PATH') || '';
+  /** @type {string | null} */
   let foundWslInterop = null;
   for (const rawDir of String(rawPath).split(':')) {
     const dir = rawDir.trim();

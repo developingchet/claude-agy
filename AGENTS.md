@@ -10,7 +10,7 @@ Repository-scoped engineering guide for coding agents and contributors working o
 - `types/index.d.ts` — TypeScript module augmentation declaring the `PluginState['agy']['runs']` schema for `claude plugin validate --strict`.
 - `hooks/hooks.json` & `hooks/register.mjs` — Zero-Haiku Claude Code Mod registering dynamic `agy:general`, `agy:worker`, `agy:reviewer`, and `agy:researcher` subagents, instant slash commands (`/agy-status`, `/agy-pane`, `/agy-stats`, `/agy-doctor`, `/agy-models`, `/agy-quota`, `/agy-runs`, `/agy-agents`, `/agy-conversations`), and a live `AGY run` pane with per-run Cancel, Force stop, Resume and Details buttons. `hooks/run-detail.mjs` holds its engine-free data helpers: the bounded run detail kept from an envelope, the policy-filtered diff, the resume line and the `/agy-stats` text.
 - `scripts/agy.mjs` — Fail-closed wrapper around the official Antigravity CLI (`agy`) supporting `run`, the orchestration subcommands `task`, `fanout`, `review` and `route`, `models`, `agents`, `conversations`, `quota`, `runs`, `stats`, `doctor`, `kill-pid`, and `kill-pids`. It parses global flags, dispatches subcommands, and re-exports the wrapper API the tests import.
-- `scripts/lib/` — Pure Node.js helper modules (`acp.mjs`, `journal.mjs`, `models.mjs`, `permissions.mjs`, `review.mjs`, `schema-validate.mjs`, `util.mjs`) and the wrapper's modules:
+- `scripts/lib/` — Pure Node.js helper modules (`acp.mjs` with its message readers in `acp-messages.mjs`, `journal.mjs`, `models.mjs`, `permissions.mjs`, `review.mjs`, `schema-validate.mjs`, `util.mjs`) and the wrapper's modules:
   - `cli.mjs` (exit codes, `CliError`, JSON output), `host-env.mjs` (WSL detection, scrubbed environment, path validation), `binary.mjs` (binary resolution, version and Auto support, capability probes), `plugin-config.mjs` (option validators, `userConfig` and settings layering);
   - `run-args.mjs`, `run-preflight.mjs`, `settings-file.mjs` (long generated `--settings` passed as an owner-only file), `turn.mjs` (stream-json turn and prompt gate), `progress.mjs`, `classify.mjs`, `run-output.mjs`, `envelope.mjs`, `git-snapshot.mjs`, `run-diff.mjs` (the bounded, redacted `changed_files.diff`) and `cmd-run.mjs` for `run`;
   - `client-enforcement.mjs` (run setup and reporting for `--enforce client`), `client-rules.mjs` (Claude rules as the client policy), `acp-policy.mjs` (ACP permission broker and write auditor), `permission-answers.mjs` (answer-file channel to the person) and `workspace-guard.mjs` (pre-run workspace copy and revert);
@@ -59,13 +59,13 @@ The tests set `CLAUDE_AGY_TEST_ISOLATED=1` so the wrapper never reads the host's
 Further checks, none of which adds a `package.json` dependency:
 
 ```bash
-npm run typecheck    # checkJs with pinned TypeScript; fails only on paths listed in REQUIRED_CLEAN in scripts/typecheck.mjs
+npm run typecheck    # checkJs with pinned TypeScript; every file under scripts/, hooks/ and tests/plugin/ must be clean
 npm run contract     # hooks/register.mjs against the engine API types (skips the comparison when no types are on disk)
 claude plugin test . # tests/plugin/*.test.ts through the engine's test kit
 npm run mutate -- --file scripts/lib/permissions.mjs --test "node --test --test-concurrency=1 tests/agy-permissions.test.mjs" --max 20
 ```
 
-`scripts/typecheck.mjs` installs `typescript` and `@types/node` at pinned versions into `node_modules/.cache/`. The engine writes its types to `.claude-plugin/types/` (gitignored) when it loads the plugin; `CLAUDE_CODE_TYPES` points the contract test and the hooks typecheck at another copy. `scripts/mutate.mjs` mutates a temporary copy of the repository, never the working tree; CI runs it only on manual `workflow_dispatch`.
+`scripts/typecheck.mjs` installs `typescript` and `@types/node` at pinned versions into a per-user cache outside the repository (`CLAUDE_AGY_TOOL_CACHE`, else the platform cache directory). The engine writes its types to `.claude-plugin/types/` (gitignored) when it loads the plugin; `CLAUDE_CODE_TYPES` points the contract test and the hooks typecheck at another copy. `scripts/mutate.mjs` mutates a temporary copy of the repository, never the working tree; CI runs it only on manual `workflow_dispatch`.
 
 Live drift checks against a real authenticated `agy` binary are strictly opt-in in `tests/live-drift.test.mjs` (`AGY_LIVE=1` for zero-quota probes, `AGY_LIVE=1 AGY_LIVE_TURNS=1` for three single-turn checks that spend quota) and must never run in CI.
 

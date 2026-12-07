@@ -76,6 +76,34 @@ function scrubGitEnv(env) {
   return out;
 }
 
+/**
+ * @template [T=string]
+ * @typedef {{ status: number | null, stdout: T, stderr: T, error?: NodeJS.ErrnoException }} GitResult
+ */
+
+/**
+ * @overload
+ * @param {string} cwd
+ * @param {string[]} args
+ * @param {NodeJS.ProcessEnv | undefined} gitEnv
+ * @param {{ encoding: 'buffer', timeout?: number, maxBuffer?: number }} opts
+ * @returns {GitResult<Buffer>}
+ */
+/**
+ * @overload
+ * @param {string} cwd
+ * @param {string[]} args
+ * @param {NodeJS.ProcessEnv | undefined} gitEnv
+ * @param {{ encoding?: 'utf8', timeout?: number, maxBuffer?: number }} [opts]
+ * @returns {GitResult<string>}
+ */
+/**
+ * @param {string} cwd
+ * @param {string[]} args
+ * @param {NodeJS.ProcessEnv | undefined} gitEnv
+ * @param {{ encoding?: 'buffer' | 'utf8', timeout?: number, maxBuffer?: number }} [opts]
+ * @returns {GitResult<string | Buffer>}
+ */
 function runGit(cwd, args, gitEnv, opts = {}) {
   return spawnSync('git', ['-c', 'core.fsmonitor=false', '--no-optional-locks', ...args], {
     cwd,
@@ -138,13 +166,16 @@ function readBoundedFile(absPath, maxBytes) {
   }
 }
 
+/**
+ * @param {{ cwd: string, baseRef?: string | null, gitEnv?: NodeJS.ProcessEnv, maxFileBytes?: number, maxTotalBytes?: number }} options
+ */
 export function collectGitDiffContext({
   cwd,
   baseRef = null,
   gitEnv,
   maxFileBytes = 24 * 1024,
   maxTotalBytes = 120 * 1024,
-} = {}) {
+}) {
   const cleanGitEnv = scrubGitEnv(gitEnv);
 
   if (baseRef !== null && baseRef !== undefined) {
@@ -446,7 +477,10 @@ function scanSnapshotFingerprints(snapshotDir) {
   return map;
 }
 
-export function createIsolatedSnapshot({ cwd, gitEnv } = {}) {
+/**
+ * @param {{ cwd: string, gitEnv?: NodeJS.ProcessEnv | Record<string, string | undefined> | null }} options
+ */
+export function createIsolatedSnapshot({ cwd, gitEnv }) {
   const cleanGitEnv = scrubGitEnv(gitEnv);
   const absCwd = path.resolve(cwd);
   const realCwd = realPathSafe(absCwd);
@@ -479,7 +513,7 @@ export function createIsolatedSnapshot({ cwd, gitEnv } = {}) {
       // ambiguous repository failure, not proof that this is a non-repo.
       // Refuse to create a snapshot that could silently omit tracked files.
       if (hasGitMetadata(absCwd)) {
-        const detail = (inGit.stderr || '').toString('utf8').trim() || inGit.error?.message || `git exited ${inGit.status}`;
+        const detail = (inGit.stderr || '').trim() || inGit.error?.message || `git exited ${inGit.status}`;
         throw new Error(`git rev-parse failed in repository: ${detail}`);
       }
       candidates = walkDirectoryForFiles(absCwd, { skipNodeModules: true });

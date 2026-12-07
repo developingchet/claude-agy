@@ -38,11 +38,29 @@ export async function cmdModels(rest = []) {
     else fail(`Unexpected arguments for models: ${args.join(' ')}`);
   }
   const resolved = resolveAgyBinary();
-  const catalog = getModelCatalog(resolved, buildCleanEnv(), resolveCacheDirForIo(), getEffectiveHomeDir(), { refresh });
+  // Without cacheOnly the catalog is read from the CLI, never null.
+  const catalog = /** @type {ModelCatalog} */ (getModelCatalog(resolved, buildCleanEnv(), resolveCacheDirForIo(), getEffectiveHomeDir(), { refresh }));
   emitJson(catalog, pretty);
   return catalog.exit_code;
 }
 
+/**
+ * @typedef {{ ok: true, status: 'SUCCESS', exit_code: number, models: any[], cached: boolean, raw: string | null }} ModelCatalogListing
+ * @typedef {{ ok: false, status: string, exit_code: number, models: any[], raw: string, error: string }} ModelCatalogFailure
+ * @typedef {ModelCatalogListing | ModelCatalogFailure} ModelCatalog
+ */
+
+/**
+ * The CLI's model list, from the cache when it is fresh. Returns null when
+ * `cacheOnly` is set and the cache has no list.
+ *
+ * @param {{ command: string, prefixArgs: string[], displayPath: string }} resolved
+ * @param {NodeJS.ProcessEnv} cleanEnv
+ * @param {string | null} cacheDir
+ * @param {string} homeDir
+ * @param {{ refresh?: boolean, cacheOnly?: boolean }} [options]
+ * @returns {ModelCatalog | null}
+ */
 export function getModelCatalog(resolved, cleanEnv, cacheDir, homeDir, { refresh = false, cacheOnly = false } = {}) {
   const cacheFile = cacheDir ? path.join(cacheDir, 'models-cache.json') : null;
   const fingerprint = cacheDir ? computeModelsFingerprint({ agyBinPath: resolved.displayPath, homeDir }) : null;
@@ -165,6 +183,7 @@ export async function cmdQuota(rest = []) {
   const creditsProbe = probeZeroQuotaSlash(resolved, '/credits', cleanEnv);
   const quotaProbe = probeZeroQuotaSlash(resolved, '/quota', cleanEnv);
 
+  /** @type {Array<[string, ReturnType<typeof probeZeroQuotaSlash>]>} */
   const probes = [
     ['/usage', usageProbe],
     ['/credits', creditsProbe],
