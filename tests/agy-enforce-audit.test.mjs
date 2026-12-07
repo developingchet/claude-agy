@@ -367,3 +367,74 @@ test('the workspace copy keeps files apart whose names differ only by a separato
     }
   });
 });
+
+test('client rules: a command request without a command is asked about, and Windows lines are also read as POSIX shell', () => {
+  const rules = { groups: [{ source: 's', kind: 'user', settingsDir: '/w', allow: [], ask: [], deny: ['Bash(rm *)'] }] };
+  const win = { cwd: 'C:\w', home: 'C:\h', platform: /** @type {const} */ ('win32') };
+  const posix = { cwd: '/w', home: '/h', platform: /** @type {const} */ ('posix') };
+  assert.deepEqual(decideCommand('   ', rules, posix), { decision: 'ask', ruleMatched: false, rule: null, reason: 'the request names no command' });
+  const nested = decideCommand('bash -c "rm -rf x"', rules, win);
+  assert.equal(nested.decision, 'deny', 'PowerShell does not see the rm inside bash -c; the POSIX reading does');
+  assert.equal(nested.rule, 'Bash(rm *)');
+});
+
+test('the workspace copy skips files over its size limits and keeps one exactly at the limit', async () => {
+  await withTempDir(async (dir) => {
+    fs.writeFileSync(path.join(dir, 'at.txt'), 'ab');
+    fs.writeFileSync(path.join(dir, 'over.txt'), 'abc');
+    const guard = createWorkspaceGuard({ roots: [dir], limits: { maxFileBytes: 2 } });
+    try {
+      assert.deepEqual({ ...guard.stats }, { files: 2, copied: 1, bytes: 2, truncated: true });
+      fs.writeFileSync(path.join(dir, 'at.txt'), 'changed');
+      fs.writeFileSync(path.join(dir, 'over.txt'), 'changed');
+      assert.equal(guard.restore(path.join(dir, 'at.txt')).action, 'restored');
+      assert.equal(fs.readFileSync(path.join(dir, 'at.txt'), 'utf8'), 'ab');
+      assert.deepEqual(guard.restore(path.join(dir, 'over.txt')), {
+        reverted: false, action: 'none', detail: 'too large to keep a copy before the run',
+      });
+    } finally {
+      guard.cleanup();
+    }
+  });
+});
+
+test('in a repository the workspace copy deletes a new unignored file the run created and reports one already gone', async () => {
+  await withTempDir(async (dir) => {
+    initGitRepo(dir, { 'a.txt': 'a' });
+    const guard = createWorkspaceGuard({ roots: [dir] });
+    try {
+      fs.writeFileSync(path.join(dir, 'new.txt'), 'new');
+      assert.deepEqual(guard.restore(path.join(dir, 'new.txt')), { reverted: true, action: 'deleted', detail: 'deleted the file the run created' });
+      assert.equal(fs.existsSync(path.join(dir, 'new.txt')), false);
+      assert.deepEqual(guard.restore(path.join(dir, 'gone.txt')), {
+        reverted: true, action: 'unchanged', detail: 'the file did not exist before the run and does not exist now',
+      });
+    } finally {
+      guard.cleanup();
+    }
+  });
+});
+
+test('cleanup removes the workspace copy', async () => {
+  await withTempDir(async (dir) => {
+    const tmp = path.join(dir, 'tmp');
+    fs.mkdirSync(tmp);
+    const ws = path.join(dir, 'ws');
+    fs.mkdirSync(ws);
+    fs.writeFileSync(path.join(ws, 'a.txt'), 'a');
+    const saved = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP };
+    Object.assign(process.env, { TMPDIR: tmp, TEMP: tmp, TMP: tmp });
+    let guard;
+    try {
+      guard = createWorkspaceGuard({ roots: [ws] });
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+    assert.equal(fs.readdirSync(tmp).filter((n) => n.startsWith('claude-agy-guard-')).length, 1);
+    guard.cleanup();
+    assert.deepEqual(fs.readdirSync(tmp), []);
+  });
+});
