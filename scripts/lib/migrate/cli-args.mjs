@@ -3,6 +3,7 @@
  */
 
 import { VALID_AGENTS_MODES, VALID_APPLY_PERMISSIONS } from './constants.mjs';
+import { SCOPE_FLAGS } from './migration-options.mjs';
 import { validateCliPath } from './path-guard.mjs';
 
 // Friendly --only groups mapped to the category names plan operations carry.
@@ -38,7 +39,7 @@ const ONLY_GROUPS = Object.freeze({
   settings: ['settings', 'claude_settings', 'claude_json', 'agy_settings'],
 });
 
-function parseOnlyGroups(value) {
+export function parseOnlyGroups(value) {
   const names = String(value || '')
     .split(',')
     .map((s) => s.trim().toLowerCase())
@@ -103,6 +104,14 @@ Options:
   --project <dir>                  Explicit project repo root (repeatable; otherwise reads
                                    recorded repos from ~/.claude.json when --include-repos is set)
   --uninstall                      Plan (or with --apply, execute) surgical rollback using manifest.json
+  --sync                           Plan (or with --apply, execute) an update of an applied migration with
+                                   only what changed in Claude Code since then, reusing the flags the
+                                   manifest recorded. Destinations edited after migration are never
+                                   overwritten; they are reported under you_check.
+  --take-source <path>             With --sync, replace one edited destination with the conversion of its
+                                   changed source (repeatable; the edited file is backed up first)
+  --original-flags                 With --sync, for a manifest that does not record its flags: the scope
+                                   flags on this command line are the ones the migration was applied with
   --home <dir>                     Override home directory (primarily for offline testing)
   --gemini-config <dir>            Override ~/.gemini/config (primarily for offline testing)
   --gemini-settings <file>         Override ~/.gemini/antigravity-cli/settings.json (primarily for testing)
@@ -129,6 +138,10 @@ export function parseCliArgs(argv) {
     geminiConfig: null,
     geminiSettings: null,
     excludes: [],
+    scopeFlags: [],
+    sync: false,
+    originalFlags: false,
+    takeSource: [],
     status: false,
     restore: null,
     only: null,
@@ -148,7 +161,9 @@ export function parseCliArgs(argv) {
     '--gemini-config',
     '--gemini-settings',
     '--exclude',
+    '--take-source',
   ]);
+  const scopeFlags = new Set(SCOPE_FLAGS);
 
   for (let i = 0; i < argv.length; i += 1) {
     const raw = argv[i];
@@ -172,6 +187,9 @@ export function parseCliArgs(argv) {
 
     if (inlineVal !== null && !valueFlags.has(flag)) {
       throw new Error(`Option ${flag} does not accept a value`);
+    }
+    if (scopeFlags.has(flag) && !opts.scopeFlags.includes(flag)) {
+      opts.scopeFlags.push(flag);
     }
 
     switch (flag) {
@@ -219,6 +237,15 @@ export function parseCliArgs(argv) {
       case '--uninstall':
         opts.uninstall = true;
         break;
+      case '--sync':
+        opts.sync = true;
+        break;
+      case '--original-flags':
+        opts.originalFlags = true;
+        break;
+      case '--take-source':
+        opts.takeSource.push(validateCliPath(takeValue(), '--take-source'));
+        break;
       case '--home':
         opts.home = validateCliPath(takeValue(), '--home');
         break;
@@ -263,6 +290,12 @@ export function parseCliArgs(argv) {
   if (opts.projects.length > 0) opts.includeRepos = true;
   if (opts.agentsModeExplicit) opts.includeAgents = true;
 
+  if (opts.sync && (opts.status || opts.uninstall || opts.restore)) {
+    throw new Error('--sync cannot be combined with --status, --uninstall, or --restore');
+  }
+  if (!opts.sync && (opts.originalFlags || opts.takeSource.length > 0)) {
+    throw new Error('--original-flags and --take-source apply only to --sync');
+  }
   if (opts.status && (opts.apply || opts.uninstall || opts.restore)) {
     throw new Error('--status is read-only and cannot be combined with --apply, --uninstall, or --restore');
   }

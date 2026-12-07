@@ -1,5 +1,5 @@
 /**
- * CLI dispatcher: parses arguments and routes to status, restore, uninstall or migrate.
+ * CLI dispatcher: parses arguments and routes to status, restore, uninstall, sync or migrate.
  */
 
 import { applyMigrationPlan } from './apply.mjs';
@@ -15,6 +15,7 @@ import {
 } from './output.mjs';
 import { applyRestorePlan, buildRestorePlan } from './restore.mjs';
 import { buildStatusReport } from './status.mjs';
+import { runSyncApply, runSyncDryRun } from './sync-run.mjs';
 import { applyUninstallPlan } from './uninstall-apply.mjs';
 import { buildUninstallPlan } from './uninstall-plan.mjs';
 
@@ -245,6 +246,9 @@ function dispatch(options) {
   }
   if (options.uninstall) {
     return options.apply ? runUninstallApply(options) : runUninstallDryRun(options);
+  }
+  if (options.sync) {
+    return options.apply ? runSyncApply(options) : runSyncDryRun(options);
   }
   // Standard migrate flow (dry-run by default)
   return options.apply ? runMigrateApply(options) : runMigrateDryRun(options);

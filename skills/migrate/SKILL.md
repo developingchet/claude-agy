@@ -1,7 +1,7 @@
 ---
 name: migrate
 disable-model-invocation: true
-description: "This skill should be used when the user explicitly asks to migrate Claude Code skills, commands, rules, CLAUDE.md instructions, custom agents, MCP servers, permissions, or plugins to Antigravity (agy), run /agy:migrate, inspect status, or restore/roll back a migration. Invoke only on explicit user request."
+description: "This skill should be used when the user explicitly asks to migrate Claude Code skills, commands, rules, CLAUDE.md instructions, custom agents, MCP servers, permissions, or plugins to Antigravity (agy), run /agy:migrate, sync later Claude Code changes into an applied migration, inspect status, or restore/roll back a migration. Invoke only on explicit user request."
 license: MIT
 compatibility: "Requires Node.js >=22, authenticated agy (>=1.3.5 Linux/macOS/WSL; >=1.4.4 Win11 24H2+), and Claude Code."
 metadata:
@@ -28,7 +28,7 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/migrate.mjs" --status [--json | --human]
 
 ## Mandatory 2-Turn Protocol
 
-**Never run `--apply` in the same turn as a dry-run.** Split planning and execution across two turns (for migration, `--uninstall`, and `--restore <backup-id>`).
+**Never run `--apply` in the same turn as a dry-run.** Split planning and execution across two turns (for migration, `--sync`, `--uninstall`, and `--restore <backup-id>`).
 
 ### Turn 1 — Dry-Run Plan (Read-Only)
 
@@ -40,11 +40,13 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/migrate.mjs" --status [--json | --human]
    - `--include-user-memory` — Home auto-memory only (24 KB chunks; repo memory never copied to git repos).
    - `--apply-permissions <off|deny-ask|all>` — `off` (default, review-only), `deny-ask` (tightening-only), `all` (user-scoped allow plus ask/deny; refuses broad wildcards). Repository-only allow rules stay in `project_allow_review_only` and are never merged user-wide.
    - `--uninstall` / `--restore <backup-id>` — Preview rollback or backup restore.
+   - `--sync` — After an applied migration, plan only what changed in Claude Code since then, with the flags the manifest recorded (do not repeat them). Destinations the user edited are never overwritten; `--take-source <path>` replaces one edited destination (backed up first). A manifest without recorded flags needs the original flags plus `--original-flags`. Permissions merge only when `--apply-permissions <mode>` is passed with `--sync`; the recorded mode is never replayed. Without a manifest, run a normal migration instead.
    - `--exclude <name>`, `--json`, `--human` (TTY: human unless `--json`; non-TTY: JSON unless `--human`).
 2. Run dry-run (**omit `--apply`**) and present `parity_matrix`, `planned_changes`, `compatibility_warnings`, `you_check`, `stays_behind`, `skipped_denied`, and 8-hex **`plan_id`**:
    ```text
    node "${CLAUDE_PLUGIN_ROOT}/scripts/migrate.mjs" [flags...]
    ```
+   For `--sync`, also present `sync` (`added`, `updated`, `recreated`, `removed`, `conflicts`, `destination_deleted`, `kept_user_edits`, `user_removed_entries`).
 3. **Stop and end the turn.** Ask the user to confirm `plan_id`.
 
 ### Turn 2 — Apply After Confirmation
@@ -59,6 +61,7 @@ Proceed only after confirmation in a subsequent turn:
 3. On partial failure (`exit 1`, `apply_state: "partial"`), report `applied_changes` and `backup_dir`, offering `--restore <backup-id>` or a fresh dry-run—never retry the same plan.
 4. Report results by mode:
    - **Migration (`--apply`):** `applied_changes`, `manifest_path`, `backup_dir`, `you_check`, and `--uninstall` preview.
+   - **Sync (`--sync --apply`):** `applied_changes`, `sync`, `you_check` (conflicts kept as they are), `backup_dir`, and `--uninstall` preview. Apply refuses sources or destinations that changed after the plan was built.
    - **Rollback (`--uninstall --apply`):** `applied_changes`, `restored_files`, `manual_restores` (user-edited files, quarantined hooks), `removed_dirs`, and `backup_dir`.
    - **Restore (`--restore <backup-id> --apply`):** `applied_changes` and `backup_of_restore` (the safety snapshot taken before overwriting). Apply refuses files or backups that changed after the plan was built.
 

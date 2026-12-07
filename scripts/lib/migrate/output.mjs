@@ -22,7 +22,7 @@ export function publicPlanOperations(operations) {
   return clone;
 }
 
-function shellQuote(value) {
+export function shellQuote(value) {
   const s = String(value);
   // PowerShell and POSIX shells both accept a single-quoted argument; only the
   // escape for an embedded quote differs. cmd.exe is not targeted.
@@ -30,26 +30,31 @@ function shellQuote(value) {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
+// The flags that select which assets migrate, rendered for a command line.
+export function scopeFlagArgs(options) {
+  const parts = [];
+  if (options.includeRepos) parts.push('--include-repos');
+  if (options.includeAgents) parts.push('--include-agents');
+  if (options.agentsMode && options.agentsMode !== 'convert') {
+    parts.push('--agents-mode', options.agentsMode);
+  }
+  if (options.experimentalJsonRegistry) parts.push('--experimental-json-registry');
+  if (options.includeUserMemory) parts.push('--include-user-memory');
+  if (options.applyPermissions && options.applyPermissions !== 'off') {
+    parts.push('--apply-permissions', options.applyPermissions);
+  }
+  if (options.useNativeImport) parts.push('--use-native-import');
+  if (options.only) parts.push('--only', [...options.only].join(','));
+  if (Array.isArray(options.projects)) {
+    for (const p of options.projects) parts.push('--project', shellQuote(p));
+  }
+  return parts;
+}
+
 export function buildNextCommand(options, planId, forUninstall = false) {
   const parts = ['node', shellQuote(MIGRATE_SCRIPT_PATH)];
   if (forUninstall) parts.push('--uninstall');
-  if (!forUninstall) {
-    if (options.includeRepos) parts.push('--include-repos');
-    if (options.includeAgents) parts.push('--include-agents');
-    if (options.agentsMode && options.agentsMode !== 'convert') {
-      parts.push('--agents-mode', options.agentsMode);
-    }
-    if (options.experimentalJsonRegistry) parts.push('--experimental-json-registry');
-    if (options.includeUserMemory) parts.push('--include-user-memory');
-    if (options.applyPermissions && options.applyPermissions !== 'off') {
-      parts.push('--apply-permissions', options.applyPermissions);
-    }
-    if (options.useNativeImport) parts.push('--use-native-import');
-    if (options.only) parts.push('--only', [...options.only].join(','));
-    if (Array.isArray(options.projects)) {
-      for (const p of options.projects) parts.push('--project', shellQuote(p));
-    }
-  }
+  if (!forUninstall) parts.push(...scopeFlagArgs(options));
   if (options.home) parts.push('--home', shellQuote(options.home));
   if (options.geminiConfig) parts.push('--gemini-config', shellQuote(options.geminiConfig));
   if (options.geminiSettings) parts.push('--gemini-settings', shellQuote(options.geminiSettings));

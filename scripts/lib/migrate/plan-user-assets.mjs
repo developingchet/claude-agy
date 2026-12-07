@@ -30,7 +30,7 @@ import { walkSafeContainedDirectory } from './plugin-discovery.mjs';
  */
 export function planStandaloneSkills(ctx) {
   const { claudeDirReal, claudeUserPluginDir, copiedPluginFiles, denySetLower, flags, parity, paths,
-    skippedDenied, stageJsonArrayPointer, useJsonRegistry, warnings } = ctx;
+    skippedDenied, stageJsonArrayPointer, unchangedItems, useJsonRegistry, warnings } = ctx;
   const claudeSkillsDir = path.join(paths.claudeDir, 'skills');
   if (isDirectory(claudeSkillsDir)) {
     const posixSkillsDir = toPosixPath(claudeSkillsDir);
@@ -137,6 +137,11 @@ export function planStandaloneSkills(ctx) {
           const hash = sha256Hex(buf);
           const targetResolved = path.join(claudeUserPluginDir, 'skills', entryName, ...sf.relPath.split('/'));
           if (isRegularFile(targetResolved) && sha256Hex(fs.readFileSync(targetResolved)) === hash) {
+            unchangedItems.push({
+              category: 'standalone_skill',
+              target: targetResolved,
+              detail: `Standalone skill file ${entryName}/${sf.relPath} already up to date`,
+            });
             continue;
           }
           copiedPluginFiles.push({

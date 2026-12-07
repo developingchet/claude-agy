@@ -141,5 +141,6 @@ export function finalizeMigrationPlan(ctx) {
     skipped_denied: skippedDenied,
     parity_matrix: parityMatrix,
     exclude_list: excludeList,
+    resolved_repos: resolvedRepos,
   };
 }

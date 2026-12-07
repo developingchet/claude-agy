@@ -13,6 +13,7 @@ import {
   normalizePathForCompare,
   sha256Hex,
 } from './fs-utils.mjs';
+import { assertSafeDestination, unsafeDestinationReason } from './destination-guard.mjs';
 import { createBackupSnapshot, loadManifest, saveManifest } from './manifest.mjs';
 import {
   canonicalAbsolutePath,
@@ -85,9 +86,14 @@ export function buildRestorePlan(options = {}) {
     const currentHash = currentStat ? sha256Hex(fs.readFileSync(realOriginal)) : null;
     const recordedMode = Number.isInteger(file.mode) ? file.mode & 0o777 : null;
     const restoreMode = process.platform === 'win32' ? null : recordedMode ?? 0o600;
+    // Backup indexes and recorded roots live in the writable AGY profile, so
+    // the original must also be a fixed migration destination.
+    const destinationRefusal = unsafeDestinationReason(original, paths);
     let reason = null;
     if (!backupContained) {
       reason = 'backup file is missing or outside the migration backup directory';
+    } else if (destinationRefusal) {
+      reason = `original path is not a migration destination: ${destinationRefusal}`;
     } else if (!owningRoot || !realOriginal) {
       reason = 'original path is outside the roots recorded for this backup';
     }
@@ -194,6 +200,7 @@ export function applyRestorePlan(options = {}) {
       if (!file.owning_root || !file.real_path) {
         throw new Error(`Refusing to restore ${file.path}: no recorded destination root`);
       }
+      assertSafeDestination(file.path, paths, 'restore');
       const owningRoot = canonicalAbsolutePath(file.owning_root);
       if (normalizePathForCompare(owningRoot) !== normalizePathForCompare(file.owning_root)) {
         throw new Error(`Refusing to restore ${file.path}: destination root changed since the plan was built`);

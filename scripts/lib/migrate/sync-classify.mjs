@@ -1,0 +1,284 @@
+/**
+ * Sorts the operations of a fresh migration plan against the manifest of the
+ * last apply, for `--sync`.
+ *
+ * Three hashes decide each file: the content the fresh plan would write now
+ * (the current source), the content the last apply wrote (the manifest), and
+ * the destination as it is on disk. A source change shows as a fresh hash that
+ * differs from the recorded one; a user edit shows as a destination that
+ * differs from the recorded one.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { removableNamespaceRoot, unsafeDestinationReason } from './destination-guard.mjs';
+import { normalizePathForCompare, sha256Hex } from './fs-utils.mjs';
+import { shellQuote } from './output.mjs';
+
+/**
+ * @typedef {{ kind: 'missing' | 'file' | 'other', sha256: string | null }} DestinationState
+ * @typedef {import('./sync-manifest.mjs').TrackedFile} TrackedFile
+ */
+
+/**
+ * What is at a destination now. A symlink, junction or directory is "other":
+ * sync never writes through or removes one.
+ * @param {string} target
+ * @returns {DestinationState}
+ */
+export function destinationState(target) {
+  let stat;
+  try {
+    stat = fs.lstatSync(target);
+  } catch {
+    return { kind: 'missing', sha256: null };
+  }
+  if (!stat.isFile()) return { kind: 'other', sha256: null };
+  return { kind: 'file', sha256: sha256Hex(fs.readFileSync(target)) };
+}
+
+/** Hash form of a destination state, as bound into the plan. */
+export function stateFingerprint(state) {
+  if (state.kind === 'file') return state.sha256;
+  return state.kind === 'missing' ? null : 'not-a-regular-file';
+}
+
+/** @returns {Record<string, object[]>} */
+function emptyReport() {
+  return {
+    added: [],
+    updated: [],
+    recreated: [],
+    taken_from_source: [],
+    removed: [],
+    conflicts: [],
+    destination_deleted: [],
+    kept_user_edits: [],
+    source_removed_kept: [],
+    user_removed_entries: [],
+    forgotten: [],
+  };
+}
+
+/**
+ * Decide one planned file write.
+ * @returns {{ status: string, write: boolean, reason?: string, takeAllowed?: boolean }}
+ */
+function decideFile(freshHash, state, rec, take, unsafe) {
+  if (unsafe) {
+    return { status: 'conflict', write: false, reason: `not written: ${unsafe}`, takeAllowed: false };
+  }
+  if (state.kind === 'other') {
+    return { status: 'conflict', write: false, reason: 'the destination is not a regular file', takeAllowed: false };
+  }
+  if (!rec) {
+    if (state.kind === 'missing') return { status: 'added', write: true };
+    return take
+      ? { status: 'taken_from_source', write: true }
+      : { status: 'conflict', write: false, reason: 'a file the migration did not write is already at the destination', takeAllowed: true };
+  }
+  if (state.kind === 'missing') {
+    if (freshHash === rec.sha256) {
+      return { status: 'destination_deleted', write: false, reason: 'deleted after migration; the source is unchanged, so it is not recreated' };
+    }
+    if (rec.kind === 'modified') {
+      return { status: 'destination_deleted', write: false, reason: 'a file the migration overwrote was deleted; it is not recreated' };
+    }
+    return { status: 'recreated', write: true };
+  }
+  if (state.sha256 === rec.sha256) {
+    return freshHash === state.sha256 ? { status: 'unchanged', write: false } : { status: 'updated', write: true };
+  }
+  if (freshHash === rec.sha256 || freshHash === state.sha256) {
+    return { status: 'kept_user_edits', write: false };
+  }
+  return take
+    ? { status: 'taken_from_source', write: true }
+    : { status: 'conflict', write: false, reason: 'edited after migration and its source changed too', takeAllowed: true };
+}
+
+const YOU_CHECK_MESSAGES = Object.freeze({
+  conflict: (target, reason, takeAllowed) => (takeAllowed
+    ? `${target}: ${reason}. It was kept as it is. To replace it with the new conversion (the current file is backed up), add --take-source ${shellQuote(target)} to --sync.`
+    : `${target}: ${reason}. It was kept as it is; resolve it by hand.`),
+  recreated: (target) => `${target} was deleted after migration and its source changed since, so --sync recreates it from the new source. Drop it from the plan by deleting or moving the source if that is not wanted.`,
+});
+
+/**
+ * Sort the file writes of a fresh plan into added, updated, recreated,
+ * conflicting and kept files. Only the writes sync should perform are returned.
+ *
+ * Every item carries the destination's current hash, the hash the manifest
+ * recorded and the hash the write would produce, so each overwrite can be
+ * checked in the dry-run: the recorded hash comes from the writable manifest.
+ *
+ * @param {Record<string, any>} operations  the fresh plan's operations
+ * @param {Map<string, TrackedFile>} tracked
+ * @param {Set<string>} takeSource  normalized --take-source paths
+ * @param {any} paths  runtime paths
+ */
+export function classifyFileWrites(operations, tracked, takeSource, paths) {
+  const report = emptyReport();
+  const youCheck = [];
+  const filesToWrite = [];
+  const copiedFiles = [];
+  /** @type {Map<string, { path: string, sha256: string | null }>} */
+  const expected = new Map();
+  const takenSources = new Set();
+
+  const candidates = [
+    ...operations.files_to_write.map((op) => ({ op, target: op.path, freshHash: sha256Hex(Buffer.from(op.content, 'utf8')), list: filesToWrite })),
+    ...operations.copied_plugin_files.map((op) => ({ op, target: op.target, freshHash: op.sha256, list: copiedFiles })),
+  ];
+  for (const { op, target, freshHash, list } of candidates) {
+    const norm = normalizePathForCompare(target);
+    const state = destinationState(target);
+    const rec = tracked.get(norm);
+    const decision = decideFile(freshHash, state, rec, takeSource.has(norm), unsafeDestinationReason(target, paths));
+    if (decision.status === 'unchanged') continue;
+    const item = {
+      target,
+      category: op.category,
+      detail: op.detail,
+      current_sha256: state.sha256,
+      recorded_sha256: rec ? rec.sha256 : null,
+      new_sha256: freshHash,
+    };
+    if (decision.status === 'conflict') {
+      report.conflicts.push({ ...item, reason: decision.reason, take_source_allowed: decision.takeAllowed === true });
+      youCheck.push({ category: 'sync_conflict', target, message: YOU_CHECK_MESSAGES.conflict(target, decision.reason, decision.takeAllowed) });
+    } else if (decision.status === 'destination_deleted') {
+      report.destination_deleted.push({ ...item, reason: decision.reason });
+    } else if (decision.status === 'kept_user_edits') {
+      report.kept_user_edits.push(item);
+    } else {
+      report[decision.status].push(item);
+    }
+    if (decision.status === 'recreated') {
+      youCheck.push({ category: 'sync_recreated', target, message: YOU_CHECK_MESSAGES.recreated(target) });
+    }
+    if (decision.status === 'taken_from_source') takenSources.add(norm);
+    if (!decision.write) continue;
+    const action = state.kind === 'missing' ? 'create' : 'update';
+    const digests = { current_sha256: state.sha256, recorded_sha256: item.recorded_sha256, new_sha256: freshHash };
+    list.push(list === filesToWrite
+      ? { ...op, ...digests, action, sync_status: decision.status }
+      : { ...op, ...digests, sync_status: decision.status });
+    expected.set(norm, { path: target, sha256: stateFingerprint(state) });
+  }
+  return { filesToWrite, copiedFiles, expected, report, youCheck, takenSources };
+}
+
+function sameEntryPath(a, b) {
+  return typeof a === 'string' && typeof b === 'string' && normalizePathForCompare(a) === normalizePathForCompare(b);
+}
+
+/**
+ * Drop staged registry entries, permission rules and AGENTS.md lines the last
+ * apply already added and the user has since removed. The fresh plan stages
+ * only what is missing at the destination, so a recorded item staged again was
+ * removed by hand and stays removed.
+ *
+ * @param {Record<string, any>} operations
+ * @param {Record<string, any>} manifest
+ */
+export function filterEntryOperations(operations, manifest) {
+  const userRemoved = [];
+  const jsonMerges = operations.json_merges.filter((merge) => {
+    const recorded = manifest.modified_json_entries.some((e) => e && sameEntryPath(e.file, merge.path)
+      && e.path_key === merge.path_key && e.entry && sameEntryPath(e.entry.path, merge.entry.path));
+    if (recorded) userRemoved.push({ type: 'json_entry', target: merge.path, value: merge.entry.path });
+    return !recorded;
+  });
+
+  // Only allow rules honour a removal. The record that marks a rule as
+  // removed comes from the writable manifest, so trusting it for deny and ask
+  // rules would let a tampered manifest drop a tightening rule; missing deny
+  // and ask rules are always merged again.
+  const permissionMerges = [];
+  for (const pm of operations.permission_merges) {
+    const records = manifest.modified_permission_rules.filter((rec) => rec && sameEntryPath(rec.file, pm.path));
+    const recordedAllow = new Set(records.flatMap((rec) => (Array.isArray(rec.allow) ? rec.allow : [])));
+    const next = { ...pm, ask: [...(pm.ask || [])], deny: [...(pm.deny || [])] };
+    next.allow = (pm.allow || []).filter((rule) => {
+      if (recordedAllow.has(rule)) userRemoved.push({ type: 'permission_allow', target: pm.path, value: rule });
+      return !recordedAllow.has(rule);
+    });
+    if (next.allow.length + next.ask.length + next.deny.length === 0) continue;
+    next.detail = `Merge ${next.allow.length} allow, ${next.ask.length} ask and ${next.deny.length} deny rule(s) missing from ${pm.path}`;
+    permissionMerges.push(next);
+  }
+
+  const agentsMdAppends = [];
+  for (const append of operations.agents_md_appends) {
+    const recorded = new Set(manifest.appended_lines
+      .filter((rec) => rec && sameEntryPath(rec.file, append.path))
+      .map((rec) => String(rec.line).trim()));
+    const lines = append.lines.filter((line) => {
+      if (recorded.has(line.trim())) userRemoved.push({ type: 'agents_md_line', target: append.path, value: line });
+      return !recorded.has(line.trim());
+    });
+    if (lines.length > 0) agentsMdAppends.push({ ...append, lines });
+  }
+  return { jsonMerges, permissionMerges, agentsMdAppends, userRemoved };
+}
+
+/**
+ * Files the last apply created that the fresh plan no longer produces: their
+ * source was removed or no longer qualifies. A recorded path is only a
+ * candidate: it is removed when it lies in a migration-owned namespace
+ * (plugins/claude-* or a resolved repository's .agents/plugins/claude-project),
+ * has no link on the way, and still hashes to the recorded content. An edited
+ * one is kept and reported. Files migration overwrote are never removed here,
+ * because the original belongs to the user.
+ *
+ * @param {{ created: TrackedFile[], modified: TrackedFile[], produced: Set<string>,
+ *   paths: any, planRepos: string[], mixed: boolean }} input
+ */
+export function classifyRemovals({ created, modified, produced, paths, planRepos, mixed }) {
+  const removals = [];
+  const forgotten = [];
+  /** @type {{ removed: object[], source_removed_kept: object[], forgotten: object[] }} */
+  const report = { removed: [], source_removed_kept: [], forgotten: [] };
+  const youCheck = [];
+  const keep = (target, reason) => {
+    report.source_removed_kept.push({ target, reason });
+    youCheck.push({ category: 'sync_source_removed', target, message: `${target}: ${reason}. It was kept.` });
+  };
+
+  for (const rec of created) {
+    if (produced.has(normalizePathForCompare(rec.path))) continue;
+    const target = rec.path;
+    const namespace = removableNamespaceRoot(target, paths, planRepos);
+    if (!namespace) {
+      keep(target, 'the manifest lists it as migrated, but it is not in a migration-owned directory (plugins/claude-*, .agents/plugins/claude-project) or its path holds a link');
+      continue;
+    }
+    const state = destinationState(target);
+    if (state.kind === 'missing') {
+      forgotten.push({ path: target });
+      report.forgotten.push({ target });
+    } else if (state.kind === 'other') {
+      keep(target, 'its source is gone, but the destination is no longer a regular file');
+    } else if (state.sha256 !== rec.sha256) {
+      keep(target, 'its source is gone, but the file was edited after migration');
+    } else if (mixed) {
+      keep(target, 'its source is gone from this plan, but the manifest holds migrations applied with different flags, so the file may belong to another one; remove it by hand if it is no longer wanted');
+    } else {
+      removals.push({ path: target, sha256: state.sha256, containment_root: namespace });
+      report.removed.push({ target, current_sha256: state.sha256, detail: 'Remove unmodified file whose Claude Code source is gone' });
+    }
+  }
+
+  for (const rec of modified) {
+    if (rec.action !== 'overwritten') continue;
+    if (produced.has(normalizePathForCompare(rec.path))) continue;
+    youCheck.push({
+      category: 'sync_source_removed',
+      target: rec.path,
+      message: `${rec.path}: its source is gone. Migration overwrote this file, so --sync leaves it; --uninstall or --restore brings back the original.`,
+    });
+  }
+  return { removals, forgotten, report, youCheck };
+}

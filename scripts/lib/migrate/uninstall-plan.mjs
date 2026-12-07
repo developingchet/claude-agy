@@ -13,9 +13,61 @@ import {
   readJsonSafe,
   sha256Hex,
 } from './fs-utils.mjs';
+import { isRepositoryRoot, linkBelowRoot, unsafeDestinationReason } from './destination-guard.mjs';
 import { isHookConfigPath } from './hooks.mjs';
 import { loadManifest } from './manifest.mjs';
-import { resolveRuntimePaths } from './path-guard.mjs';
+import {
+  canonicalAbsolutePath,
+  isDangerousRecordPath,
+  isInsideRoot,
+  resolveContainedRealpath,
+  resolveRuntimePaths,
+} from './path-guard.mjs';
+
+const SHA256_RE = /^[0-9a-f]{64}$/;
+
+// The manifest is editable by anything that can write the AGY profile, so each
+// record's path must be a migration destination before uninstall acts on it.
+function recordRefusal(rawPath, paths) {
+  if (isDangerousRecordPath(rawPath)) return 'the manifest records an unsafe path';
+  return unsafeDestinationReason(path.resolve(rawPath), paths);
+}
+
+function sameFile(a, b) {
+  return normalizePathForCompare(a) === normalizePathForCompare(b);
+}
+
+// Directories uninstall may remove when empty: below the AGY configuration,
+// the AGY settings directory, or a repository's .agents/ directory.
+function isCleanupDir(dir, paths) {
+  const abs = path.resolve(dir);
+  const configDir = path.resolve(paths.geminiConfigDir);
+  let root = null;
+  if (isInsideRoot(configDir, abs) && !sameFile(configDir, abs)) root = configDir;
+  else if (sameFile(abs, path.dirname(paths.geminiCliSettingsPath))) root = path.dirname(abs);
+  else {
+    const parts = abs.split(path.sep);
+    const agentsIndex = parts.indexOf('.agents');
+    if (agentsIndex > 0) {
+      const repo = parts.slice(0, agentsIndex).join(path.sep);
+      if (repo && !repo.endsWith(':') && isRepositoryRoot(repo, paths.homeDir)) root = repo;
+    }
+  }
+  return Boolean(root) && !linkBelowRoot(/** @type {string} */ (root), abs);
+}
+
+function findRecordedBackup(manifest, target, paths) {
+  const entry = manifest.backups
+    .flatMap((snapshot) => (Array.isArray(snapshot?.files) ? snapshot.files : []))
+    .find((candidate) => candidate && typeof candidate.original === 'string' && sameFile(candidate.original, target));
+  if (!entry || typeof entry.backup !== 'string') return { entry: null, path: null, sha256: null, mode: null };
+  // A backup must really lie inside the backup directory; a record cannot
+  // point uninstall at an arbitrary file to copy from.
+  const real = resolveContainedRealpath(canonicalAbsolutePath(paths.backupsRoot), path.resolve(entry.backup));
+  if (!real || !isRegularFile(real)) return { entry, path: null, sha256: null, mode: null };
+  const mode = Number.isInteger(entry.mode) ? entry.mode & 0o777 : null;
+  return { entry, path: real, sha256: sha256Hex(fs.readFileSync(real)), mode };
+}
 
 export function buildUninstallPlan(options = {}) {
   const paths = resolveRuntimePaths(options);
@@ -32,6 +84,8 @@ export function buildUninstallPlan(options = {}) {
         skipped_modified_files: [],
         skipped_json_files: [],
         already_missing_files: [],
+        refused_records: [],
+        restore_files: [],
         json_entry_removals: [],
         permission_rule_removals: [],
         agents_line_removals: [],
@@ -51,17 +105,43 @@ export function buildUninstallPlan(options = {}) {
   const jsonEntryRemovals = [];
   const permissionRuleRemovals = [];
   const agentsLineRemovals = [];
+  const refusedRecords = [];
+  const refuse = (target, reason) => {
+    refusedRecords.push({ path: target, reason });
+    warnings.push({
+      category: 'uninstall_refused_record',
+      target,
+      message: `Left untouched: the manifest names ${target}, but ${reason}.`,
+    });
+  };
 
   // 1. Tracked created_files (verify SHA-256 hash before removing!)
   for (const rec of manifest.created_files) {
-    if (!rec || !rec.path) continue;
+    if (!rec || typeof rec.path !== 'string') continue;
+    const refusal = recordRefusal(rec.path, paths);
+    if (refusal) {
+      refuse(path.resolve(rec.path), refusal);
+      continue;
+    }
     const resolved = path.resolve(rec.path);
     if (!isRegularFile(resolved)) {
       alreadyMissingFiles.push(resolved);
       continue;
     }
     const currentHash = sha256Hex(fs.readFileSync(resolved));
-    if (rec.sha256 && currentHash !== rec.sha256) {
+    if (!SHA256_RE.test(String(rec.sha256 || ''))) {
+      skippedModifiedFiles.push({
+        path: resolved,
+        expected_sha256: null,
+        actual_sha256: currentHash,
+        reason: 'The manifest records no valid hash for this file, so it cannot be verified as unmodified; preserving it.',
+      });
+      warnings.push({
+        category: 'uninstall_user_modified',
+        target: resolved,
+        message: 'Skipped deletion because the manifest records no valid hash for this file.',
+      });
+    } else if (currentHash !== rec.sha256) {
       skippedModifiedFiles.push({
         path: resolved,
         expected_sha256: rec.sha256,
@@ -80,9 +160,17 @@ export function buildUninstallPlan(options = {}) {
 
   // 2. Tracked modified_json_entries (e.g. skills.json, agents.json)
   const jsonGroups = new Map();
+  const registryFiles = [paths.skillsJsonPath, paths.agentsJsonPath];
   for (const item of manifest.modified_json_entries) {
-    if (!item || !item.file) continue;
+    if (!item || typeof item.file !== 'string') continue;
     const resolved = path.resolve(item.file);
+    const refusal = registryFiles.some((f) => sameFile(f, resolved))
+      ? recordRefusal(item.file, paths)
+      : 'it is not skills.json or agents.json in the AGY configuration';
+    if (refusal) {
+      refuse(resolved, refusal);
+      continue;
+    }
     const key = normalizePathForCompare(resolved);
     if (!jsonGroups.has(key)) {
       jsonGroups.set(key, { file: resolved, items: [] });
@@ -159,8 +247,12 @@ export function buildUninstallPlan(options = {}) {
   // 2b. Tracked modified_permission_rules (e.g. ~/.gemini/antigravity-cli/settings.json)
   const permGroups = new Map();
   for (const rec of manifest.modified_permission_rules) {
-    if (!rec || !rec.file) continue;
+    if (!rec || typeof rec.file !== 'string') continue;
     const resolved = path.resolve(rec.file);
+    if (!sameFile(resolved, paths.geminiCliSettingsPath) || recordRefusal(rec.file, paths)) {
+      refuse(resolved, 'it is not the AGY settings file');
+      continue;
+    }
     const key = normalizePathForCompare(resolved);
     if (!permGroups.has(key)) {
       permGroups.set(key, {
@@ -240,8 +332,15 @@ export function buildUninstallPlan(options = {}) {
   // 3. Tracked appended_lines (e.g. AGENTS.md)
   const lineGroups = new Map();
   for (const item of manifest.appended_lines) {
-    if (!item || !item.file || typeof item.line !== 'string') continue;
+    if (!item || typeof item.file !== 'string' || typeof item.line !== 'string') continue;
     const resolved = path.resolve(item.file);
+    const refusal = path.basename(resolved) === 'AGENTS.md'
+      ? recordRefusal(item.file, paths)
+      : 'it is not a repository AGENTS.md';
+    if (refusal) {
+      refuse(resolved, refusal);
+      continue;
+    }
     const key = normalizePathForCompare(resolved);
     if (!lineGroups.has(key)) {
       lineGroups.set(key, { file: resolved, lines: [], created_file: true });
@@ -298,6 +397,7 @@ export function buildUninstallPlan(options = {}) {
   // 4. Candidate directories to clean up if empty (deepest first)
   const dirSet = new Map();
   for (const d of manifest.created_dirs) {
+    if (typeof d !== 'string' || isDangerousRecordPath(d) || !isCleanupDir(d, paths)) continue;
     const resolved = path.resolve(d);
     dirSet.set(normalizePathForCompare(resolved), resolved);
   }
@@ -327,39 +427,41 @@ export function buildUninstallPlan(options = {}) {
   // dry-run has to preview them so its plan_id binds what apply will do.
   const restoreFiles = [];
   for (const rec of manifest.modified_files) {
-    if (!rec || !rec.path) continue;
+    if (!rec || typeof rec.path !== 'string') continue;
     const resolved = path.resolve(rec.path);
-    const currentHash = isRegularFile(resolved) ? sha256Hex(fs.readFileSync(resolved)) : null;
-    const backup = manifest.backups
-      .flatMap((snapshot) => (Array.isArray(snapshot?.files) ? snapshot.files : []))
-      .find((entry) => entry && normalizePathForCompare(entry.original) === normalizePathForCompare(resolved));
-    const restorable = currentHash !== null
-      && (!rec.sha256 || currentHash === rec.sha256)
-      && !isHookConfigPath(resolved)
-      && backup
-      && isRegularFile(backup.backup);
+    const refusal = recordRefusal(rec.path, paths);
+    const currentHash = !refusal && isRegularFile(resolved) ? sha256Hex(fs.readFileSync(resolved)) : null;
+    const backup = refusal ? { path: null, sha256: null, mode: null } : findRecordedBackup(manifest, resolved, paths);
+    const hashValid = SHA256_RE.test(String(rec.sha256 || ''));
+    let reason = null;
+    if (refusal) reason = `not restored: ${refusal}`;
+    else if (currentHash === null) {
+      reason = rec.action === 'quarantined_hooks'
+        ? 'active hooks.json was quarantined during migration; re-enable manually if intended'
+        : 'file is missing';
+    } else if (!hashValid) reason = 'the manifest records no valid hash for this file; restore manually';
+    else if (currentHash !== rec.sha256) reason = 'edited after migration; restore manually';
+    else if (isHookConfigPath(resolved)) reason = 'hooks stay disabled; re-enable manually';
+    else if (!backup.path) reason = 'no migration backup found inside the backup directory; restore manually';
     restoreFiles.push({
       path: resolved,
       sha256: currentHash,
-      backup_path: backup?.backup || null,
-      action: restorable ? 'restore' : 'manual',
-      reason: restorable
-        ? null
-        : (currentHash === null
-          ? (rec.action === 'quarantined_hooks'
-            ? 'active hooks.json was quarantined during migration; re-enable manually if intended'
-            : 'file is missing')
-          : (rec.sha256 && currentHash !== rec.sha256
-            ? 'edited after migration; restore manually'
-            : (isHookConfigPath(resolved)
-              ? 'hooks stay disabled; re-enable manually'
-              : 'no migration backup found; restore manually'))),
+      backup_path: backup.path,
+      backup_sha256: backup.sha256,
+      backup_mode: backup.mode,
+      action: reason ? 'manual' : 'restore',
+      reason,
+      // Records of files that are gone are dropped; the rest stay so a later
+      // uninstall or a person can finish the restore.
+      keep_record: Boolean(reason) && currentHash !== null,
+      report: Boolean(reason) && (currentHash !== null || rec.action === 'quarantined_hooks' || Boolean(refusal)),
     });
   }
   restoreFiles.sort((a, b) => a.path.localeCompare(b.path));
 
   const hashPayload = {
     mode: 'uninstall',
+    refused_records: refusedRecords,
     restore_files: restoreFiles,
     files_to_remove: filesToRemove,
     json_entry_removals: jsonEntryRemovals.map((j) => ({
@@ -413,7 +515,7 @@ export function buildUninstallPlan(options = {}) {
       type: r.action === 'restore' ? 'restore_file' : 'manual_restore',
       target: r.path,
       detail: r.action === 'restore'
-        ? 'Restore the file migration overwrote from its backup'
+        ? `Restore the file migration overwrote from its backup (current ${String(r.sha256).slice(0, 12)}, backup ${String(r.backup_sha256).slice(0, 12)})`
         : `Restore manually: ${r.reason}`,
     })),
   ];
@@ -425,6 +527,7 @@ export function buildUninstallPlan(options = {}) {
     operations: {
       restore_files: restoreFiles,
       files_to_remove: filesToRemove,
+      refused_records: refusedRecords,
       skipped_modified_files: skippedModifiedFiles,
       skipped_json_files: skippedJsonFiles,
       already_missing_files: alreadyMissingFiles,

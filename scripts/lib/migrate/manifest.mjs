@@ -31,6 +31,8 @@ export function loadManifest(manifestPath) {
       modified_permission_rules: [],
       appended_lines: [],
       backups: [],
+      migration_options: null,
+      migration_options_mixed: false,
     };
   }
   const parsed = readJsonSafe(manifestPath);
@@ -52,6 +54,12 @@ export function loadManifest(manifestPath) {
       : [],
     appended_lines: Array.isArray(parsed.data.appended_lines) ? parsed.data.appended_lines : [],
     backups: Array.isArray(parsed.data.backups) ? parsed.data.backups : [],
+    // The scope flags of the last apply, which --sync reuses. Older manifests
+    // do not have them.
+    migration_options: parsed.data.migration_options && typeof parsed.data.migration_options === 'object'
+      ? parsed.data.migration_options
+      : null,
+    migration_options_mixed: parsed.data.migration_options_mixed === true,
   };
 }
 

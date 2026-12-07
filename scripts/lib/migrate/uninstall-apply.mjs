@@ -15,8 +15,9 @@ import {
   sha256Hex,
   unlinkWithRetrySync,
 } from './fs-utils.mjs';
-import { isHookConfigPath } from './hooks.mjs';
+import { assertSafeDestination } from './destination-guard.mjs';
 import { createBackupSnapshot, loadManifest, saveManifest } from './manifest.mjs';
+import { canonicalAbsolutePath, resolveContainedRealpath } from './path-guard.mjs';
 import { buildUninstallPlan } from './uninstall-plan.mjs';
 
 export function applyUninstallPlan(options = {}) {
@@ -83,12 +84,17 @@ export function applyUninstallPlan(options = {}) {
 
   // 1. Remove verified unmodified files
   for (const f of operations.files_to_remove) {
+    assertSafeDestination(f.path, paths, 'remove');
+    if (!isRegularFile(f.path) || sha256Hex(fs.readFileSync(f.path)) !== f.sha256) {
+      throw new Error(`Refusing to remove ${f.path}: it changed after the plan was built`);
+    }
     unlinkWithRetrySync(f.path);
     appliedChanges.push({ type: 'remove_file', target: f.path });
   }
 
   // 2. Surgically update or remove JSON files (skills.json, agents.json)
   for (const j of operations.json_entry_removals) {
+    assertSafeDestination(j.file, paths, 'update');
     if (j.delete_file) {
       unlinkWithRetrySync(j.file);
       appliedChanges.push({ type: 'remove_json_file', target: j.file });
@@ -100,6 +106,7 @@ export function applyUninstallPlan(options = {}) {
 
   // 2b. Surgically update or remove AGY settings.json permission rules
   for (const pr of operations.permission_rule_removals || []) {
+    assertSafeDestination(pr.file, paths, 'update');
     if (pr.delete_file) {
       unlinkWithRetrySync(pr.file);
       appliedChanges.push({ type: 'remove_permission_settings_file', target: pr.file });
@@ -111,6 +118,7 @@ export function applyUninstallPlan(options = {}) {
 
   // 3. Surgically update or remove AGENTS.md files
   for (const a of operations.agents_line_removals) {
+    assertSafeDestination(a.file, paths, 'update');
     if (a.delete_file) {
       unlinkWithRetrySync(a.file);
       appliedChanges.push({ type: 'remove_agents_md', target: a.file });
@@ -139,42 +147,36 @@ export function applyUninstallPlan(options = {}) {
   const manifest = loadManifest(paths.manifestPath);
   const remainingModified = [];
 
-  for (const rec of manifest.modified_files) {
-    if (!rec || !rec.path) continue;
-    const resolved = path.resolve(rec.path);
-    if (!isRegularFile(resolved)) {
-      if (rec.action === 'quarantined_hooks') {
-        manualRestores.push({ path: resolved, reason: 'active hooks.json was quarantined during migration; re-enable manually if intended' });
-      }
+  const keptRecords = new Set();
+  for (const entry of operations.restore_files || []) {
+    if (entry.action !== 'restore') {
+      if (entry.report) manualRestores.push({ path: entry.path, reason: entry.reason });
+      if (entry.keep_record) keptRecords.add(normalizePathForCompare(entry.path));
       continue;
     }
-    const currentHash = sha256Hex(fs.readFileSync(resolved));
-    if (rec.sha256 && currentHash !== rec.sha256) {
-      manualRestores.push({ path: resolved, reason: 'edited after migration; restore manually' });
-      remainingModified.push(rec);
-      continue;
+    // The plan bound the target hash and the backup hash; check both again so
+    // a file or backup changed since the dry-run is never written.
+    assertSafeDestination(entry.path, paths, 'restore');
+    const currentHash = isRegularFile(entry.path) ? sha256Hex(fs.readFileSync(entry.path)) : null;
+    if (currentHash !== entry.sha256) {
+      throw new Error(`Refusing to restore ${entry.path}: it changed after the plan was built`);
     }
-    if (isHookConfigPath(resolved)) {
-      manualRestores.push({ path: resolved, reason: 'hooks stay disabled in hooks.proposed.json; re-enable manually if intended' });
-      remainingModified.push(rec);
-      continue;
+    const backupReal = resolveContainedRealpath(canonicalAbsolutePath(paths.backupsRoot), entry.backup_path);
+    if (!backupReal || sha256Hex(fs.readFileSync(backupReal)) !== entry.backup_sha256) {
+      throw new Error(`Refusing to restore ${entry.path}: its backup changed after the plan was built`);
     }
-    const backup = manifest.backups
-      .flatMap((snapshot) => (Array.isArray(snapshot?.files) ? snapshot.files : []))
-      .find((entry) => entry && normalizePathForCompare(entry.original) === normalizePathForCompare(resolved));
-    if (!backup || !isRegularFile(backup.backup)) {
-      manualRestores.push({ path: resolved, reason: 'no migration backup found; restore manually' });
-      remainingModified.push(rec);
-      continue;
-    }
-    const backupMode = Number.isInteger(backup.mode) ? backup.mode & 0o777 : null;
     atomicWriteFileSync(
-      resolved,
-      fs.readFileSync(backup.backup),
-      process.platform !== 'win32' ? { mode: backupMode ?? 0o600 } : {}
+      entry.path,
+      fs.readFileSync(backupReal),
+      process.platform !== 'win32' ? { mode: entry.backup_mode ?? 0o600 } : {}
     );
-    restoredFiles.push(resolved);
-    appliedChanges.push({ type: 'restore_file', target: resolved });
+    restoredFiles.push(entry.path);
+    appliedChanges.push({ type: 'restore_file', target: entry.path });
+  }
+  for (const rec of manifest.modified_files) {
+    if (rec && typeof rec.path === 'string' && keptRecords.has(normalizePathForCompare(path.resolve(rec.path)))) {
+      remainingModified.push(rec);
+    }
   }
   manifest.modified_files = remainingModified;
 
@@ -192,6 +194,11 @@ export function applyUninstallPlan(options = {}) {
     );
     manifest.appended_lines = [];
     manifest.created_dirs = manifest.created_dirs.filter((d) => isDirectory(d));
+    // The kept records describe preserved files, not a migration in place, so
+    // --sync must not plan against them.
+    manifest.apply_state = 'uninstalled';
+    manifest.migration_options = null;
+    manifest.migration_options_mixed = false;
     saveManifest(paths.manifestPath, manifest);
   }
 
