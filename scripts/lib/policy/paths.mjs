@@ -231,16 +231,19 @@ export function isBroadPathGlob(resolved, rawPattern, ctx) {
 }
 
 /**
- * Antigravity path target for a resolved glob. Antigravity strips Windows
- * drive letters, and a directory target covers its contents, so a trailing
- * `/**` on an otherwise literal path becomes the directory itself.
+ * Antigravity path target for a resolved glob. A directory target covers its
+ * contents, so a trailing `/**` on an otherwise literal path becomes the
+ * directory itself. On Windows the drive letter stays in the target
+ * (`/c/x` -> `C:/x`): the permissions page says Antigravity strips drive
+ * letters before matching, but agy 1.5.25 matched `read_file(C:/x)` against
+ * `C:\x\file` (in any letter case) and did not match `read_file(/x)`.
  * @param {string} glob
  * @param {Platform} platform
  * @returns {string}
  */
 export function agyPathTarget(glob, platform) {
   let g = glob;
-  if (platform === 'win32') g = g.replace(/^\/[a-z](?=\/|$)/, '') || '/';
+  if (platform === 'win32') g = g.replace(/^\/([a-z])(?=\/|$)/, (_, d) => `${d.toUpperCase()}:`).replace(/^([A-Z]:)$/, '$1/');
   if (g.endsWith('/**') && !GLOB_CHAR_RE.test(g.slice(0, -3))) g = g.slice(0, -3) || '/';
   return g;
 }

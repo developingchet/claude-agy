@@ -37,16 +37,16 @@ function restrictMatches(res, line) {
 test('37. scripts/lib/permissions.mjs and --sync-claude-permissions (deny-ask & all) translate safely, block broad wildcards, and never widen --read-only', async () => {
   // 37a. Direct translation checks
   const win = (rule, listKind = 'deny') => translateClaudePermissionRule(rule, { ...WIN, listKind });
-  assert.equal(win('Read(C:\\Users\\alice\\.env)').translated, 'read_file(/Users/alice/.env)');
+  assert.equal(win('Read(C:\\Users\\alice\\.env)').translated, 'read_file(C:/Users/alice/.env)');
   assert.equal(denyLinux('Read(C:\\Users\\alice\\.env)').translated, 'read_file(/c/Users/alice/.env)');
-  assert.equal(win('Read(//c/secrets/**)').translated, 'read_file(/secrets)');
+  assert.equal(win('Read(//c/secrets/**)').translated, 'read_file(C:/secrets)');
   assert.equal(denyLinux('Read(//etc/passwd)').translated, 'read_file(/etc/passwd)');
   assert.deepEqual(
     win('Read(//wsl.localhost/Ubuntu/home/dev/.env)').translatedAll,
     ['read_file(/wsl.localhost/Ubuntu/home/dev/.env)', 'read_file(//wsl.localhost/Ubuntu/home/dev/.env)'],
     'a Windows deny rule on a non-drive root also covers the UNC form',
   );
-  assert.deepEqual(win('Read(//c/x/.env)').translatedAll, ['read_file(/x/.env)'], 'a drive-rooted deny rule needs no UNC form');
+  assert.deepEqual(win('Read(//c/x/.env)').translatedAll, ['read_file(C:/x/.env)'], 'a drive-rooted deny rule needs no UNC form');
   assert.equal(allowLinux('Edit(src/config.ts)').translated, 'write_file(/home/u/proj/src/config.ts)');
   assert.equal(allowLinux('Edit(/docs/**)').translated, 'write_file(/home/u/.claude/docs)', '/path anchors at the settings source');
   assert.equal(allowLinux('Read(~/notes/**)').translated, 'read_file(/home/u/notes)');
@@ -162,7 +162,7 @@ test('37. scripts/lib/permissions.mjs and --sync-claude-permissions (deny-ask & 
     const envDeny = atProject('Write(.env)', 'deny');
     assert.equal(envDeny.length, 2);
     const readmeAllow = atProject('Read(README.md)', 'allow');
-    const sshDeny = process.platform === 'win32' ? 'read_file(/Users/bob/.ssh)' : 'read_file(/c/Users/bob/.ssh)';
+    const sshDeny = process.platform === 'win32' ? 'read_file(C:/Users/bob/.ssh)' : 'read_file(/c/Users/bob/.ssh)';
 
     // Test isolation: CLAUDE_AGY_TEST_ISOLATED without CLAUDE_CONFIG_DIR/CLAUDE_AGY_HOME skips host home
     const isoOnly = loadClaudePermissions({ cwd: projectDir, env: { CLAUDE_AGY_TEST_ISOLATED: '1' }, homeDir: fakeHome, mode: 'deny-ask' });
@@ -537,4 +537,11 @@ test('loadClaudePermissions reads modes, settings sources and malformed files as
     assert.deepEqual(readOnly.allow, []);
     assert.ok(readOnly.warnings.includes('Ignored 1 Claude permissions.allow rule(s) because --read-only is active (only deny/ask rules were merged)'));
   });
+});
+
+test('a synced deny rule Antigravity may not match is kept and reported', () => {
+  const res = translateClaudePermissionRule('Read(//**/*.pem)', { ...WIN, listKind: 'deny' });
+  assert.deepEqual(res.translatedAll, ['read_file(/**/*.pem)']);
+  assert.equal(res.unenforced, true);
+  assert.match(res.reason, /deny rule "Read\(\/\/\*\*\/\*\.pem\)" may not be enforced/);
 });

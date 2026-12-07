@@ -66,7 +66,7 @@ export function buildPermissionsNotesMarkdown(rawBuckets, translated, applyPermi
     '',
     '## Windows Compatibility Warning (`agy v1.5.8+`)',
     '',
-    'On Windows (`agy v1.5.8+`), `PowerShell` and `cmd.exe` **disable command prefix matching** and require either **exact full-line matches** or explicit `regex:` patterns. Allow rules below are therefore translated into anchored `command(regex:^...$)` patterns that match the same full command line on Linux, WSL, and Windows; deny and ask rules add an unanchored regex so they also match inside chained commands. File paths are written in POSIX form without Windows drive letters (`C:`); relative paths from user settings are relative to the AGY workspace root, and paths from repository settings resolve against that repository.',
+    'On Windows (`agy v1.5.8+`), `PowerShell` and `cmd.exe` **disable command prefix matching** and require either **exact full-line matches** or explicit `regex:` patterns. Allow rules below are therefore translated into anchored `command(regex:^...$)` patterns that match the same full command line on Linux, WSL, and Windows; deny and ask rules add an unanchored regex so they also match inside chained commands. File paths use forward slashes and keep Windows drive letters (`C:/...`), which AGY needs to match a Windows path; AGY does not match wildcard patterns in file rules, so a deny or ask rule that compiles only to patterns is reported as possibly unenforced; relative paths from user settings are relative to the AGY workspace root, and paths from repository settings resolve against that repository.',
     '',
     '## How Rules Are Translated',
     '',

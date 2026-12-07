@@ -27,7 +27,8 @@ import {
  * @property {string|null} translated first Antigravity rule, or null when refused
  * @property {string[]} translatedAll every Antigravity rule the Claude rule needs
  * @property {boolean} [blocked] an allow rule was refused because it could widen
- * @property {boolean} [unenforced] a deny or ask rule could not be expressed
+ * @property {boolean} [unenforced] a deny or ask rule could not be expressed,
+ *   or was translated to a pattern Antigravity may not match
  * @property {string} [reason]
  */
 
@@ -50,6 +51,10 @@ export function translateClaudePermissionRule(rule, {
     home,
     settingsDir,
   });
+  if (res.ok && res.unmatched && listKind !== 'allow') {
+    const label = typeof rule === 'string' ? rule.trim() : String(rule);
+    return { translated: res.rules[0], translatedAll: res.rules, unenforced: true, reason: `${listKind} rule "${label}" may not be enforced: ${res.unmatched}` };
+  }
   if (res.ok) return { translated: res.rules[0], translatedAll: res.rules };
   const label = typeof rule === 'string' ? rule.trim() : String(rule);
   if (!res.reportable) return { translated: null, translatedAll: [], reason: `Skipped permission rule "${label}": ${res.reason}` };

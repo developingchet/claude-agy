@@ -62,9 +62,10 @@ test('compileForAgy covers the UNC form of Windows deny rules on non-drive roots
   /** @param {string} rule */
   const deny = (rule) => rulesOf(compileForAgy(rule, { ...WIN, list: 'deny' }));
   assert.deepEqual(deny('Read(//wsl.localhost/Ubuntu/x/**)'), ['read_file(/wsl.localhost/Ubuntu/x)', 'read_file(//wsl.localhost/Ubuntu/x)']);
-  assert.deepEqual(deny('Read(//c/x/**)'), ['read_file(/x)']);
+  assert.deepEqual(deny('Read(//c/x/**)'), ['read_file(C:/x)']);
+  assert.deepEqual(deny('Read(//c)'), ['read_file(C:/)']);
   assert.deepEqual(deny('Read(//**/.env)'), ['read_file(/**/.env)']);
-  assert.deepEqual(deny('Read(.env)'), ['read_file(/Users/u/proj/**/.env)', 'read_file(/Users/u/proj/.env)']);
+  assert.deepEqual(deny('Read(.env)'), ['read_file(C:/Users/u/proj/**/.env)', 'read_file(C:/Users/u/proj/.env)']);
   assert.deepEqual(rulesOf(compileForAgy('Read(//wsl.localhost/Ubuntu/x/**)', { ...WIN, list: 'allow' })), ['read_file(/wsl.localhost/Ubuntu/x)'], 'allow rules never gain the UNC form');
   assert.deepEqual(rulesOf(compileForAgy('Read(//srv/x/**)', { ...POSIX, list: 'deny' })), ['read_file(/srv/x)']);
 });
@@ -247,4 +248,17 @@ test('evaluate keeps network reads and other-case paths in their place and names
   assert.deepEqual(evaluate({ tool: 'WebFetch', url: 'not a url' }, {}).reasons, ['URL has no host']);
   assert.deepEqual(evaluate({ tool: 'WebFetch', url: 'https://example.com/' }, {}).reasons, ['no rule covers example.com']);
   assert.deepEqual(evaluate('curl x', {}, POSIX).reasons, ['no allow rule names curl and what it runs']);
+});
+
+test('deny and ask file rules that compile only to wildcard patterns are flagged as possibly unenforced', () => {
+  const pem = translateClaudeRule('Read(//**/*.pem)', 'deny', WIN);
+  assert.ok(pem.ok && pem.rules.length > 0 && /literal path or directory/.test(pem.unmatched ?? ''), JSON.stringify(pem));
+  const ask = translateClaudeRule('Edit(src/*.ts)', 'ask', POSIX);
+  assert.ok(ask.ok && ask.unmatched, JSON.stringify(ask));
+  for (const rule of ['Read(.env)', 'Read(//c/x/**)', 'Read(~/.ssh/**)']) {
+    const res = translateClaudeRule(rule, 'deny', WIN);
+    assert.ok(res.ok && res.unmatched === undefined, `${rule}: ${JSON.stringify(res)}`);
+  }
+  const allow = translateClaudeRule('Read(src/*.ts)', 'allow', POSIX);
+  assert.ok(allow.ok && allow.unmatched === undefined, 'a pattern allow can only fail to widen');
 });

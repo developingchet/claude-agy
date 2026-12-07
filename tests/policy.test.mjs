@@ -355,5 +355,5 @@ test('compileForAgy keeps deny and ask rules at least as broad as Claude Code', 
   assert.deepEqual(deny('Edit(../sibling/**)'), ['write_file(/home/u/sibling)']);
   assert.deepEqual(deny('WebFetch(domain:*.example.com)'), ['read_url(example.com)']);
   assert.deepEqual(deny('mcp__x__get_*'), ['mcp(x/*)']);
-  assert.deepEqual(compileForAgy('Read(src/**)', { ...WIN, list: 'deny' }).ok && compileForAgy('Read(src/**)', { ...WIN, list: 'deny' }).agyRules, ['read_file(/Users/u/proj/**/src/**)', 'read_file(/Users/u/proj/src)']);
+  assert.deepEqual(compileForAgy('Read(src/**)', { ...WIN, list: 'deny' }).ok && compileForAgy('Read(src/**)', { ...WIN, list: 'deny' }).agyRules, ['read_file(C:/Users/u/proj/**/src/**)', 'read_file(C:/Users/u/proj/src)']);
 });

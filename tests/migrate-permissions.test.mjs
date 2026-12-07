@@ -19,15 +19,15 @@ const USER_LINUX = { platform: 'linux', home: '/home/u', settingsDir: '/home/u/.
 const USER_WIN = { platform: 'win32', home: 'C:\\Users\\u', settingsDir: 'C:\\Users\\u\\.claude' };
 const REPO_LINUX = { platform: 'linux', cwd: '/home/u/project', settingsDir: '/home/u/project', home: '/home/u' };
 
-/** Absolute POSIX path as an AGY target on this host: drive letters are dropped on Windows. */
+/** Absolute path as an AGY target on this host: Windows targets keep an upper-case drive letter. */
 function hostTarget(p) {
   const posix = p.replace(/\\/g, '/');
-  return process.platform === 'win32' ? posix.replace(/^[A-Za-z]:/, '') : posix;
+  return process.platform === 'win32' ? posix.replace(/^([A-Za-z]):/, (_, d) => `${d.toUpperCase()}:`) : posix;
 }
 
 /** Drive-letter path as an AGY target on this host. */
 function driveTarget(drive, rest) {
-  return process.platform === 'win32' ? rest : `/${drive}${rest}`;
+  return process.platform === 'win32' ? `${drive.toUpperCase()}:${rest}` : `/${drive}${rest}`;
 }
 
 function regexOf(agyRule) {
@@ -40,12 +40,12 @@ function regexOf(agyRule) {
 // ---------------------------------------------------------------------------
 test('migrate 11: permissions translator + --apply-permissions off, deny-ask, all (blocking broad wildcards) & surgical uninstall', async () => {
   // Unit checks for the translator, Windows normalization and broad wildcard refusal
-  assert.equal(translateClaudePermissionRule('Read(C:\\Users\\alice\\.env)', 'deny', USER_WIN).rule, 'read_file(/Users/alice/.env)');
+  assert.equal(translateClaudePermissionRule('Read(C:\\Users\\alice\\.env)', 'deny', USER_WIN).rule, 'read_file(C:/Users/alice/.env)');
   assert.equal(translateClaudePermissionRule('Read(C:\\Users\\alice\\.env)', 'deny', USER_LINUX).rule, 'read_file(/c/Users/alice/.env)');
-  assert.equal(translateClaudePermissionRule('Read(//c/Users/alice/secrets/**)', 'deny', USER_WIN).rule, 'read_file(/Users/alice/secrets)');
+  assert.equal(translateClaudePermissionRule('Read(//c/Users/alice/secrets/**)', 'deny', USER_WIN).rule, 'read_file(C:/Users/alice/secrets)');
   assert.equal(translateClaudePermissionRule('Edit(src/**/*.ts)', 'allow', USER_LINUX).rule, 'write_file(src/**/*.ts)', 'user rules stay relative to the workspace root');
   assert.equal(translateClaudePermissionRule('Edit(src/app.ts)', 'allow', REPO_LINUX).rule, 'write_file(/home/u/project/src/app.ts)', 'repository rules resolve against the repository');
-  assert.equal(translateClaudePermissionRule('Edit(//d/work/**)', 'ask', USER_WIN).rule, 'write_file(/work)');
+  assert.equal(translateClaudePermissionRule('Edit(//d/work/**)', 'ask', USER_WIN).rule, 'write_file(D:/work)');
   assert.equal(translateClaudePermissionRule('Edit(~/notes/**)', 'allow', USER_LINUX).rule, 'write_file(/home/u/notes)');
   assert.equal(translateClaudePermissionRule('Edit(/agents/**)', 'allow', USER_LINUX).rule, 'write_file(/home/u/.claude/agents)', '/path anchors at the user settings directory');
   assert.deepEqual(translateClaudePermissionRule('Read(.env)', 'deny', USER_LINUX).rules, ['read_file(**/.env)', 'read_file(.env)']);

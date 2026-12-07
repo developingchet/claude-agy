@@ -23,7 +23,7 @@ import { parseClaudeRule } from './rules.mjs';
 import { unwrapCommand } from './wrappers.mjs';
 
 /**
- * @typedef {{ok: true, agyRule: string, agyRules: string[], notes: string[]} | {ok: false, reason: string}} CompileResult
+ * @typedef {{ok: true, agyRule: string, agyRules: string[], notes: string[], unmatched?: string|null} | {ok: false, reason: string}} CompileResult
  * @typedef {object} CompileOptions
  * @property {import('./rules.mjs').RuleList} [list] allow, ask or deny when the rule is given as text
  * @property {boolean} [workspaceRelative] without `cwd`, compile working-directory rules to
@@ -54,10 +54,11 @@ function refuse(reason) {
 /**
  * @param {string[]} rules
  * @param {string[]} [notes]
+ * @param {string|null} [unmatched] why Antigravity may not match the rules
  * @returns {CompileResult}
  */
-function accept(rules, notes = []) {
-  return { ok: true, agyRule: rules[0], agyRules: rules, notes };
+function accept(rules, notes = [], unmatched = null) {
+  return { ok: true, agyRule: rules[0], agyRules: rules, notes, unmatched };
 }
 
 /**
@@ -234,11 +235,14 @@ function compilePath(rule, ctx) {
     targets.push(rel);
   }
   const notes = allow && action === 'write_file' ? ['Antigravity write_file also grants read_file on the same path'] : [];
-  if (allow && !relative && platform === 'win32' && globs.some((g) => /^\/[a-z](?:\/|$)/.test(g))) {
-    notes.push('Antigravity drops the drive letter, so the rule also covers the same path on other drives');
-  }
   if (relative) notes.push('the working directory is the Antigravity workspace root');
-  return accept([...new Set(targets)].map((t) => `${action}(${t})`), notes);
+  // Antigravity documents no wildcard in file targets other than a bare `*`,
+  // and agy 1.5.25 matched none (`C:/**/*.pem`, `dir/*.pem`, `**/*.pem`), so a
+  // deny or ask rule whose every target is a pattern may never apply.
+  const unmatched = !allow && targets.every((t) => GLOB_CHAR_RE.test(t))
+    ? 'Antigravity matches file rules by literal path or directory, not by wildcard pattern, so it may not apply this rule; use --enforce client or a rule naming the file or directory'
+    : null;
+  return accept([...new Set(targets)].map((t) => `${action}(${t})`), notes, unmatched);
 }
 
 /**

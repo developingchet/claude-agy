@@ -14,7 +14,7 @@ export const AGY_ACTIONS = Object.freeze(new Set([
 ]));
 
 /**
- * @typedef {{ok: true, rules: string[], notes: string[]}
+ * @typedef {{ok: true, rules: string[], notes: string[], unmatched?: string|null}
  *   | {ok: false, reason: string, reportable: boolean}} Translation
  */
 
@@ -33,7 +33,7 @@ export function translateClaudeRule(text, list, ctx = {}) {
     return { ok: false, reason: `${parsed.source} is Antigravity syntax, which Claude Code does not apply`, reportable: true };
   }
   const result = compileForAgy(parsed, { ...ctx, list });
-  if (result.ok) return { ok: true, rules: result.agyRules, notes: result.notes };
+  if (result.ok) return { ok: true, rules: result.agyRules, notes: result.notes, ...(result.unmatched ? { unmatched: result.unmatched } : {}) };
   const prefix = `${parsed.source}: `;
   const reason = result.reason.startsWith(prefix) ? result.reason.slice(prefix.length) : result.reason;
   return { ok: false, reason, reportable: parsed.kind !== 'tool' };
