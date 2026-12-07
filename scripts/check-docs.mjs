@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 // Offline documentation checks: relative links resolve, community files exist,
-// issue forms carry the structure GitHub needs, and the declared versions
-// agree. It deliberately does not fetch external links (CI has no network
+// issue forms carry the structure GitHub needs, the declared versions agree,
+// and docs/compatibility.md matches what scripts/gen-compat.mjs generates from
+// the capability baseline. It deliberately does not fetch external links (CI has no network
 // guarantee and unauthenticated link checks are rate-limited), and the
 // issue-form check is structural rather than the full GitHub form schema.
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkCompatibilityDoc } from './gen-compat.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const errors = [];
@@ -35,6 +37,7 @@ const REQUIRED_FILES = [
   '.claude-plugin/plugin.json',
   '.claude-plugin/marketplace.json',
   '.claude-plugin/icon.png',
+  'docs/compatibility.md',
 ];
 
 function rel(target) {
@@ -225,6 +228,10 @@ if (fs.existsSync(path.join(ROOT, '.github/ISSUE_TEMPLATE/config.yml'))) checkCo
 checkSkillFrontmatter();
 checkMarketplace();
 checkVersions();
+if (fs.existsSync(path.join(ROOT, 'docs/compatibility.md'))) {
+  const compat = checkCompatibilityDoc();
+  if (!compat.ok) errors.push(compat.error);
+}
 
 if (errors.length > 0) {
   for (const error of errors) console.error(`check-docs: ${error}`);

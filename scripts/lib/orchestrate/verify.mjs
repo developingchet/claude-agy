@@ -4,7 +4,10 @@
 // and glob expansion and environment assignments are refused, because no
 // shell runs to give them meaning. On Windows, `npm` and `npx` run through
 // the npm CLI script beside node.exe; other .cmd and .bat wrappers would
-// need cmd.exe and are refused.
+// need cmd.exe and are refused. When the task's runs are contained
+// (`--contain bwrap`), each command runs under the same bubblewrap layout
+// with the workspace writable; it gets the program's own installation, not
+// tools installed elsewhere under the home directory.
 
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -132,23 +135,56 @@ export function resolveVerifyProgram(argv, cwd, env, platform = process.platform
 }
 
 /**
+ * Absolute path of a program for a contained command: a path is taken
+ * relative to the working directory, a bare name is looked up in the
+ * absolute PATH entries.
+ * @param {string} program
+ * @param {string} cwd
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {string}
+ */
+function whichPosix(program, cwd, env) {
+  if (program.includes('/')) return path.posix.resolve(cwd, program);
+  for (const dir of String(getEnvCaseInsensitive(env, 'PATH') || '').split(':')) {
+    if (!dir.startsWith('/')) continue;
+    const candidate = path.posix.join(dir, program);
+    try {
+      if (fs.statSync(candidate).isFile()) {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        return candidate;
+      }
+    } catch {}
+  }
+  throw new CliError(`program not found: ${program}`);
+}
+
+/**
  * Run one verification command.
  * @param {string} line
  * @param {string[]} argv
- * @param {{cwd: string, env?: NodeJS.ProcessEnv, timeoutSec?: number, maxOutputChars?: number}} opts
+ * @param {{cwd: string, env?: NodeJS.ProcessEnv, timeoutSec?: number, maxOutputChars?: number, wrapSpawn?: import('../containment/index.mjs').SpawnWrapper | null}} opts
  * @returns {Promise<VerifyResult>}
  */
-export function runVerifyCommand(line, argv, { cwd, env = buildCleanEnv(), timeoutSec = VERIFY_LIMITS.defaultTimeoutSec, maxOutputChars = VERIFY_LIMITS.maxOutputChars }) {
+export function runVerifyCommand(line, argv, { cwd, env = buildCleanEnv(), timeoutSec = VERIFY_LIMITS.defaultTimeoutSec, maxOutputChars = VERIFY_LIMITS.maxOutputChars, wrapSpawn = null }) {
   const started = Date.now();
   return new Promise((resolve) => {
-    let target;
+    /** @type {{command: string, args: string[], env: NodeJS.ProcessEnv}} */
+    let launch;
     try {
-      target = resolveVerifyProgram(argv, cwd, env);
+      if (wrapSpawn) {
+        const contained = wrapSpawn({ command: whichPosix(argv[0], cwd, env), prefixArgs: [], args: argv.slice(1), cwd, env });
+        launch = { command: contained.command, args: contained.args, env: contained.env ?? env };
+      } else {
+        const target = resolveVerifyProgram(argv, cwd, env);
+        launch = { command: target.file, args: target.args, env };
+      }
     } catch (err) {
       resolve({ command: line, argv, ok: false, exit_code: null, timed_out: false, duration_ms: 0, output: '', output_truncated: false, error: err.message });
       return;
     }
-    const child = spawn(target.file, target.args, { cwd, env, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    // Under containment the child is bubblewrap; killing it ends every
+    // process in the sandbox.
+    const child = spawn(launch.command, launch.args, { cwd, env: launch.env, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     /** @type {Buffer[]} */
     const chunks = [];
     let bytes = 0;

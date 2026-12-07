@@ -336,6 +336,7 @@ test('33. userConfig loader precedence (user < project < project.local < CLAUDE_
       sync_claude_permissions: 'off',
       enforcement: 'agy',
       auto_route: 'flag',
+      containment: 'off',
       permission_answer_timeout: '120',
       default_provider: 'agy',
     });

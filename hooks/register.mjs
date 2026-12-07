@@ -252,6 +252,11 @@ function buildRunArgv(scriptPath, activeCwd, cancelPath, role, conversationId, o
   if (!agy) {
     argv.push('--provider', provider);
   }
+  // Containment wraps every provider's CLI; the wrapper refuses the run when
+  // the host cannot provide it rather than running uncontained.
+  if (opts.containment === 'bwrap') {
+    argv.push('--contain', 'bwrap');
+  }
 
   const model = typeof opts.default_model === 'string' ? opts.default_model.trim() : '';
   if (model) {

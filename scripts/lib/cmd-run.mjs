@@ -1,9 +1,18 @@
 import crypto from 'node:crypto';
+import os from 'node:os';
 import path from 'node:path';
 import { resolveAgyBinary } from './binary.mjs';
 import { classifyOutcome } from './classify.mjs';
 import { applyClientOutcome, prepareClientEnforcement } from './client-enforcement.mjs';
 import { EXIT, emitJson, fail, readJsonFileSafe } from './cli.mjs';
+import {
+  containmentPlatform,
+  containmentProvenance,
+  createdProtectedFiles,
+  createSpawnWrapper,
+  prepareContainment,
+} from './containment/index.mjs';
+import { captureRunRepoGuard, changedGitControls, gitProtectPaths, hardenedGitRunner } from './containment/git-guard.mjs';
 import { tryParseJsonFromResponse } from './envelope.mjs';
 import { snapshotGitWorkspace } from './git-snapshot.mjs';
 import {
@@ -89,6 +98,7 @@ async function runAcpTransport(ctx) {
     killProcessTree,
     policyBroker: client?.broker ?? null,
     sandbox: client ? ctx.sandbox : null,
+    wrapSpawn: ctx.wrapSpawn,
   };
   let run = null;
   try {
@@ -120,6 +130,8 @@ async function runStreamJsonTransport(ctx) {
   try {
     return await runAgyTurn(resolved, settings.args, effectivePrompt, opts, execCwd, cleanEnv, {
       cancelFile: absCancelFile,
+      wrapSpawn: ctx.wrapSpawn,
+      readOnlyPaths: settings.settingsFile ? [path.dirname(settings.settingsFile)] : [],
       onChildPid: (pid, startedAtMs) => streamProgress?.emitChildPid(pid, startedAtMs),
       onInit: (cid) => journal.recordInit(cid),
       onEvent: (ev, stepsSeen) => {
@@ -130,6 +142,20 @@ async function runStreamJsonTransport(ctx) {
   } finally {
     settings.cleanup();
   }
+}
+
+// Under containment the repository's git controls are recorded before the
+// run, so host git after the run can refuse a tree the agent reconfigured.
+function prepareContainedGit(absCwd, opts, preWarnings) {
+  const captured = captureRunRepoGuard(absCwd);
+  if (captured.error) {
+    preWarnings.push(`Could not record the repository's git configuration before the contained run (${captured.error}); changed files will not be collected.`);
+  }
+  return {
+    guard: captured.guard,
+    runGit: captured.guard ? hardenedGitRunner(captured.guard) : null,
+    changedControls: changedGitControls,
+  };
 }
 
 function progressMeta(opts) {
@@ -236,6 +262,15 @@ export async function cmdRun(argv) {
       prepared = prepareProvider(adapter, opts, cacheDir);
       cleanEnv = prepared.cleanEnv;
     }
+    // Decided before any turn starts: a host that cannot contain the run
+    // refuses it (exit 17) instead of running the CLI uncontained.
+    const containPlan = prepareContainment({
+      mode: opts.contain ?? 'off',
+      provider: adapter.id,
+      env: cleanEnv,
+      homeDir: typeof cleanEnv.HOME === 'string' && cleanEnv.HOME.trim() ? cleanEnv.HOME.trim() : os.homedir(),
+      platform: containmentPlatform(process.env),
+    });
 
     const { effectivePrompt, diffSummary } = opts.diff
       ? buildDiffPrompt(opts, absCwd, cleanEnv, promptText, preWarnings)
@@ -243,9 +278,13 @@ export async function cmdRun(argv) {
 
     let execCwd = absCwd;
     let preGit = null;
+    let gitCtx = null;
     if (opts.isolated) {
       isolatedSnap = createIsolatedSnapshot({ cwd: absCwd, gitEnv: cleanEnv });
       execCwd = isolatedSnap.snapshotDir;
+    } else if (containPlan) {
+      gitCtx = prepareContainedGit(absCwd, opts, preWarnings);
+      if (gitCtx.guard && !opts.noGitDiff) preGit = snapshotGitWorkspace(absCwd, process.env, { runGit: gitCtx.runGit });
     } else if (!opts.noGitDiff) {
       preGit = snapshotGitWorkspace(absCwd);
     }
@@ -258,14 +297,17 @@ export async function cmdRun(argv) {
     streamProgress = createStreamProgressEmitter(opts.streamProgress, progressMeta(opts), process.env);
     streamProgress.start();
 
+    const wrapSpawn = createSpawnWrapper(containPlan, [execCwd, ...absAddDirs], {
+      gitProtectPaths: gitCtx?.guard ? gitProtectPaths(gitCtx.guard) : [],
+    });
     const turnCtx = {
       opts, resolved, execCwd, effectivePrompt, cleanEnv, absCancelFile, absAddDirs, parsedSchema, validatedSchema,
-      syncedPerms, preWarnings, progressTracker, streamProgress, journal, homeDir, sandbox,
+      syncedPerms, preWarnings, progressTracker, streamProgress, journal, homeDir, sandbox, wrapSpawn,
     };
     let run;
     if (!isAgy) {
       run = await runProviderTransport({
-        adapter, prepared, opts, execCwd, absAddDirs, effectivePrompt, absCancelFile, parsedSchema, preWarnings,
+        adapter, prepared, opts, execCwd, absAddDirs, effectivePrompt, absCancelFile, parsedSchema, preWarnings, wrapSpawn,
         hooks: {
           onChildPid: (pid, startedAtMs) => streamProgress?.emitChildPid(pid, startedAtMs),
           onInit: (cid) => journal.recordInit(cid),
@@ -281,7 +323,14 @@ export async function cmdRun(argv) {
       run = await runStreamJsonTransport(turnCtx);
     }
 
-    const changedFiles = opts.noGitDiff ? null : collectChangedFiles(isolatedSnap, preGit, absCwd, opts.readOnly);
+    const changedFiles = opts.noGitDiff ? null : collectChangedFiles(isolatedSnap, preGit, absCwd, opts.readOnly, gitCtx);
+    if (changedFiles?.git_config_changed) {
+      preWarnings.push(`The run changed git configuration, hooks or attributes (${changedFiles.git_config_changed.join(', ')}); changed files were not collected. Inspect these files before running git in this workspace.`);
+    }
+    const createdConfigFiles = createdProtectedFiles(containPlan);
+    if (createdConfigFiles.length > 0) {
+      preWarnings.push(`UNPROTECTED CONFIGURATION CREATED: the contained run created ${createdConfigFiles.join(', ')}, which a later uncontained run of the CLI loads. Inspect or remove them before running the CLI without containment.`);
+    }
     const outcome = isAgy
       ? applyClientOutcome(
         classifyOutcome({ ...run, parsedSchema, readOnly: opts.readOnly }),
@@ -300,6 +349,7 @@ export async function cmdRun(argv) {
       agyVersion, resumedFrom, diffSummary, syncedPerms, absCwd, durationMs,
       providerVersion: prepared?.version ?? null,
       providerModeEnforcement: isAgy ? null : adapter.modes[prepared?.mode ?? 'read-only'].enforcement,
+      containment: containmentProvenance(containPlan, { createdConfigFiles }),
     });
 
     journal.recordResult(envelope, { finalConvId, finalModel, modeLabel, durationMs, dispatched: run.dispatched });

@@ -69,7 +69,18 @@ export function createRunJournal(journalCacheDir, runId, absCwd, opts) {
   return { recordInit, recordResult };
 }
 
-export function collectChangedFiles(isolatedSnap, preGit, absCwd, readOnly) {
+// Under containment `git` carries the RepoGuard recorded before the run and
+// the hardened runner: when the agent changed anything that can make git run
+// a program, the post-run git calls are skipped; when the workspace was not
+// a repository before the run, none are made.
+/**
+ * @param {any} isolatedSnap
+ * @param {any} preGit
+ * @param {string} absCwd
+ * @param {boolean} readOnly
+ * @param {{guard: any, runGit: any, changedControls: (guard: any) => string[]} | null} [git]
+ */
+export function collectChangedFiles(isolatedSnap, preGit, absCwd, readOnly, git = null) {
   if (isolatedSnap) {
     const isoDiff = isolatedSnap.diffAfter();
     return {
@@ -82,6 +93,23 @@ export function collectChangedFiles(isolatedSnap, preGit, absCwd, readOnly) {
       unexpected_in_readonly: Boolean(isoDiff.added.length || isoDiff.modified.length || isoDiff.deleted.length),
       stripped_paths: isolatedSnap.strippedPaths,
     };
+  }
+  if (git) {
+    if (!git.guard) return { is_git_repo: false };
+    const changed = git.changedControls(git.guard);
+    if (changed.length > 0) {
+      return {
+        is_git_repo: true,
+        skipped: true,
+        git_config_changed: changed,
+        error: 'Changed files were not collected: the run changed git configuration, hooks or attributes, and running git here could execute a command it configured.',
+        added: [], modified: [], deleted: [],
+        head_changed: false,
+        unexpected_in_readonly: Boolean(readOnly),
+      };
+    }
+    const postGit = snapshotGitWorkspace(absCwd, process.env, { runGit: git.runGit });
+    return diffGitSnapshots(preGit, postGit, readOnly, process.env, { runGit: git.runGit });
   }
   const postGit = snapshotGitWorkspace(absCwd);
   return diffGitSnapshots(preGit, postGit, readOnly);
@@ -169,6 +197,7 @@ function buildProvenance(ctx) {
       : {}),
     enforcement: provider !== 'agy' ? 'provider' : (opts.enforce === 'client' ? 'client' : 'agy'),
     ...(ctx.providerModeEnforcement ? { mode_enforcement: ctx.providerModeEnforcement } : {}),
+    containment: ctx.containment ?? { mode: 'off' },
     ...(run.clientPolicy
       ? { client_policy: { ...run.clientPolicy.provenance, terminal_sandbox: run.terminalSandbox ?? 'unverified' } }
       : {}),

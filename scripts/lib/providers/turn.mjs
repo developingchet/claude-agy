@@ -61,10 +61,12 @@ const DRAIN_AFTER_EXIT_MS = 500;
  * @param {string} input.cwd
  * @param {Record<string, string>} input.env
  * @param {{ readOnly: boolean, stallTimeout: number, timeout: { outerWallMs: number } | null }} input.opts
+ * @param {import('../containment/index.mjs').SpawnWrapper | null} [input.wrapSpawn]  Contains the spawn (`run --contain`).
+ * @param {string[]} [input.readOnlyPaths]  Generated files the CLI reads inside containment.
  * @param {ProviderTurnHooks} [hooks]
  * @returns {Promise<ProviderTurnState>}
  */
-export function runProviderTurn({ adapter, resolved, invocation, cwd, env, opts }, hooks = {}) {
+export function runProviderTurn({ adapter, resolved, invocation, cwd, env, opts, wrapSpawn = null, readOnlyPaths = [] }, hooks = {}) {
   return new Promise((resolve) => {
     /** @type {ProviderTurnState} */
     const st = {
@@ -110,8 +112,16 @@ export function runProviderTurn({ adapter, resolved, invocation, cwd, env, opts 
       stderrTail = `${stderrTail}${str}`.slice(-MAX_STDERR_TAIL_BYTES);
     };
 
-    const child = spawn(resolved.command, [...resolved.prefixArgs, ...invocation.args], {
-      cwd, env, shell: false, windowsHide: true,
+    // The adapter's generated variables (policy and settings paths) survive
+    // the contained environment's allowlist.
+    const launch = wrapSpawn
+      ? wrapSpawn({
+        command: resolved.command, prefixArgs: resolved.prefixArgs, args: invocation.args, cwd, env,
+        keepEnv: Object.keys(invocation.env ?? {}), readOnlyPaths,
+      })
+      : { command: resolved.command, args: [...resolved.prefixArgs, ...invocation.args], env };
+    const child = spawn(launch.command, launch.args, {
+      cwd, env: launch.env ?? env, shell: false, windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32',
     });
     if (typeof child.pid === 'number' && child.pid > 0) {

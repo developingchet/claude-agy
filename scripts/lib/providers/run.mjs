@@ -45,6 +45,7 @@ function guardSlashPrompt(prompt) {
  * @param {Record<string, unknown> | null} ctx.parsedSchema
  * @param {string[]} ctx.preWarnings
  * @param {import('./turn.mjs').ProviderTurnHooks} ctx.hooks
+ * @param {import('../containment/index.mjs').SpawnWrapper | null} [ctx.wrapSpawn]
  */
 export async function runProviderTransport(ctx) {
   const { adapter, prepared, opts, execCwd, absAddDirs, effectivePrompt, absCancelFile, parsedSchema, preWarnings, hooks } = ctx;
@@ -71,6 +72,9 @@ export async function runProviderTransport(ctx) {
       cwd: execCwd,
       env: { ...prepared.cleanEnv, ...invocation.env },
       opts: { readOnly: Boolean(opts.readOnly), stallTimeout: opts.stallTimeout, timeout: opts.timeout ?? null },
+      wrapSpawn: ctx.wrapSpawn ?? null,
+      // Policy and settings files the adapter generated are read from here.
+      readOnlyPaths: [scratchDir],
     }, { ...hooks, cancelFile: absCancelFile });
     if (parsedSchema && run.result && run.result.response) {
       const extracted = tryParseJsonFromResponse(run.result.response);

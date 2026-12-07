@@ -66,7 +66,21 @@ function getArgValue(flag) {
   return idx !== -1 && idx + 1 < argv.length ? argv[idx + 1] : null;
 }
 
-if (argv[0] === 'acp') {
+if (argv[0] === 'acp' && argv.includes('--help')) {
+  const defaultAcpHelp = [
+    'Usage: agy acp [flags]',
+    '',
+    'Start the Agent Client Protocol (ACP) stdio server',
+    '',
+    'Flags:',
+    '  --add-dir                       Add a directory to the workspace',
+    '  --agent                         Agent for the ACP session',
+    '  --dangerously-skip-permissions  Auto-approve all tool permission requests',
+    '  --sandbox                       Run in a sandbox with terminal restrictions enabled',
+  ].join('\n');
+  process.stdout.write(`${env.FAKE_AGY_ACP_HELP_TEXT ?? defaultAcpHelp}\n`);
+  process.exit(Number(env.FAKE_AGY_ACP_HELP_EXIT ?? 0));
+} else if (argv[0] === 'acp') {
   runAcpServer().catch((err) => {
     process.stderr.write(`fake-agy acp error: ${err?.stack || err}\n`);
     process.exit(1);

@@ -10,6 +10,7 @@ import {
   TRANSPORT_LEVELS,
   normalizeTimeout,
   validateAnswerTimeout,
+  validateContainment,
   validateEnumOption,
   validateNonFlagString,
   validateNonNegInt,
@@ -47,7 +48,7 @@ export function parseRunArgs(argv) {
     allowSlashCommands: false, disableSlashCommands: false, noGitDiff: false,
     pretty: false,
     enforce: 'agy', autoRoute: 'flag', answerDir: null, answerTimeout: 120, allowUnsandboxed: false,
-    provider: 'agy',
+    provider: 'agy', contain: 'off',
     explicit: {
       provider: false,
       model: false,
@@ -63,6 +64,7 @@ export function parseRunArgs(argv) {
       enforce: false,
       autoRoute: false,
       answerTimeout: false,
+      contain: false,
     },
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -215,6 +217,11 @@ export function parseRunArgs(argv) {
           hint: 'Hint: Expected "flag" or "settings".',
         });
         opts.explicit.autoRoute = true;
+        break;
+      }
+      case '--contain': {
+        opts.contain = validateContainment(nextVal(), '--contain');
+        opts.explicit.contain = true;
         break;
       }
       case '--answer-dir': opts.answerDir = nextVal(); break;

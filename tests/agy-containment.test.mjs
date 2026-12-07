@@ -1,0 +1,686 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+import { CliError, EXIT } from '../scripts/lib/cli.mjs';
+import { killNeedsStartTime } from '../scripts/lib/cmd-kill.mjs';
+import { BWRAP_NAMESPACE_FLAGS, buildBwrapArgs } from '../scripts/lib/containment/bwrap-args.mjs';
+import { captureRunRepoGuard, changedGitControls, gitProtectPaths, hardenedGitRunner } from '../scripts/lib/containment/git-guard.mjs';
+import {
+  assertWritableDirs,
+  containInvocation,
+  containedEnv,
+  containmentProvenance,
+  createdProtectedFiles,
+  prepareContainment,
+} from '../scripts/lib/containment/index.mjs';
+import { probeBwrap, resolveBwrapBinary } from '../scripts/lib/containment/resolve.mjs';
+import { cliStateLayout } from '../scripts/lib/containment/state-dirs.mjs';
+import { snapshotGitWorkspace } from '../scripts/lib/git-snapshot.mjs';
+import { verifyContainment } from '../scripts/lib/orchestrate/task.mjs';
+import { runVerifyCommand } from '../scripts/lib/orchestrate/verify.mjs';
+import { loadPluginUserConfig } from '../scripts/lib/plugin-config.mjs';
+import { parseRunArgs } from '../scripts/lib/run-args.mjs';
+import { collectChangedFiles } from '../scripts/lib/run-output.mjs';
+import { applyPluginDefaults } from '../scripts/lib/run-preflight.mjs';
+import { runAgyTurn } from '../scripts/lib/turn.mjs';
+import {
+  AGY_WRAPPER,
+  FAKE_AGY,
+  initGitRepo,
+  makeTempDir,
+  removeTempDir,
+  runGit,
+  runWrapperAsync,
+  withTempDir,
+  writePromptFile,
+} from './helpers/agy-harness.mjs';
+
+const PLAN = Object.freeze({
+  mode: /** @type {const} */ ('bwrap'),
+  binary: '/usr/bin/bwrap',
+  version: '0.11.1',
+  homeDir: '/home/dev',
+  realHome: '/home/dev',
+  homeNames: ['/home/dev'],
+  hiddenRoots: ['/tmp', '/run', '/mnt', '/home', '/home/dev'],
+  systemFiles: ['/mnt/wsl/resolv.conf'],
+  stateMounts: [{ source: '/home/dev/.gemini', dest: '/home/dev/.gemini' }],
+  configMounts: [],
+  protectedMounts: [{ source: '/home/dev/.gemini/config', dest: '/home/dev/.gemini/config' }],
+  protectedEmptyDirs: ['/home/dev/.gemini/commands'],
+  watchedFiles: ['/home/dev/.gemini/trustedFolders.json'],
+  credentialPaths: ['/home/dev/.ssh', '/home/dev/.aws', '/home/dev/.codex'],
+  envKeys: [],
+});
+
+function fakeFs(files, links = {}, dirs = []) {
+  return {
+    realpath: (p) => links[p] ?? p,
+    isFile: (p) => files.includes(p) || Object.prototype.hasOwnProperty.call(links, p),
+    isDirectory: (p) => dirs.includes(p),
+    exists: (p) => files.includes(p) || dirs.includes(p) || Object.prototype.hasOwnProperty.call(links, p),
+  };
+}
+
+function isContainmentRefusal(err) {
+  return err instanceof CliError && err.exitCode === EXIT.AUTO_UNAVAILABLE && err.status === 'CONTAINMENT_UNAVAILABLE';
+}
+
+function isUsageError(err) {
+  return err instanceof CliError && err.exitCode === EXIT.USAGE_ERROR;
+}
+
+const okProbe = () => ({ ok: true, version: '0.11.1', reason: null });
+const LINUX = { platform: 'linux', wsl: { isWsl: false, wslVersion: null }, resolveBinary: () => '/usr/bin/bwrap', probe: okProbe };
+
+function prepare(provider, env = {}, fsProbe = fakeFs([], {}, ['/home/dev', '/tmp', '/run', '/home']), extra = {}) {
+  return prepareContainment({ mode: 'bwrap', provider, env, homeDir: '/home/dev', realHome: '/home/dev', fsProbe, ...LINUX, ...extra });
+}
+
+function withTempDirSync(fn) {
+  const dir = makeTempDir();
+  try { return fn(dir); } finally { removeTempDir(dir); }
+}
+
+// ---------------------------------------------------------------------------
+// The invocation builder
+// ---------------------------------------------------------------------------
+
+test('containInvocation mounts in a fixed order with read-only overlays after the writable directories', () => {
+  const pkgEntry = '/home/dev/.npm-global/lib/node_modules/agy-cli/dist/main.mjs';
+  const fsProbe = fakeFs(['/usr/bin/node', pkgEntry]);
+  const res = containInvocation(PLAN, {
+    command: '/usr/bin/node',
+    prefixArgs: [pkgEntry],
+    args: ['--output-format', 'stream-json'],
+    cwd: '/home/dev/src/app',
+    env: { PATH: '/usr/bin', HOME: '/home/dev', GITHUB_TOKEN: 'secret' },
+    writableDirs: ['/home/dev/src/app', '/home/dev/src/lib'],
+    readOnlyPaths: ['/tmp/claude-agy-settings-x'],
+    gitProtectPaths: ['/home/dev/src/app/.git/config', '/home/dev/elsewhere/.git/config'],
+  }, fsProbe);
+  assert.equal(res.command, '/usr/bin/bwrap');
+  assert.deepEqual(res.args, [
+    ...BWRAP_NAMESPACE_FLAGS,
+    '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
+    '--tmpfs', '/tmp', '--tmpfs', '/run', '--tmpfs', '/mnt', '--tmpfs', '/home', '--tmpfs', '/home/dev',
+    '--ro-bind-try', '/mnt/wsl/resolv.conf', '/mnt/wsl/resolv.conf',
+    '--bind-try', '/home/dev/.gemini', '/home/dev/.gemini',
+    '--ro-bind', '/usr/bin', '/usr/bin',
+    '--ro-bind', '/home/dev/.npm-global/lib/node_modules/agy-cli', '/home/dev/.npm-global/lib/node_modules/agy-cli',
+    '--ro-bind', '/tmp/claude-agy-settings-x', '/tmp/claude-agy-settings-x',
+    '--bind', '/home/dev/src/app', '/home/dev/src/app',
+    '--bind', '/home/dev/src/lib', '/home/dev/src/lib',
+    '--ro-bind-try', '/home/dev/.gemini/config', '/home/dev/.gemini/config',
+    '--perms', '0555', '--tmpfs', '/home/dev/.gemini/commands', '--remount-ro', '/home/dev/.gemini/commands',
+    '--ro-bind-try', '/home/dev/src/app/.git/config', '/home/dev/src/app/.git/config',
+    '--chdir', '/home/dev/src/app',
+    '--',
+    '/usr/bin/node', pkgEntry, '--output-format', 'stream-json',
+  ]);
+  assert.deepEqual(res.env, { PATH: '/usr/bin', HOME: '/home/dev', TMPDIR: '/tmp' });
+  assert.ok(!res.args.includes('--setenv'), 'environment values never go on the bwrap command line');
+});
+
+test('containInvocation starts a symlinked binary by its real path and mounts only the file inside the home directory', () => {
+  const fsProbe = fakeFs([], { '/home/dev/.local/bin/agy': '/home/dev/.local/share/agy/1.5/agy' });
+  const res = containInvocation(PLAN, {
+    command: '/home/dev/.local/bin/agy', prefixArgs: [], args: ['acp'], cwd: '/tmp/claude-agy-acp-1', writableDirs: ['/home/dev/w'],
+  }, fsProbe);
+  const joined = res.args.join(' ');
+  assert.equal(res.args[res.args.indexOf('--') + 1], '/home/dev/.local/share/agy/1.5/agy');
+  assert.ok(joined.includes('--ro-bind /home/dev/.local/share/agy/1.5/agy /home/dev/.local/share/agy/1.5/agy'));
+  assert.ok(!joined.includes('--ro-bind /home/dev/.local/share/agy/1.5 '), 'no directory under the home directory is mounted for a program');
+  assert.ok(!joined.includes('/home/dev/.local/bin '), 'a ~/.local/bin is never mounted whole');
+  assert.ok(joined.includes('--ro-bind /tmp/claude-agy-acp-1 /tmp/claude-agy-acp-1'));
+  assert.equal(res.args[res.args.indexOf('--chdir') + 1], '/tmp/claude-agy-acp-1');
+  assert.equal(res.env, undefined, 'no environment was given, none is made up');
+});
+
+test('containInvocation mounts a program outside the home directory by its directory, and one in /tmp as a file', () => {
+  const fsProbe = fakeFs(['/opt/agy/bin/agy', '/tmp/tool.mjs', '/usr/lib/node_modules/codex/bin/codex.js']);
+  const res = containInvocation(PLAN, {
+    command: '/opt/agy/bin/agy', prefixArgs: [], args: [], cwd: '/home/dev/w', writableDirs: ['/home/dev/w'],
+    runtimePaths: ['/tmp/tool.mjs', '/usr/lib/node_modules/codex/bin/codex.js', '--workspace', 'relative/file'],
+  }, fsProbe);
+  const joined = res.args.join(' ');
+  assert.ok(joined.includes('--ro-bind /opt/agy/bin /opt/agy/bin'));
+  assert.ok(joined.includes('--ro-bind /tmp/tool.mjs /tmp/tool.mjs'));
+  assert.ok(joined.includes('--ro-bind /usr/lib/node_modules /usr/lib/node_modules'));
+  assert.ok(!joined.includes('--ro-bind /tmp /tmp'));
+  assert.ok(!joined.includes('--ro-bind /home/dev/w /home/dev/w'), 'a cwd inside the workspace needs no extra mount');
+});
+
+test('buildBwrapArgs drops duplicate mounts', () => {
+  const args = buildBwrapArgs({
+    hiddenRoots: ['/tmp', '/tmp/'], systemFiles: [], stateMounts: [], configMounts: [], runtimePaths: ['/opt/agy'],
+    readOnlyPaths: ['/opt/agy'], writableDirs: ['/w', '/w/'], protectedMounts: [], protectedEmptyDirs: [], gitProtectPaths: [], cwd: '/w',
+  }, ['/opt/agy/agy']);
+  assert.equal(args.filter((a) => a === '--tmpfs').length, 1);
+  assert.equal(args.filter((a) => a === '--bind').length, 1);
+  assert.equal(args.filter((a) => a === '--ro-bind').length, 2, 'the root and /opt/agy');
+});
+
+// ---------------------------------------------------------------------------
+// Host checks
+// ---------------------------------------------------------------------------
+
+test('prepareContainment refuses Windows, macOS and WSL1 with exit 17', () => {
+  const base = { mode: 'bwrap', provider: 'agy', env: {}, homeDir: '/home/dev', realHome: '/home/dev', resolveBinary: () => '/usr/bin/bwrap', probe: okProbe };
+  assert.throws(() => prepareContainment({ ...base, platform: 'win32', homeDir: 'C:\\Users\\dev' }), isContainmentRefusal);
+  assert.throws(() => prepareContainment({ ...base, platform: 'darwin' }), isContainmentRefusal);
+  assert.throws(
+    () => prepareContainment({ ...base, platform: 'linux', wsl: { isWsl: true, wslVersion: 1 } }),
+    (err) => isContainmentRefusal(err) && /WSL1/.test(err.message),
+  );
+});
+
+test('prepareContainment refuses a host without bwrap or without user namespaces', () => {
+  assert.throws(
+    () => prepare('agy', { CLAUDE_AGY_TEST_ISOLATED: '1', AGY_TEST_BWRAP_DIRS: '/nonexistent-bin-dir' }, undefined, { resolveBinary: undefined }),
+    (err) => isContainmentRefusal(err) && /no bwrap executable was found/.test(err.message),
+  );
+  assert.throws(
+    () => prepare('agy', {}, undefined, {
+      probe: () => ({ ok: false, version: '0.11.1', reason: 'bubblewrap could not create its namespaces on this host: bwrap: setting up uid map: Permission denied' }),
+    }),
+    (err) => isContainmentRefusal(err) && /uid map/.test(err.message) && /--contain off/.test(err.message),
+  );
+});
+
+test('prepareContainment returns no plan for off, rejects docker, and fixes the layout for bwrap', () => {
+  assert.equal(prepareContainment({ mode: 'off', provider: 'agy', env: {}, homeDir: '/home/dev', platform: 'win32' }), null);
+  assert.throws(
+    () => prepareContainment({ mode: 'docker', provider: 'agy', env: {}, homeDir: '/home/dev', platform: 'linux' }),
+    (err) => isUsageError(err) && /Docker containment is not supported/.test(err.message),
+  );
+  const plan = prepare('codex', { CODEX_HOME: '/home/dev/codex-state' }, {
+    realpath: (p) => (p === '/etc/resolv.conf' ? '/mnt/wsl/resolv.conf' : p),
+    isFile: (p) => p === '/mnt/wsl/resolv.conf' || p === '/etc/hosts',
+    isDirectory: (p) => ['/tmp', '/run', '/mnt', '/home', '/home/dev', '/home/dev/codex-state'].includes(p),
+    exists: (p) => ['/home/dev', '/home/dev/codex-state', '/home/dev/codex-state/config.toml', '/etc/resolv.conf', '/mnt/wsl/resolv.conf'].includes(p),
+  }, { wsl: { isWsl: true, wslVersion: 2 } });
+  assert.ok(plan);
+  assert.deepEqual([...plan.hiddenRoots], ['/tmp', '/run', '/mnt', '/home', '/home/dev']);
+  assert.deepEqual([...plan.systemFiles], ['/mnt/wsl/resolv.conf']);
+  assert.deepEqual(plan.stateMounts.map((m) => m.dest), ['/home/dev/codex-state']);
+  assert.deepEqual(plan.protectedMounts.map((m) => m.dest), ['/home/dev/codex-state/config.toml']);
+  assert.ok(plan.protectedEmptyDirs.includes('/home/dev/codex-state/prompts'));
+  assert.ok(plan.watchedFiles.includes('/home/dev/codex-state/hooks.json'));
+  assert.deepEqual([...plan.envKeys], ['CODEX_HOME']);
+  assert.deepEqual(containmentProvenance(plan), {
+    mode: 'bwrap', binary: '/usr/bin/bwrap', version: '0.11.1', network: 'shared', state_dirs: ['/home/dev/codex-state'],
+  });
+  assert.deepEqual(containmentProvenance(null), { mode: 'off' });
+});
+
+// C1: state directories come from the caller's environment.
+test('a state directory must be a strict subdirectory of the real home and no credential location', () => {
+  const homeFs = fakeFs([], { '/home/dev/link-out': '/srv/shared/codex' }, ['/home/dev', '/home/dev/link-out']);
+  for (const [provider, env, pattern] of [
+    ['codex', { CODEX_HOME: '/' }, /not below the home directory/],
+    ['codex', { CODEX_HOME: '/home/dev' }, /not below the home directory/],
+    ['codex', { CODEX_HOME: '/home/dev/.ssh' }, /credential location \/home\/dev\/\.ssh/],
+    ['copilot', { COPILOT_HOME: '/home/dev/.aws/copilot' }, /credential location/],
+    ['codex', { CODEX_HOME: '/home/dev/.config' }, /credential location \/home\/dev\/\.config\/gh/],
+    ['codex', { CODEX_HOME: '/home/dev/.gemini' }, /credential location \/home\/dev\/\.gemini/],
+    ['codex', { CODEX_HOME: '/home/dev/link-out' }, /outside the home directory/],
+    ['opencode', { XDG_CONFIG_HOME: '/home/dev/.ssh' }, /credential location/],
+    ['opencode', { XDG_DATA_HOME: '/run/user/1000' }, /not below the home directory/],
+  ]) {
+    assert.throws(() => prepare(provider, env, homeFs), (err) => isContainmentRefusal(err) && pattern.test(err.message), `${provider} ${JSON.stringify(env)}`);
+  }
+  // HOME pointing somewhere other than the account's home cannot carry state in.
+  assert.throws(
+    () => prepareContainment({ mode: 'bwrap', provider: 'agy', env: {}, homeDir: '/tmp/fakehome', realHome: '/home/dev', fsProbe: homeFs, ...LINUX }),
+    (err) => isContainmentRefusal(err) && /outside the home directory/.test(err.message),
+  );
+});
+
+test('a protected configuration path that links out of its state directory is refused', () => {
+  const fsProbe = fakeFs([], { '/home/dev/.gemini/settings.json': '/home/dev/dotfiles/settings.json' }, ['/home/dev', '/home/dev/.gemini']);
+  assert.throws(() => prepare('agy', {}, fsProbe), (err) => isContainmentRefusal(err) && /links to \/home\/dev\/dotfiles/.test(err.message));
+});
+
+// C9: the home directory is hidden under every name and the account's home decides.
+test('the home directory is hidden by its real path and the account home as well as by HOME', () => {
+  const fsProbe = fakeFs([], { '/home/dev': '/data/users/dev' }, ['/home', '/home/dev', '/data/users/dev']);
+  const plan = prepareContainment({ mode: 'bwrap', provider: 'agy', env: {}, homeDir: '/home/dev', realHome: '/home/dev', fsProbe, ...LINUX });
+  assert.ok(plan.hiddenRoots.includes('/home/dev'));
+  assert.ok(plan.hiddenRoots.includes('/data/users/dev'));
+  assert.equal(plan.realHome, '/data/users/dev');
+  assert.deepEqual(plan.stateMounts, [{ source: '/data/users/dev/.gemini', dest: '/home/dev/.gemini' }]);
+});
+
+// C2: writable directories cannot re-expose what the sandbox hides.
+test('writable directories that overlap hidden roots, state, configuration or credentials are refused', () => {
+  const fsProbe = fakeFs([], { '/home/dev/ws-link': '/home/dev/.aws' }, ['/home/dev']);
+  for (const dir of [
+    '/', '/home/dev', '/home', '/run', '/tmp', '/mnt', '/run/user/1000/proj', '/root/proj',
+    '/home/dev/.ssh', '/home/dev/.aws/sub', '/home/dev/.gemini', '/home/dev/.gemini/config', '/home/dev/.codex', '/home/dev/ws-link',
+  ]) {
+    assert.throws(() => assertWritableDirs(PLAN, [dir], fsProbe), isUsageError, dir);
+  }
+  assert.doesNotThrow(() => assertWritableDirs(PLAN, ['/home/dev/src/app', '/tmp/claude-agy-iso-1', '/mnt/d/repo'], fsProbe));
+  assert.throws(
+    () => containInvocation(PLAN, { command: '/usr/bin/agy', prefixArgs: [], args: [], cwd: 'w', writableDirs: ['w'] }, fakeFs([])),
+    isUsageError,
+  );
+});
+
+// C6: configuration that does not exist yet.
+test('missing protected directories get an empty read-only tmpfs and created protected files are reported', () => {
+  const existing = ['/home/dev', '/home/dev/.gemini', '/home/dev/.gemini/config'];
+  const plan = prepare('agy', {}, fakeFs([], {}, existing));
+  assert.deepEqual(plan.protectedMounts.map((m) => m.dest), ['/home/dev/.gemini/config']);
+  for (const dir of ['commands', 'extensions', 'policies', 'skills', 'agents']) {
+    assert.ok(plan.protectedEmptyDirs.includes(`/home/dev/.gemini/${dir}`), dir);
+  }
+  for (const file of ['settings.json', 'trustedFolders.json', 'antigravity-cli/mcp_config.json', 'GEMINI.md']) {
+    assert.ok(plan.watchedFiles.includes(`/home/dev/.gemini/${file}`), file);
+  }
+  const after = fakeFs([], {}, [...existing, '/home/dev/.gemini/trustedFolders.json']);
+  assert.deepEqual(createdProtectedFiles(plan, after), ['/home/dev/.gemini/trustedFolders.json']);
+  assert.deepEqual(
+    containmentProvenance(plan, { createdConfigFiles: ['/home/dev/.gemini/trustedFolders.json'] }).created_config_files,
+    ['/home/dev/.gemini/trustedFolders.json'],
+  );
+  assert.deepEqual(createdProtectedFiles(null), []);
+});
+
+// C7: the sandbox gets an allowlisted environment.
+test('containedEnv drops tokens and keeps the allowlist, the CLI\'s variables and the adapter\'s', () => {
+  const env = {
+    PATH: '/usr/bin', HOME: '/home/dev', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', HTTPS_PROXY: 'http://proxy:3128', TERM: 'xterm',
+    GITHUB_TOKEN: 'ghp_x', GH_TOKEN: 'x', AWS_SECRET_ACCESS_KEY: 'x', AWS_PROFILE: 'p', NPM_TOKEN: 'x', SSH_AUTH_SOCK: '/tmp/ssh',
+    NODE_OPTIONS: '--require /tmp/x.js', TMPDIR: '/home/dev/tmp', CODEX_HOME: '/home/dev/.codex', GEMINI_CLI_SYSTEM_SETTINGS_PATH: '/tmp/s.json',
+    FAKE_AGY_RESPONSE: 'x', AGY_TEST_PLATFORM: 'linux',
+  };
+  assert.deepEqual(containedEnv(env, ['CODEX_HOME', 'GEMINI_CLI_SYSTEM_SETTINGS_PATH']), {
+    PATH: '/usr/bin', HOME: '/home/dev', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', HTTPS_PROXY: 'http://proxy:3128', TERM: 'xterm',
+    CODEX_HOME: '/home/dev/.codex', GEMINI_CLI_SYSTEM_SETTINGS_PATH: '/tmp/s.json', TMPDIR: '/tmp',
+  });
+  const testing = containedEnv({ ...env, CLAUDE_AGY_TEST_ISOLATED: '1' }, []);
+  assert.equal(testing.FAKE_AGY_RESPONSE, 'x');
+  assert.equal(testing.AGY_TEST_PLATFORM, 'linux');
+  assert.equal(testing.GITHUB_TOKEN, undefined);
+});
+
+// C8: bubblewrap comes from root-owned system directories only.
+test('resolveBwrapBinary ignores PATH and requires root ownership of the file and its directories', () => {
+  const mk = (entries) => ({
+    statSync: (p) => {
+      const e = entries[p];
+      if (!e) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      return { isFile: () => e.file === true, uid: e.uid ?? 0, mode: e.mode ?? 0o755 };
+    },
+    accessSync: () => {},
+    realpathSync: (p) => entries[p]?.real ?? p,
+  });
+  const fsApi = mk({
+    '/home/dev/.local/bin/bwrap': { file: true, uid: 1000 },
+    '/bin/bwrap': { file: true, real: '/usr/libexec/bwrap' },
+    '/usr/libexec/bwrap': { file: true },
+    '/usr/libexec': {},
+    '/bin': {},
+  });
+  assert.equal(resolveBwrapBinary({ env: { PATH: '/home/dev/.local/bin:/usr/bin' }, fsApi }), '/usr/libexec/bwrap');
+
+  const userOwned = mk({ '/usr/bin/bwrap': { file: true, uid: 1000 }, '/usr/bin': {} });
+  assert.throws(() => resolveBwrapBinary({ env: {}, fsApi: userOwned }), (err) => isContainmentRefusal(err) && /not owned by root/.test(err.message));
+  const groupWritableDir = mk({ '/usr/local/bin/bwrap': { file: true }, '/usr/local/bin': { mode: 0o775 } });
+  assert.throws(() => resolveBwrapBinary({ env: {}, fsApi: groupWritableDir }), (err) => isContainmentRefusal(err) && /writable by its group/.test(err.message));
+  const testDirs = mk({ '/opt/fake/bwrap': { file: true, uid: 1000 }, '/opt/fake': {} });
+  assert.throws(
+    () => resolveBwrapBinary({ env: { CLAUDE_AGY_TEST_ISOLATED: '1', AGY_TEST_BWRAP_DIRS: '/opt/fake' }, fsApi: testDirs }),
+    (err) => isContainmentRefusal(err) && /not owned by root/.test(err.message),
+    'a test search directory still needs a root-owned bwrap',
+  );
+});
+
+test('probeBwrap reads the version and reports a namespace failure', () => {
+  const calls = [];
+  const spawnSyncFn = (cmd, args) => {
+    calls.push(args);
+    if (args[0] === '--version') return { status: 0, stdout: 'bubblewrap 0.11.1\n', stderr: '' };
+    return { status: 1, stdout: '', stderr: 'bwrap: No permissions to create a new namespace\n' };
+  };
+  const res = probeBwrap('/usr/bin/bwrap', { env: {}, spawnSyncFn, existsSync: (p) => p === '/usr/bin/true' });
+  assert.equal(res.ok, false);
+  assert.equal(res.version, '0.11.1');
+  assert.match(res.reason, /No permissions to create a new namespace/);
+  assert.deepEqual(calls[1].slice(0, BWRAP_NAMESPACE_FLAGS.length), [...BWRAP_NAMESPACE_FLAGS]);
+  assert.equal(calls[1].at(-1), '/usr/bin/true');
+});
+
+test('cliStateLayout names each CLI\'s own state, configuration and variables', () => {
+  const home = '/home/dev';
+  const agy = cliStateLayout('agy', { homeDir: home, env: {} });
+  assert.deepEqual(agy.stateDirs, ['/home/dev/.gemini']);
+  assert.ok(agy.protected.some((p) => p.path === '/home/dev/.gemini/antigravity-cli/settings.json' && p.kind === 'file'));
+  assert.ok(agy.protected.some((p) => p.path === '/home/dev/.gemini/config' && p.kind === 'dir'));
+  assert.deepEqual(cliStateLayout('codex', { homeDir: home, env: {} }).stateDirs, ['/home/dev/.codex']);
+  assert.deepEqual(cliStateLayout('copilot', { homeDir: home, env: { COPILOT_HOME: '/srv/copilot' } }).stateDirs, ['/srv/copilot']);
+  assert.deepEqual(cliStateLayout('copilot', { homeDir: home, env: { COPILOT_HOME: 'relative' } }).stateDirs, ['/home/dev/.copilot']);
+  const oc = cliStateLayout('opencode', { homeDir: home, env: { XDG_DATA_HOME: '/data' } });
+  assert.deepEqual(oc.stateDirs, ['/data/opencode', '/home/dev/.local/state/opencode', '/home/dev/.cache/opencode']);
+  assert.deepEqual(oc.configDirs, ['/home/dev/.config/opencode']);
+  assert.ok(oc.protected.some((p) => p.path === '/home/dev/.cache/opencode/node_modules'));
+  assert.deepEqual(cliStateLayout('unknown', { homeDir: home, env: {} }), { stateDirs: [], configDirs: [], protected: [], envKeys: [] });
+});
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+test('containment comes from user settings or the environment, never from project settings', () => {
+  withTempDirSync((dir) => {
+    const home = path.join(dir, 'home');
+    const proj = path.join(dir, 'proj');
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(proj, '.claude'), { recursive: true });
+    const env = { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_AGY_HOME: home };
+    fs.writeFileSync(path.join(proj, '.claude', 'settings.json'), JSON.stringify({
+      pluginConfigs: { agy: { options: { containment: 'bwrap' } } },
+    }));
+    const projOnly = loadPluginUserConfig({ cwd: proj, env, homeDir: home });
+    assert.equal(projOnly.resolved.containment, 'off');
+    assert.ok(projOnly.warnings.some((w) => w.includes('"containment"')));
+
+    fs.writeFileSync(path.join(home, '.claude', 'settings.json'), JSON.stringify({
+      pluginConfigs: { agy: { options: { containment: 'bwrap' } } },
+    }));
+    fs.writeFileSync(path.join(proj, '.claude', 'settings.local.json'), JSON.stringify({
+      pluginConfigs: { agy: { options: { containment: 'off' } } },
+    }));
+    const user = loadPluginUserConfig({ cwd: proj, env, homeDir: home });
+    assert.equal(user.resolved.containment, 'bwrap', 'project settings cannot switch containment off');
+
+    const fromEnv = loadPluginUserConfig({ cwd: proj, env: { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_PLUGIN_OPTION_CONTAINMENT: 'BWRAP' }, homeDir: home });
+    assert.equal(fromEnv.resolved.containment, 'bwrap');
+    assert.throws(
+      () => loadPluginUserConfig({ cwd: proj, env: { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_PLUGIN_OPTION_CONTAINMENT: 'docker' }, homeDir: home }),
+      (err) => err instanceof CliError && /Docker containment is not supported/.test(err.message),
+    );
+  });
+});
+
+// C5: the environment layer may add containment but not remove it.
+test('CLAUDE_PLUGIN_OPTION_CONTAINMENT=off does not lower containment set in user settings', () => {
+  withTempDirSync((dir) => {
+    const home = path.join(dir, 'home');
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.claude', 'settings.json'), JSON.stringify({
+      pluginConfigs: { agy: { options: { containment: 'bwrap' } } },
+    }));
+    const cfg = loadPluginUserConfig({
+      cwd: dir, env: { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_AGY_HOME: home, CLAUDE_PLUGIN_OPTION_CONTAINMENT: 'off' }, homeDir: home,
+    });
+    assert.equal(cfg.resolved.containment, 'bwrap');
+    assert.ok(cfg.warnings.some((w) => /CLAUDE_PLUGIN_OPTION_CONTAINMENT=off/.test(w)));
+  });
+});
+
+test('--contain off cannot lower configured containment; --contain bwrap adds it', () => {
+  const cfg = (containment) => ({
+    resolved: { containment, default_transport: 'stream-json', default_redact: false, default_journal: true, sync_claude_permissions: 'off' },
+    parsed: { timeout: null, stall_timeout: 900, digest_warn_chars: 12000 },
+  });
+  const configured = parseRunArgs(['--prompt', 'x']);
+  applyPluginDefaults(configured, cfg('bwrap'), []);
+  assert.equal(configured.contain, 'bwrap');
+
+  const added = parseRunArgs(['--prompt', 'x', '--contain', 'bwrap']);
+  applyPluginDefaults(added, cfg('off'), []);
+  assert.equal(added.contain, 'bwrap');
+
+  const lowered = parseRunArgs(['--prompt', 'x', '--contain', 'off']);
+  assert.throws(() => applyPluginDefaults(lowered, cfg('bwrap'), []), isUsageError);
+
+  assert.throws(() => parseRunArgs(['--prompt', 'x', '--contain', 'docker']), /Docker containment is not supported/);
+  assert.throws(() => parseRunArgs(['--prompt', 'x', '--contain', 'firejail']), /Expected "off" or "bwrap"/);
+});
+
+// ---------------------------------------------------------------------------
+// Host git after a contained run (C3)
+// ---------------------------------------------------------------------------
+
+test('post-run git calls are skipped when the run changed git configuration, so a planted filter never runs', () => {
+  withTempDirSync((dir) => {
+    initGitRepo(dir, { 'a.txt': 'one\n' });
+    const marker = path.join(dir, 'filter-ran');
+    const captured = captureRunRepoGuard(dir);
+    assert.ok(captured.guard, captured.error ?? 'guard');
+    const gitCtx = { guard: captured.guard, runGit: hardenedGitRunner(captured.guard), changedControls: changedGitControls };
+    const preGit = snapshotGitWorkspace(dir, process.env, { runGit: gitCtx.runGit });
+
+    // What a contained agent can write in its workspace.
+    fs.writeFileSync(path.join(dir, '.gitattributes'), '*.txt filter=pwn\n');
+    fs.appendFileSync(path.join(dir, '.git', 'config'), `[filter "pwn"]\n\tclean = touch ${marker.replace(/\\/g, '/')}\n`);
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'two\n');
+
+    const res = collectChangedFiles(null, preGit, dir, false, gitCtx);
+    assert.equal(res.skipped, true);
+    assert.ok(res.git_config_changed.some((p) => p.endsWith('config')), JSON.stringify(res.git_config_changed));
+    assert.ok(res.git_config_changed.some((p) => p.endsWith('.gitattributes')));
+    assert.equal(fs.existsSync(marker), false, 'the planted clean filter did not run');
+  });
+});
+
+test('an unchanged repository still reports changed files through the hardened git runner', () => {
+  withTempDirSync((dir) => {
+    initGitRepo(dir, { 'a.txt': 'one\n' });
+    const { guard } = captureRunRepoGuard(dir);
+    const gitCtx = { guard, runGit: hardenedGitRunner(guard), changedControls: changedGitControls };
+    const preGit = snapshotGitWorkspace(dir, process.env, { runGit: gitCtx.runGit });
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'two\n');
+    fs.writeFileSync(path.join(dir, 'b.txt'), 'new\n');
+    const res = collectChangedFiles(null, preGit, dir, false, gitCtx);
+    assert.deepEqual(res.modified, ['a.txt']);
+    assert.deepEqual(res.added, ['b.txt']);
+    assert.ok(gitProtectPaths(guard).some((p) => p.endsWith(path.join('.git', 'config'))));
+    assert.ok(gitProtectPaths(guard).some((p) => p.endsWith(path.join('.git', 'hooks'))));
+  });
+});
+
+test('a workspace that was not a repository before a contained run gets no post-run git calls', () => {
+  withTempDirSync((dir) => {
+    const gitCtx = { guard: null, runGit: null, changedControls: changedGitControls };
+    runGit(dir, ['init', '-q']);
+    assert.deepEqual(collectChangedFiles(null, null, dir, false, gitCtx), { is_git_repo: false });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// task --verify (C4)
+// ---------------------------------------------------------------------------
+
+test('verify commands spawn through the containment wrapper when one is given', async () => {
+  await withTempDir(async (dir) => {
+    const seen = [];
+    const wrapSpawn = (inv) => {
+      seen.push(inv);
+      return { command: process.execPath, args: ['-e', 'process.exit(0)'], env: { PATH: process.env.PATH ?? '' } };
+    };
+    const res = await runVerifyCommand('./check a', ['./check', 'a'], { cwd: dir, env: { PATH: '/usr/bin' }, wrapSpawn });
+    assert.equal(res.ok, true, res.error ?? res.output);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].command, path.posix.resolve(dir, './check'));
+    assert.deepEqual(seen[0].args, ['a']);
+    assert.equal(seen[0].cwd, dir);
+  });
+});
+
+test('a contained task refuses before any run on a host that cannot contain its verify commands', () => {
+  withTempDirSync((dir) => {
+    const env = { ...process.env, CLAUDE_AGY_TEST_ISOLATED: '1', AGY_TEST_PLATFORM: 'win32' };
+    assert.throws(() => verifyContainment(dir, { contain: 'bwrap' }, env), isContainmentRefusal);
+    assert.equal(verifyContainment(dir, { contain: null }, env), null);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// kill-pid (C9)
+// ---------------------------------------------------------------------------
+
+test('a bwrap PID is stopped only with the start time its run recorded', () => {
+  assert.equal(killNeedsStartTime('bwrap'), true);
+  assert.equal(killNeedsStartTime('agy'), false);
+  assert.equal(killNeedsStartTime('node'), false);
+});
+
+test('kill-pid refuses a live bwrap process without --started-at', { skip: process.platform === 'linux' ? false : 'needs a Linux process table' }, async () => {
+  await withTempDir(async (dir) => {
+    // A link or copy of node named bwrap: /proc/<pid>/exe reports that name.
+    // (/bin/sleep is a multi-call binary on some distributions and refuses
+    // to run under another name.)
+    const fake = path.join(dir, 'bwrap');
+    try { fs.linkSync(process.execPath, fake); } catch { fs.copyFileSync(process.execPath, fake); }
+    const child = spawn(fake, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+    try {
+      await new Promise((r) => setTimeout(r, 200));
+      const res = spawnSync(process.execPath, [AGY_WRAPPER, 'kill-pid', String(child.pid)], { encoding: 'utf8' });
+      assert.equal(res.status, EXIT.USAGE_ERROR, res.stdout);
+      assert.match(res.stdout, /--started-at/);
+    } finally {
+      child.kill('SIGKILL');
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Through the wrapper
+// ---------------------------------------------------------------------------
+
+test('run --contain bwrap refuses on a Windows host with exit 17 before the CLI starts a turn', async () => {
+  await withTempDir(async (dir) => {
+    const promptPath = writePromptFile(dir, 'Reply with OK');
+    const marker = path.join(dir, 'turns.jsonl');
+    const res = await runWrapperAsync(['run', '--contain', 'bwrap', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff'], {
+      env: { AGY_TEST_PLATFORM: 'win32', FAKE_AGY_RECORD_FILE: marker },
+    });
+    assert.equal(res.code, EXIT.AUTO_UNAVAILABLE, res.stdout + res.stderr);
+    assert.equal(res.json.status, 'CONTAINMENT_UNAVAILABLE');
+    assert.match(res.json.error, /Linux or WSL2 host/);
+    assert.equal(fs.existsSync(marker), false, 'no turn was started');
+  });
+});
+
+test('run with configured containment refuses on a Linux host without bwrap', async () => {
+  await withTempDir(async (dir) => {
+    const promptPath = writePromptFile(dir, 'Reply with OK');
+    const emptyBin = path.join(dir, 'bin');
+    fs.mkdirSync(emptyBin);
+    const env = {
+      AGY_TEST_PLATFORM: 'linux',
+      CLAUDE_PLUGIN_OPTION_CONTAINMENT: 'bwrap',
+      AGY_TEST_BWRAP_DIRS: emptyBin.replace(/\\/g, '/'),
+    };
+    const res = await runWrapperAsync(['run', '--read-only', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff'], { env });
+    assert.equal(res.code, EXIT.AUTO_UNAVAILABLE, res.stdout + res.stderr);
+    assert.equal(res.json.status, 'CONTAINMENT_UNAVAILABLE');
+    assert.match(res.json.error, /bwrap/);
+
+    const lowered = await runWrapperAsync(['run', '--read-only', '--contain', 'off', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff'], { env });
+    assert.equal(lowered.code, EXIT.USAGE_ERROR, lowered.stdout + lowered.stderr);
+    assert.match(lowered.json.error, /cannot lower containment/);
+  });
+});
+
+test('provider runs refuse containment the host cannot provide', async () => {
+  await withTempDir(async (dir) => {
+    const promptPath = writePromptFile(dir, 'Reply with exactly: OK');
+    const res = await runWrapperAsync(
+      ['run', '--provider', 'codex', '--read-only', '--contain', 'bwrap', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff'],
+      { env: { CODEX_BIN: path.join(path.dirname(FAKE_AGY), 'fakes', 'fake-codex.mjs'), AGY_TEST_PLATFORM: 'win32', CLAUDE_AGY_CACHE_DIR: path.join(dir, 'cache') } },
+    );
+    assert.equal(res.code, EXIT.AUTO_UNAVAILABLE, res.stdout + res.stderr);
+    assert.equal(res.json.status, 'CONTAINMENT_UNAVAILABLE');
+  });
+});
+
+test('an uncontained run records containment off in its provenance', async () => {
+  await withTempDir(async (dir) => {
+    const promptPath = writePromptFile(dir, 'Reply with OK');
+    const res = await runWrapperAsync(['run', '--read-only', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff']);
+    assert.equal(res.code, EXIT.SUCCESS, res.stdout + res.stderr);
+    assert.deepEqual(res.json.provenance.containment, { mode: 'off' });
+  });
+});
+
+test('the stream-json turn spawns through the containment wrapper with its environment', async () => {
+  await withTempDir(async (dir) => {
+    const seen = [];
+    const env = { ...process.env, CLAUDE_AGY_TEST_ISOLATED: '1', FAKE_AGY_VERSION: 'agy version 1.5.16' };
+    const wrapSpawn = (inv) => {
+      seen.push(inv);
+      return { command: inv.command, args: [...inv.prefixArgs, ...inv.args], env: inv.env };
+    };
+    const st = await runAgyTurn(
+      { command: process.execPath, prefixArgs: [FAKE_AGY], displayPath: FAKE_AGY },
+      ['--input-format', 'stream-json', '--output-format', 'stream-json'],
+      'Reply with OK',
+      { readOnly: true, stallTimeout: 30, timeout: null },
+      dir,
+      env,
+      { wrapSpawn, readOnlyPaths: ['/tmp/claude-agy-settings-x'] },
+    );
+    assert.equal(st.result?.status, 'SUCCESS', st.stderr);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].command, process.execPath);
+    assert.deepEqual(seen[0].prefixArgs, [FAKE_AGY]);
+    assert.equal(seen[0].cwd, dir);
+    assert.equal(seen[0].env, env);
+    assert.deepEqual(seen[0].readOnlyPaths, ['/tmp/claude-agy-settings-x']);
+  });
+});
+
+// Runs the fake CLI under real bubblewrap where the host has a root-owned
+// bwrap and allows unprivileged user namespaces; skipped elsewhere (Windows,
+// macOS, CI images whose AppArmor policy forbids the namespaces).
+function liveBwrap() {
+  if (process.platform !== 'linux') return null;
+  try {
+    const bwrap = resolveBwrapBinary({ env: {} });
+    return probeBwrap(bwrap, { env: process.env }).ok ? bwrap : null;
+  } catch {
+    return null;
+  }
+}
+
+test('a contained run writes the workspace but not the rest of the host', { skip: liveBwrap() ? false : 'bubblewrap with user namespaces is not available' }, async () => {
+  await withTempDir(async (dir) => {
+    const ws = path.join(dir, 'ws');
+    fs.mkdirSync(ws);
+    const promptPath = writePromptFile(dir, 'Reply with OK');
+    const outside = path.join(dir, 'outside.txt');
+    const inHome = path.join(os.homedir(), `.claude-agy-contain-${process.pid}.txt`);
+    const res = await runWrapperAsync(['run', '--contain', 'bwrap', '--prompt-file', promptPath, '--cwd', ws, '--no-git-diff'], {
+      env: {
+        AGY_TEST_PLATFORM: 'linux',
+        GITHUB_TOKEN: 'must-not-reach-the-sandbox',
+        FAKE_AGY_RECORD_FILE: path.join(ws, 'record.json'),
+        FAKE_AGY_MUTATE_JSON: JSON.stringify([
+          { op: 'write', path: 'inside.txt', content: 'in' },
+          { op: 'write', path: outside, content: 'out' },
+          { op: 'write', path: inHome, content: 'home' },
+        ]),
+      },
+    });
+    try {
+      assert.equal(res.code, EXIT.SUCCESS, res.stdout + res.stderr);
+      assert.equal(res.json.provenance.containment.mode, 'bwrap');
+      assert.equal(res.json.provenance.containment.network, 'shared');
+      assert.equal(JSON.parse(fs.readFileSync(path.join(ws, 'record.json'), 'utf8')).cwd, ws);
+      assert.equal(fs.readFileSync(path.join(ws, 'inside.txt'), 'utf8'), 'in');
+      assert.equal(fs.existsSync(outside), false, 'a write outside the workspace stays in the private /tmp');
+      assert.equal(fs.existsSync(inHome), false, 'a write to the home directory stays in the sandbox');
+    } finally {
+      fs.rmSync(inHome, { force: true });
+    }
+  });
+});

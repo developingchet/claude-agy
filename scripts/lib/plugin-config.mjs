@@ -11,6 +11,8 @@ export const TRANSPORT_LEVELS = new Set(['stream-json', 'acp']);
 export const SYNC_PERMISSIONS_LEVELS = new Set(['off', 'deny-ask', 'all']);
 export const ENFORCEMENT_LEVELS = new Set(['agy', 'client']);
 export const AUTO_ROUTE_LEVELS = new Set(['flag', 'settings']);
+export const CONTAINMENT_LEVELS = new Set(['off', 'bwrap']);
+export const DOCKER_CONTAINMENT_REFUSAL = 'Docker containment is not supported: the CLI would need its sign-in baked into the image, and stopping the docker client does not stop the container. Use bwrap on a Linux or WSL2 host.';
 export const PROVIDER_LEVELS = new Set(PROVIDER_IDS);
 export const DEFAULT_ANSWER_TIMEOUT_SECONDS = 120;
 export const MAX_ANSWER_TIMEOUT_SECONDS = 3600;
@@ -28,6 +30,7 @@ const PLUGIN_CONFIG_DEFAULTS = Object.freeze({
   sync_claude_permissions: 'off',
   enforcement: 'agy',
   auto_route: 'flag',
+  containment: 'off',
   permission_answer_timeout: String(DEFAULT_ANSWER_TIMEOUT_SECONDS),
 });
 const PLUGIN_CONFIG_ENV_MAP = Object.freeze([
@@ -44,6 +47,7 @@ const PLUGIN_CONFIG_ENV_MAP = Object.freeze([
   ['sync_claude_permissions', 'CLAUDE_PLUGIN_OPTION_SYNC_CLAUDE_PERMISSIONS'],
   ['enforcement', 'CLAUDE_PLUGIN_OPTION_ENFORCEMENT'],
   ['auto_route', 'CLAUDE_PLUGIN_OPTION_AUTO_ROUTE'],
+  ['containment', 'CLAUDE_PLUGIN_OPTION_CONTAINMENT'],
   ['permission_answer_timeout', 'CLAUDE_PLUGIN_OPTION_PERMISSION_ANSWER_TIMEOUT'],
 ]);
 const FORBIDDEN_PLUGIN_CONFIG_KEYS = new Set([
@@ -62,10 +66,11 @@ const FORBIDDEN_PLUGIN_CONFIG_KEYS = new Set([
 
 // A cloned repository's .claude/settings*.json may not loosen enforcement.
 // These options decide which CLI runs the task, which permission rules reach
-// it, which transport and which side enforce them, and how Auto mode is
-// requested, so only user settings and CLAUDE_PLUGIN_OPTION_* set them.
+// it, which transport and which side enforce them, how Auto mode is
+// requested and whether the CLI runs inside OS containment, so only user
+// settings and CLAUDE_PLUGIN_OPTION_* set them.
 const PROJECT_IGNORED_PLUGIN_CONFIG_KEYS = new Set([
-  'default_provider', 'sync_claude_permissions', 'default_transport', 'enforcement', 'auto_route',
+  'default_provider', 'sync_claude_permissions', 'default_transport', 'enforcement', 'auto_route', 'containment',
 ]);
 
 // Project settings may switch these on (more redaction, a fuller run record)
@@ -176,6 +181,16 @@ export function validateAnswerTimeout(raw, label) {
   return n;
 }
 
+export function validateContainment(raw, label) {
+  if (typeof raw === 'string' && raw.trim().toLowerCase() === 'docker') {
+    fail(`Invalid ${label} "docker". ${DOCKER_CONTAINMENT_REFUSAL}`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
+  }
+  return validateEnumOption(raw, label, CONTAINMENT_LEVELS, {
+    lowerCase: true,
+    hint: 'Hint: Expected "off" or "bwrap".',
+  });
+}
+
 function validateBooleanValue(raw, label) {
   if (typeof raw === 'boolean') return raw;
   if (typeof raw === 'string') {
@@ -230,7 +245,7 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
     permission_answer_timeout: DEFAULT_ANSWER_TIMEOUT_SECONDS,
   };
 
-  const applyOptionMap = (rawOptions, sourceLabel, { projectLayer = false } = {}) => {
+  const applyOptionMap = (rawOptions, sourceLabel, { projectLayer = false, envLayer = false } = {}) => {
     const appliedKeys = [];
     for (const rawKey of Object.keys(rawOptions)) {
       if (FORBIDDEN_PLUGIN_CONFIG_KEYS.has(rawKey.toLowerCase())) {
@@ -245,6 +260,12 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
         warnings.push(
           `Ignored plugin config "${key}" from project settings (${sourceLabel}); set it in user settings or ${PLUGIN_CONFIG_ENV_MAP.find(([k]) => k === key)[1]}`,
         );
+        continue;
+      }
+      // The environment may add containment but not remove containment set
+      // in user settings.
+      if (envLayer && key === 'containment' && resolved.containment !== 'off' && validateContainment(val, label) === 'off') {
+        warnings.push(`Ignored ${PLUGIN_CONFIG_ENV_MAP.find(([k]) => k === key)[1]}=off: containment "${resolved.containment}" from user settings cannot be lowered from the environment`);
         continue;
       }
       if (projectLayer && PROJECT_ENABLE_ONLY_PLUGIN_CONFIG_KEYS.has(key) && !validateBooleanValue(val, label)) {
@@ -309,6 +330,8 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
           lowerCase: true,
           hint: 'Hint: Expected "flag" or "settings".',
         });
+      } else if (key === 'containment') {
+        resolved.containment = validateContainment(val, label);
       } else if (key === 'permission_answer_timeout') {
         const n = validateAnswerTimeout(val, label);
         parsed.permission_answer_timeout = n;
@@ -385,7 +408,7 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
       envVarMap.set(key, envKey);
     }
   }
-  const appliedEnvKeys = applyOptionMap(envOptions, 'env');
+  const appliedEnvKeys = applyOptionMap(envOptions, 'env', { envLayer: true });
   if (appliedEnvKeys.length > 0) {
     sources.push({
       kind: 'env',

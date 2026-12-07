@@ -11,6 +11,19 @@ import {
   parseStartedAt,
 } from './process-tree.mjs';
 
+const BWRAP_NAME_RE = /^bwrap$/i;
+
+/**
+ * Whether stopping a process of this image name needs the start time the
+ * run recorded: a contained run's child is bubblewrap, which other programs
+ * also start.
+ * @param {string} baseName
+ * @returns {boolean}
+ */
+export function killNeedsStartTime(baseName) {
+  return BWRAP_NAME_RE.test(baseName);
+}
+
 export async function cmdKillPid(rest = []) {
   const { args: rawArgs, pretty } = stripFormatFlags(rest, false);
   const args = [];
@@ -49,6 +62,11 @@ export async function cmdKillPid(rest = []) {
     const baseName = imageName.replace(/^.*[\\/]/, '');
     if (!KILL_PID_ALLOWED_NAME_RE.test(baseName)) {
       fail(`Refused kill-pid for PID ${pid}: process "${baseName}" is not agy or node`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
+    }
+    // bwrap is also any other program's sandbox; only the recorded start
+    // time ties a bwrap PID to the run that started it.
+    if (killNeedsStartTime(baseName) && startedAt === null) {
+      fail(`Refused kill-pid for PID ${pid}: a bwrap process is stopped only with --started-at <epoch-ms> from its run`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
     }
   }
   await killProcessTree({ pid, exitCode: null, signalCode: null, kill() {} });
@@ -108,6 +126,10 @@ export async function cmdKillPids(rest = []) {
       const baseName = imageName.replace(/^.*[\\/]/, '');
       if (!KILL_PID_ALLOWED_NAME_RE.test(baseName)) {
         skipped.push({ pid, reason: `not-agy-or-node:${baseName}` });
+        continue;
+      }
+      if (killNeedsStartTime(baseName) && !recordedStarts.has(pid)) {
+        skipped.push({ pid, reason: 'bwrap-needs-start-time' });
         continue;
       }
     }

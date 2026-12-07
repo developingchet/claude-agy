@@ -29,6 +29,7 @@ import {
   isWslWindowsMount,
 } from './host-env.mjs';
 import { loadPluginUserConfig } from './plugin-config.mjs';
+import { probeAgyCapabilities, probeContainmentReadiness } from './capabilities.mjs';
 import { extractProviderFlag, providerDoctorReport } from './providers/commands.mjs';
 import { AGY_STATE_DIR_RE, AUTH_RE, HOST_SANDBOX_RE, isTestIsolation } from './util.mjs';
 
@@ -216,6 +217,10 @@ export async function cmdDoctor(rest = []) {
     }
     : auditUserSettingsPermissions(homeDir, effPlatform);
   warnings.push(...pluginCfg.warnings, ...adminSettings.warnings, ...permissionsAudit.warnings);
+  const containment = probeContainmentReadiness();
+  if (pluginCfg.resolved?.containment === 'bwrap' && !containment.bwrap.available) {
+    warnings.push(`containment is set to bwrap, so every run will be refused (exit 17): ${containment.bwrap.reason}`);
+  }
 
   const report = {
     ok: false, status: 'AGY_FAILED', exit_code: EXIT.AGY_FAILED,
@@ -225,7 +230,7 @@ export async function cmdDoctor(rest = []) {
     os_release: effRelease,
     binary: null, version: null, is_wsl: wsl, wsl_version: wslInfo.wslVersion,
     git_check: gitCheck,
-    auto_support: null, help_flags: null, config_check: null, models_check: null,
+    auto_support: null, help_flags: null, capabilities: null, config_check: null, models_check: null,
     plugin_config: {
       sources: pluginCfg.sources,
       resolved: pluginCfg.resolved,
@@ -234,6 +239,7 @@ export async function cmdDoctor(rest = []) {
     stdio_mcp_servers: stdioMcpServers,
     admin_settings: adminSettings,
     permissions_audit: permissionsAudit,
+    containment,
     ambient_env_vars_scrubbed: detectAmbientEnvVars(),
     warnings,
   };
@@ -298,6 +304,12 @@ export async function cmdDoctor(rest = []) {
     missing: missingFlags,
     error: helpRes.status === 0 ? null : (helpRes.error?.message || `${helpRes.stderr || ''}`.trim() || `exit ${helpRes.status}`),
   };
+  const capabilities = probeAgyCapabilities({ resolved, version: parsedVer, helpRes });
+  report.capabilities = capabilities;
+  for (const mode of ['acp', 'client-enforcement']) {
+    const missing = capabilities.modes[mode]?.missing ?? [];
+    if (missing.length > 0) warnings.push(`This agy build lacks ${missing.join(', ')}, which ${mode} runs depend on`);
+  }
 
   const cfgRes = runQuickSync(resolved, ['-p', '/config', '--output-format', 'json'], cleanEnv, 15000);
   const cfgErr = `${cfgRes.stderr || ''}`.trim();

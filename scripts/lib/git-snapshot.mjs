@@ -28,14 +28,16 @@ export function runGitSync(cwd, args, env, opts = {}) {
   });
 }
 
-export function snapshotGitWorkspace(cwd, env = process.env) {
-  const top = runGitSync(cwd, ['rev-parse', '--show-toplevel'], env, { timeout: 10000 });
+// `runGit` replaces runGitSync, for a caller that must run git with
+// stronger hardening (a contained run's post-run snapshot).
+export function snapshotGitWorkspace(cwd, env = process.env, { runGit = runGitSync } = {}) {
+  const top = runGit(cwd, ['rev-parse', '--show-toplevel'], env, { timeout: 10000 });
   if (top.status !== 0 || !top.stdout?.trim()) return { isGitRepo: false };
   const repoRoot = top.stdout.trim();
-  const headRes = runGitSync(repoRoot, ['rev-parse', '--verify', 'HEAD'], env, { timeout: 10000 });
+  const headRes = runGit(repoRoot, ['rev-parse', '--verify', 'HEAD'], env, { timeout: 10000 });
   const head = headRes.status === 0 && headRes.stdout?.trim() ? headRes.stdout.trim() : null;
 
-  const st = runGitSync(repoRoot, ['status', '--porcelain=v1', '-z', '-uall'], env, { encoding: 'buffer' });
+  const st = runGit(repoRoot, ['status', '--porcelain=v1', '-z', '-uall'], env, { encoding: 'buffer' });
   if (st.status !== 0) {
     const errMsg = (st.stderr?.toString('utf8') || '').trim() || st.error?.message || `git status exited ${st.status}`;
     return { isGitRepo: true, repoRoot, head, entries: new Map(), error: errMsg };
@@ -64,7 +66,7 @@ export function snapshotGitWorkspace(cwd, env = process.env) {
   return { isGitRepo: true, repoRoot, head, entries, error: null };
 }
 
-export function diffGitSnapshots(pre, post, readOnly = false, env = process.env) {
+export function diffGitSnapshots(pre, post, readOnly = false, env = process.env, { runGit = runGitSync } = {}) {
   if (!pre?.isGitRepo || !post?.isGitRepo) return { is_git_repo: false };
   const headChanged = pre.head !== post.head;
   if (pre.error || post.error) {
@@ -96,9 +98,9 @@ export function diffGitSnapshots(pre, post, readOnly = false, env = process.env)
   }
   if (headChanged && post.head) {
     const diffArgs = pre.head
-      ? ['diff', '--name-status', '-z', pre.head, post.head]
-      : ['diff-tree', '--root', '-r', '--no-commit-id', '--name-status', '-z', post.head];
-    const diffRes = runGitSync(post.repoRoot, diffArgs, env, { encoding: 'buffer' });
+      ? ['diff', '--no-ext-diff', '--no-textconv', '--name-status', '-z', pre.head, post.head]
+      : ['diff-tree', '--no-ext-diff', '--no-textconv', '--root', '-r', '--no-commit-id', '--name-status', '-z', post.head];
+    const diffRes = runGit(post.repoRoot, diffArgs, env, { encoding: 'buffer' });
     if (diffRes.status === 0 && diffRes.stdout) {
       const toks = diffRes.stdout.toString('utf8').split('\0');
       for (let i = 0; i < toks.length; i += 1) {

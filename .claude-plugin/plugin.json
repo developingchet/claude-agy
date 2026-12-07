@@ -133,6 +133,16 @@
       ],
       "default": "flag"
     },
+    "containment": {
+      "type": "string",
+      "title": "OS containment for delegated runs",
+      "description": "off (default): the CLI runs with its own modes and sandbox only. bwrap: run the whole CLI under bubblewrap on a Linux or WSL2 host, with the workspace writable, the rest of the filesystem read-only and the home directory hidden except the CLI's own state; the network stays available. A host without bubblewrap refuses the run (exit 17). The CLI's own sign-in and history stay readable inside. Project settings cannot set this; --contain off and CLAUDE_PLUGIN_OPTION_CONTAINMENT=off do not lower it, but whoever controls the environment can select other settings.",
+      "options": [
+        "off",
+        "bwrap"
+      ],
+      "default": "off"
+    },
     "permission_answer_timeout": {
       "type": "number",
       "title": "Permission question timeout (seconds)",

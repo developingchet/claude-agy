@@ -1502,6 +1502,25 @@ test('Mod 9. badges show a pending approval; read-only roles and auto_route are 
   });
 });
 
+test('Mod 9b. configured containment is forwarded to every role; off adds nothing', async () => {
+  await withTempDir(async (dir) => {
+    const h = createModHarness({ cwd: dir, tempDir: dir, options: { containment: 'bwrap' } });
+    await runClientEnforcedTurn(h, dir, 'contain-agent', 'contain-turn');
+    const argv = h.processSpawns.at(-1).argv;
+    assert.equal(argv[argv.indexOf('--contain') + 1], 'bwrap');
+
+    await h.dispatch('agent.spawn', { subagentType: 'agy:reviewer', prompt: 'Review.', cwd: dir }, async () => ({ agentId: 'contain-ro' }));
+    await h.dispatch('turn.start', { agentId: 'contain-ro', turnId: 'contain-ro-turn', text: 'Review.' }, async (e) => e);
+    await h.dispatchStream('turn.step', { agentId: 'contain-ro', turnId: 'contain-ro-turn', index: 0, model: 'test' }, async function* () { throw new Error('core'); });
+    const roArgv = h.processSpawns.at(-1).argv;
+    assert.equal(roArgv[roArgv.indexOf('--contain') + 1], 'bwrap');
+
+    const off = createModHarness({ cwd: dir, tempDir: dir, options: { containment: 'off' } });
+    await runClientEnforcedTurn(off, dir, 'off-agent', 'off-turn');
+    assert.equal(off.processSpawns.at(-1).argv.includes('--contain'), false);
+  });
+});
+
 test('Mod 10. an "AGY provider:" header selects the provider CLI and keeps AGY-only defaults out of its run', async () => {
   await withTempDir(async (dir) => {
     const h = createModHarness({

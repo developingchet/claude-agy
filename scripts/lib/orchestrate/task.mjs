@@ -11,7 +11,9 @@ import path from 'node:path';
 import { EXIT, emitJson, fail } from '../cli.mjs';
 import { buildContextBundle, writeBundleFiles } from '../context/bundle.mjs';
 import { CONTEXT_MCP_ENV, encodeContextMcpEnv } from '../context/mcp-launch.mjs';
+import { containmentPlatform, createSpawnWrapper, prepareContainment } from '../containment/index.mjs';
 import { buildCleanEnv, validateDirectoryPath, validateFilePath } from '../host-env.mjs';
+import { loadPluginUserConfig } from '../plugin-config.mjs';
 import { atomicWriteFile } from '../journal.mjs';
 import { redactSecrets } from '../review.mjs';
 import { inspectRunPassthrough, parseFlags, targetArgs } from './args.mjs';
@@ -134,6 +136,32 @@ function retryPrompt(nonce, results) {
 }
 
 /**
+ * The spawn wrapper for --verify commands when the task's runs are
+ * contained, through `--contain bwrap` after "--" or the plugin
+ * configuration. Prepared before the first run, so a host that cannot
+ * contain the commands refuses the task (exit 17) instead of running
+ * agent-written code uncontained.
+ * @param {string} cwd
+ * @param {{contain: string|null}} seen
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {import('../containment/index.mjs').SpawnWrapper | null}
+ */
+export function verifyContainment(cwd, seen, env) {
+  const configured = String(loadPluginUserConfig({ cwd, env }).resolved.containment);
+  const mode = seen.contain === 'bwrap' || configured === 'bwrap' ? 'bwrap' : 'off';
+  if (mode === 'off') return null;
+  const cleanEnv = buildCleanEnv(env);
+  const plan = prepareContainment({
+    mode,
+    provider: 'verify',
+    env: cleanEnv,
+    homeDir: typeof cleanEnv.HOME === 'string' && cleanEnv.HOME.trim() ? cleanEnv.HOME.trim() : os.homedir(),
+    platform: containmentPlatform(env),
+  });
+  return createSpawnWrapper(plan, [cwd]);
+}
+
+/**
  * Run the task loop and build the envelope.
  * @param {Record<string, any>} opts
  * @param {string[]} passthrough
@@ -147,6 +175,7 @@ export async function runTask(opts, passthrough, { env = process.env } = {}) {
   if (opts.route !== null && opts.route !== 'auto' && opts.route !== 'off') fail('--route must be "auto" or "off"');
   const verifyArgv = opts.verify.map((/** @type {string} */ line) => parseVerifyCommand(line));
   const seen = inspectRunPassthrough(passthrough);
+  const verifyWrap = verifyArgv.length > 0 ? verifyContainment(cwd, seen, env) : null;
   const retries = opts.retries ?? TASK_LIMITS.defaultRetries;
   /** @type {string[]} */
   const warnings = [];
@@ -261,6 +290,7 @@ export async function runTask(opts, passthrough, { env = process.env } = {}) {
         record.verification.push(await runVerifyCommand(opts.verify[i], argv, {
           cwd,
           env: buildCleanEnv(env),
+          wrapSpawn: verifyWrap,
           timeoutSec: opts.verifyTimeout ?? VERIFY_LIMITS.defaultTimeoutSec,
         }));
       }

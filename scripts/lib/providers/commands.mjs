@@ -3,6 +3,7 @@
 // and model-listing commands.
 
 import { runQuickSync } from '../binary.mjs';
+import { probeContainmentReadiness, probeProviderCapabilities } from '../capabilities.mjs';
 import { ANSI_ESCAPE_RE, CliError, EXIT, fail } from '../cli.mjs';
 import { resolveCacheDirForIo } from '../host-env.mjs';
 import { buildProviderEnv, detectProviderAmbientEnv, probeProvider } from './common.mjs';
@@ -115,6 +116,8 @@ export function providerDoctorReport(providerId, meta = {}) {
     platform: process.platform,
     binary: null,
     version: null,
+    capabilities: null,
+    containment: probeContainmentReadiness(),
     transports: [...adapter.transports],
     modes: {},
     features: { ...adapter.features },
@@ -152,6 +155,7 @@ export function providerDoctorReport(providerId, meta = {}) {
     if (!probe.help_ok) warnings.push(`${adapter.helpArgs.join(' ')} failed: ${probe.error}`);
     else if (!usable) warnings.push(`${mode} runs are refused: this build does not expose ${probe.missing_flags.join(', ')}`);
   }
+  report.capabilities = probeProviderCapabilities(adapter.id, { resolved });
   if (report.ambient_env_vars_scrubbed.length > 0) {
     warnings.push(`Runs remove ${report.ambient_env_vars_scrubbed.join(', ')} from the environment and use the signed-in account.`);
   }

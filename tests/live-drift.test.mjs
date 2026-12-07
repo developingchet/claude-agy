@@ -95,6 +95,20 @@ test('live-drift 3c: zero-quota conversations list executes cleanly', { skip: !L
   assert.equal(res.json?.action, 'list');
 });
 
+test('live-drift 3d: zero-quota canary finds no breaking drift against the committed baseline', { skip: !LIVE }, () => {
+  const env = { ...process.env };
+  delete env.AGY_BIN;
+  const res = spawnSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'canary.mjs'), '--compact'], {
+    cwd: REPO_ROOT, env, shell: false, windowsHide: true, encoding: 'utf8', timeout: 180000, maxBuffer: 8 * 1024 * 1024,
+  });
+  let json = null;
+  try { json = JSON.parse((res.stdout || '').trim()); } catch {}
+  assert.ok(json, `canary printed no JSON: ${res.stdout || res.stderr}`);
+  assert.notEqual(json.status, 'BREAKING_DRIFT', `breaking drift: ${JSON.stringify(json.breaking)}`);
+  assert.equal(res.status, 0, `canary failed (exit ${res.status}): ${res.stdout}`);
+  assert.equal(json.clis.agy?.status === 'not_installed', false, 'agy must be installed for live checks');
+});
+
 test('live-drift 4: minimal 1-turn --read-only smoke check (requires AGY_LIVE=1 AGY_LIVE_TURNS=1)', { skip: !LIVE_TURNS }, () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-agy-live-ro-'));
   try {

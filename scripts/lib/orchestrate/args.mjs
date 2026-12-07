@@ -21,7 +21,7 @@ const RESERVED_RUN_FLAGS = new Set([
 const RUN_VALUE_FLAGS = new Set([
   '--add-dir', '--model', '--effort', '--agent', '--sync-claude-permissions', '--json-schema',
   '--progress', '--cancel-file', '--digest-warn-chars', '--transport', '--timeout', '--stall-timeout',
-  '--enforce', '--auto-route', '--answer-dir', '--answer-timeout', '--provider',
+  '--enforce', '--auto-route', '--answer-dir', '--answer-timeout', '--provider', '--contain',
 ]);
 
 /**
@@ -94,11 +94,11 @@ export function parseFlags(argv, spec, command) {
  * Check flags meant for `run` and report which of model, effort, provider
  * and transport they set.
  * @param {string[]} passthrough
- * @returns {{model: string|null, effort: string|null, provider: string|null, transport: string|null}}
+ * @returns {{model: string|null, effort: string|null, provider: string|null, transport: string|null, contain: string|null}}
  */
 export function inspectRunPassthrough(passthrough) {
-  /** @type {{model: string|null, effort: string|null, provider: string|null, transport: string|null}} */
-  const seen = { model: null, effort: null, provider: null, transport: null };
+  /** @type {{model: string|null, effort: string|null, provider: string|null, transport: string|null, contain: string|null}} */
+  const seen = { model: null, effort: null, provider: null, transport: null, contain: null };
   for (let i = 0; i < passthrough.length; i += 1) {
     const tok = passthrough[i];
     if (!tok.startsWith('-')) continue;
@@ -112,6 +112,7 @@ export function inspectRunPassthrough(passthrough) {
     else if (flag === '--effort') seen.effort = value;
     else if (flag === '--provider') seen.provider = value;
     else if (flag === '--transport') seen.transport = value;
+    else if (flag === '--contain') seen.contain = value;
   }
   return seen;
 }

@@ -18,6 +18,7 @@ export function applyPluginDefaults(opts, pluginCfg, preWarnings) {
   if (!opts.explicit.provider && pluginCfg.resolved.default_provider) {
     opts.provider = pluginCfg.resolved.default_provider;
   }
+  applyContainmentDefault(opts, pluginCfg);
   if (opts.provider !== 'agy') {
     applyNonAgyDefaults(opts, pluginCfg);
     return;
@@ -73,6 +74,23 @@ export function applyPluginDefaults(opts, pluginCfg, preWarnings) {
   }
   if (!opts.explicit.answerTimeout && Number.isInteger(pluginCfg.parsed.permission_answer_timeout)) {
     opts.answerTimeout = pluginCfg.parsed.permission_answer_timeout;
+  }
+}
+
+// Containment configured in user settings or CLAUDE_PLUGIN_OPTION_CONTAINMENT
+// applies to every provider. A caller's --contain bwrap adds it; --contain
+// off cannot remove it, so a configured boundary is never dropped by the
+// agent that starts the run.
+function applyContainmentDefault(opts, pluginCfg) {
+  const configured = pluginCfg.resolved.containment ?? 'off';
+  if (!opts.explicit.contain) {
+    opts.contain = configured;
+  } else if (opts.contain === 'off' && configured !== 'off') {
+    fail(
+      `--contain off cannot lower containment "${configured}" set in the plugin configuration. Hint: Change containment in user settings or CLAUDE_PLUGIN_OPTION_CONTAINMENT.`,
+      EXIT.USAGE_ERROR,
+      'USAGE_ERROR',
+    );
   }
 }
 

@@ -198,6 +198,7 @@ function extractAuthDetails(errObj, stderrText) {
  * that session with AGY's terminal sandbox (`--sandbox`); AGY ignores the
  * flag where the sandbox is unavailable and then stops offering `auto`, so a
  * session without `auto` fails closed when the sandbox is required.
+ * `wrapSpawn` turns the launch into a contained one (`run --contain`).
  */
 export async function runAgyAcpTurn({
   agyInvocation,
@@ -217,6 +218,7 @@ export async function runAgyAcpTurn({
   agent = null,
   policyBroker = null,
   sandbox = null,
+  wrapSpawn = null,
 } = {}) {
   const startedAt = Date.now();
   // The workspace context server the `task` command asked for; a resumed
@@ -679,12 +681,24 @@ export async function runAgyAcpTurn({
     if (agent) acpLaunchArgs.push('--agent', agent);
     if (sandbox?.flag) acpLaunchArgs.push('--sandbox');
 
-    child = spawn(
-      agyInvocation.command,
-      [...(agyInvocation.prefixArgs || []), ...acpLaunchArgs],
-      {
+    // Under containment the session's MCP servers start inside the sandbox
+    // too, so their programs are mounted with the CLI's.
+    const launch = typeof wrapSpawn === 'function'
+      ? wrapSpawn({
+        command: agyInvocation.command,
+        prefixArgs: agyInvocation.prefixArgs || [],
+        args: acpLaunchArgs,
         cwd: emptyLaunchDir,
         env,
+        runtimePaths: attachedMcpServers.flatMap((server) => [server.command, ...server.args]),
+      })
+      : { command: agyInvocation.command, args: [...(agyInvocation.prefixArgs || []), ...acpLaunchArgs], env };
+    child = spawn(
+      launch.command,
+      launch.args,
+      {
+        cwd: emptyLaunchDir,
+        env: launch.env ?? env,
         shell: false,
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],

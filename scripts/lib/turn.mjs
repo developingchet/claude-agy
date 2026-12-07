@@ -63,8 +63,13 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
       }
     };
 
-    const child = spawn(resolved.command, [...resolved.prefixArgs, ...agyArgs], {
-      cwd: absCwd, env: cleanEnv, shell: false, windowsHide: true,
+    // Under containment the child is bubblewrap; its PID and process group
+    // stand for the CLI, and killing it ends the sandbox's PID namespace.
+    const launch = typeof hooks.wrapSpawn === 'function'
+      ? hooks.wrapSpawn({ command: resolved.command, prefixArgs: resolved.prefixArgs, args: agyArgs, cwd: absCwd, env: cleanEnv, readOnlyPaths: hooks.readOnlyPaths ?? [] })
+      : { command: resolved.command, args: [...resolved.prefixArgs, ...agyArgs], env: cleanEnv };
+    const child = spawn(launch.command, launch.args, {
+      cwd: absCwd, env: launch.env ?? cleanEnv, shell: false, windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32',
     });
 

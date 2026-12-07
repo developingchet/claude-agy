@@ -10,6 +10,7 @@ import { SCRUB_ENV_KEYS, isDangerousPath, isInsideRoot, readJsonSafe, realPathSa
 const SCRIPT_EXT_RE = /\.(?:m?js|cjs)$/i;
 const SHIM_EXT_RE = /\.(?:cmd|bat|ps1)$/i;
 const CAPABILITY_TTL_MS = 60 * 60 * 1000;
+export const PROBE_TIMEOUT_MS = 20000;
 
 /**
  * @param {string} p
@@ -218,6 +219,21 @@ function binaryFingerprint(resolved) {
 }
 
 /**
+ * Runs `<cli> --version` and parses the first semantic version it prints.
+ *
+ * @param {import('./interface.mjs').ResolvedBinary} resolved
+ * @param {Record<string, string>} cleanEnv
+ * @param {number} [timeoutMs]
+ * @returns {{ version: string | null, verRes: import('node:child_process').SpawnSyncReturns<string> }}
+ */
+export function readProviderVersion(resolved, cleanEnv, timeoutMs = PROBE_TIMEOUT_MS) {
+  const verRes = runQuickSync(resolved, ['--version'], cleanEnv, timeoutMs);
+  // A sentence-final period ("GitHub Copilot CLI 1.0.91.") is not part of the version.
+  const verText = `${verRes.stdout || ''}\n${verRes.stderr || ''}`.replace(/(\d)\.(?=\s|$)/g, '$1');
+  return { version: parseSemver(verText)?.raw ?? null, verRes };
+}
+
+/**
  * Reads the CLI version and checks its help text for every flag the adapter
  * relies on. A passing probe is cached per binary for an hour.
  *
@@ -239,14 +255,11 @@ export function probeProvider(adapter, resolved, cleanEnv, cacheDir, mode = null
       return { ...data.probe, cached: true };
     }
   }
-  const verRes = runQuickSync(resolved, ['--version'], cleanEnv, 20000);
+  const { version, verRes } = readProviderVersion(resolved, cleanEnv);
   if (verRes.error && /** @type {NodeJS.ErrnoException} */ (verRes.error).code === 'ENOENT') {
     fail(verRes.error.message, EXIT.AGY_MISSING, 'AGY_MISSING');
   }
-  // A sentence-final period ("GitHub Copilot CLI 1.0.91.") is not part of the version.
-  const verText = `${verRes.stdout || ''}\n${verRes.stderr || ''}`.replace(/(\d)\.(?=\s|$)/g, '$1');
-  const version = parseSemver(verText)?.raw ?? null;
-  const helpRes = runQuickSync(resolved, [...adapter.helpArgs], cleanEnv, 20000);
+  const helpRes = runQuickSync(resolved, [...adapter.helpArgs], cleanEnv, PROBE_TIMEOUT_MS);
   const helpText = `${helpRes.stdout || ''}\n${helpRes.stderr || ''}`;
   const helpOk = helpRes.status === 0;
   const missing = required.filter((flag) => !hasHelpFlagToken(helpText, flag));
