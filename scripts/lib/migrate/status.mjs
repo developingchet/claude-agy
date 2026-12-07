@@ -6,15 +6,27 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { isDirectory, normalizePathForCompare } from './fs-utils.mjs';
-import { countUnverifiedRecords, loadManifest, manifestIntegrity, manifestTrustProblem } from './manifest.mjs';
+import { countUnverifiedRecords, loadManifest, manifestIntegrity, manifestTrustProblem, signedBackupHash } from './manifest.mjs';
 import { isInsideRoot, resolveRuntimePaths } from './path-guard.mjs';
 
 const BACKUP_ID_RE = /^[A-Za-z0-9._-]+$/;
 
+/**
+ * Backups from the manifest first, then backup directories found on disk that
+ * the manifest does not list. Each file carries `signed_sha256`, the hash the
+ * signed manifest vouches for, or null; `source` says where the record came
+ * from.
+ * @param {import('./manifest.mjs').ManifestPaths & { backupsRoot: string }} paths
+ */
 export function listBackupRecords(paths) {
   const records = [];
   const seen = new Set();
-  const add = (record) => {
+  /**
+   * @param {Record<string, any>} record
+   * @param {'manifest' | 'index'} source
+   * @param {(file: Record<string, any>) => string | null} signedHash
+   */
+  const add = (record, source, signedHash) => {
     if (!record || typeof record !== 'object' || !record.backup_dir) return;
     const resolved = path.resolve(record.backup_dir);
     if (!isInsideRoot(path.resolve(paths.backupsRoot), resolved)) return;
@@ -26,14 +38,19 @@ export function listBackupRecords(paths) {
       backup_dir: resolved,
       id: path.basename(resolved),
       roots: Array.isArray(record.roots) ? record.roots.filter((r) => typeof r === 'string') : [],
+      source,
       files: Array.isArray(record.files)
-        ? record.files.filter((f) => f && typeof f.original === 'string' && typeof f.backup === 'string')
+        ? record.files
+          .filter((f) => f && typeof f.original === 'string' && typeof f.backup === 'string')
+          .map((f) => ({ ...f, signed_sha256: signedHash(f) }))
         : [],
     });
   };
 
   const manifest = loadManifest(paths);
-  for (const record of manifest.backups) add(record);
+  for (const record of manifest.backups) {
+    if (record && typeof record === 'object') add(record, 'manifest', (file) => signedBackupHash(manifest, record, file));
+  }
 
   if (isDirectory(paths.backupsRoot)) {
     for (const entry of fs.readdirSync(paths.backupsRoot, { withFileTypes: true })) {
@@ -41,7 +58,7 @@ export function listBackupRecords(paths) {
       const dir = path.join(paths.backupsRoot, entry.name);
       try {
         const index = JSON.parse(fs.readFileSync(path.join(dir, 'backup-index.json'), 'utf8'));
-        add({ ...index, backup_dir: dir, id: entry.name });
+        add({ ...index, backup_dir: dir, id: entry.name }, 'index', () => null);
       } catch {
         // A backup directory without a readable index cannot be restored.
       }

@@ -10,7 +10,9 @@
 // run at the person's next commit. So the run records the orchestration
 // RepoGuard before it starts, keeps the repository's and its submodules'
 // config and attributes read-only inside the sandbox, and the hooks
-// directories too, an empty read-only tmpfs where one does not exist yet,
+// directories too, an empty read-only tmpfs where one does not exist yet
+// (a run where any of them is a link inside the workspace is refused, since
+// the agent could replace the link),
 // runs every host git call with the orchestration hardening (private hooks
 // directory, fsmonitor off, empty global attributes, no inherited GIT_*
 // variables, submodules ignored, the recorded git directory), and skips the
@@ -60,6 +62,18 @@ function isFile(p) {
 }
 
 /**
+ * @param {string} p
+ * @returns {boolean}
+ */
+function isLink(p) {
+  try {
+    return fs.lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Files to mount read-only in the sandbox so the agent cannot change what
  * host git runs: the repository and worktree config, info/attributes, the
  * .git pointer file of a linked worktree, and the
@@ -77,7 +91,9 @@ export function gitProtectPaths(guard) {
     path.join(guard.commonDir, 'info', 'attributes'),
   ];
   const dotGit = path.join(guard.root, '.git');
-  if (isFile(dotGit)) paths.push(dotGit);
+  // A linked .git is named too, so that containment refuses it: the link
+  // itself could be replaced inside the workspace.
+  if (isFile(dotGit) || isLink(dotGit)) paths.push(dotGit);
   for (const p of guard.submoduleFiles ?? []) {
     if (isFile(p) && !paths.includes(p)) paths.push(p);
   }

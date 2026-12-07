@@ -67,6 +67,7 @@ function fakeFs(files, links = {}, dirs = []) {
     isFile: (p) => files.includes(p) || Object.prototype.hasOwnProperty.call(links, p),
     isDirectory: (p) => dirs.includes(p),
     exists: (p) => files.includes(p) || dirs.includes(p) || Object.prototype.hasOwnProperty.call(links, p),
+    isLink: (p) => Object.prototype.hasOwnProperty.call(links, p),
   };
 }
 
@@ -207,6 +208,7 @@ test('prepareContainment returns no plan for off, rejects docker, and fixes the 
     isFile: (p) => p === '/mnt/wsl/resolv.conf' || p === '/etc/hosts',
     isDirectory: (p) => ['/tmp', '/run', '/mnt', '/home', '/home/dev', '/home/dev/codex-state'].includes(p),
     exists: (p) => ['/home/dev', '/home/dev/codex-state', '/home/dev/codex-state/config.toml', '/etc/resolv.conf', '/mnt/wsl/resolv.conf'].includes(p),
+    isLink: (p) => p === '/etc/resolv.conf',
   }, { wsl: { isWsl: true, wslVersion: 2 } });
   assert.ok(plan);
   assert.deepEqual([...plan.hiddenRoots], ['/tmp', '/run', '/mnt', '/home', '/home/dev']);
@@ -245,9 +247,25 @@ test('a state directory must be a strict subdirectory of the real home and no cr
   );
 });
 
-test('a protected configuration path that links out of its state directory is refused', () => {
-  const fsProbe = fakeFs([], { '/home/dev/.gemini/settings.json': '/home/dev/dotfiles/settings.json' }, ['/home/dev', '/home/dev/.gemini']);
-  assert.throws(() => prepare('agy', {}, fsProbe), (err) => isContainmentRefusal(err) && /links to \/home\/dev\/dotfiles/.test(err.message));
+test('protected configuration reached through a link in the writable state directory is refused with a remedy, wherever the link points', () => {
+  const dirs = ['/home/dev', '/home/dev/.gemini'];
+  for (const [links, link] of [
+    // A dotfiles manager's link out of the state directory.
+    [{ '/home/dev/.gemini/settings.json': '/home/dev/dotfiles/settings.json' }, '/home/dev/.gemini/settings.json'],
+    // A link to another file in the state directory: the agent can still replace it.
+    [{ '/home/dev/.gemini/settings.json': '/home/dev/.gemini/settings.real.json' }, '/home/dev/.gemini/settings.json'],
+    // A dangling link where a protected directory is missing.
+    [{ '/home/dev/.gemini/skills': '/home/dev/.gemini/skills.gone' }, '/home/dev/.gemini/skills'],
+    // A linked directory above a protected file that does not exist yet.
+    [{ '/home/dev/.gemini/antigravity-cli': '/home/dev/dotfiles/agy' }, '/home/dev/.gemini/antigravity-cli'],
+  ]) {
+    assert.throws(
+      () => prepare('agy', {}, fakeFs([], links, dirs)),
+      (err) => isContainmentRefusal(err) && err.message.includes(`through the link ${link} (to ${links[link]})`)
+        && /Replace the link with a copy of what it points to/.test(err.message),
+      link,
+    );
+  }
 });
 
 // C9: the home directory is hidden under every name and the account's home decides.
@@ -297,14 +315,6 @@ test('missing protected directories get an empty read-only tmpfs and created pro
   const moved = { path: '/home/dev/.gemini/GEMINI.md', moved_to: `/home/dev/.gemini/GEMINI.md${QUARANTINE_MARKER}20261207T101530Z-a1b2c3` };
   assert.deepEqual(containmentProvenance(plan, { quarantinedConfigFiles: [moved] }).quarantined_config_files, [moved]);
   assert.equal(containmentProvenance(plan).quarantined_config_files, undefined);
-});
-
-test('a missing protected file below a directory that links elsewhere is refused, since it could not be moved aside in place', () => {
-  const fsProbe = fakeFs([], { '/home/dev/.gemini/antigravity-cli': '/home/dev/dotfiles/agy' }, ['/home/dev', '/home/dev/.gemini']);
-  assert.throws(
-    () => prepare('agy', {}, fsProbe),
-    (err) => isContainmentRefusal(err) && /antigravity-cli\/settings\.json resolves to \/home\/dev\/dotfiles\/agy\/settings\.json through a link/.test(err.message),
-  );
 });
 
 function quarantineFs(entries) {
@@ -423,6 +433,58 @@ test('a hooks directory inside the workspace is read-only, and one that does not
     '--perms', '0555', '--tmpfs', '/home/dev/src/app/.git/hooks', '--remount-ro', '/home/dev/src/app/.git/hooks',
   ]);
   assert.ok(!res.args.includes('/home/dev/main/.git/hooks'), 'a hooks directory outside the writable directories is already read-only');
+});
+
+test('a CLI started through a link at the top of its writable state directory is refused with its real path as the remedy', () => {
+  const plan = { ...PLAN, stateMounts: [{ source: '/home/dev/.codex', dest: '/home/dev/.codex' }], protectedMounts: [], protectedEmptyDirs: [] };
+  const real = '/home/dev/.codex/packages/standalone/releases/1/bin/codex';
+  const fsProbe = fakeFs([real], {
+    '/home/dev/.codex/bin': '/home/dev/.codex/packages/standalone/current/bin',
+    '/home/dev/.codex/bin/codex': real,
+  }, ['/home/dev/.codex/packages']);
+  assert.throws(
+    () => containInvocation(plan, { command: '/home/dev/.codex/bin/codex', prefixArgs: [], args: [], cwd: '/home/dev/w', writableDirs: ['/home/dev/w'] }, fsProbe),
+    (err) => isContainmentRefusal(err) && err.message.includes('started through the link /home/dev/.codex/bin')
+      && err.message.includes(`Start the CLI by its real path ${real}`),
+  );
+  assert.doesNotThrow(() => containInvocation(plan, { command: real, prefixArgs: [], args: [], cwd: '/home/dev/w', writableDirs: ['/home/dev/w'] }, fsProbe));
+});
+
+test('a linked hooks directory or .git inside the workspace refuses the run before anything is spawned', () => {
+  const ws = '/home/dev/src/app';
+  for (const [opts, link] of [
+    [{ gitHookDirs: [`${ws}/.git/hooks`] }, `${ws}/.git/hooks`],
+    [{ gitHookDirs: [`${ws}/.husky/_`] }, `${ws}/.husky`],
+    [{ gitProtectPaths: [`${ws}/.git`] }, `${ws}/.git`],
+  ]) {
+    const fsProbe = fakeFs([], { [link]: '/home/dev/shared/hooks' }, [ws, `${ws}/.git`].filter((d) => d !== link));
+    assert.throws(
+      () => createSpawnWrapper(PLAN, [ws], { ...opts, fsProbe }),
+      (err) => isContainmentRefusal(err) && err.message.includes(`through the link ${link}`) && /git config core\.hooksPath/.test(err.message),
+      link,
+    );
+  }
+  // husky's layouts: core.hooksPath at .husky/_ (v9) or .husky (v4 to v8), real directories.
+  const husky = fakeFs([], {}, [ws, `${ws}/.husky`]);
+  const wrap = createSpawnWrapper(PLAN, [ws], { gitHookDirs: [`${ws}/.git/hooks`, `${ws}/.husky/_`, `${ws}/.husky`], fsProbe: husky });
+  const joined = wrap({ command: '/usr/bin/agy', prefixArgs: [], args: [], cwd: ws }).args.join(' ');
+  assert.ok(joined.includes(`--ro-bind-try ${ws}/.husky ${ws}/.husky`));
+  assert.ok(joined.includes(`--tmpfs ${ws}/.husky/_ --remount-ro ${ws}/.husky/_`));
+  assert.doesNotThrow(() => createSpawnWrapper(PLAN, [ws], {
+    gitHookDirs: ['/home/dev/main/.git/hooks'], fsProbe: fakeFs([], { '/home/dev/main/.git/hooks': '/x' }, [ws]),
+  }), 'a link outside the writable directories cannot be replaced from inside');
+});
+
+test('git controls that git reports by the real path of a linked workspace are protected under the workspace\'s own name', () => {
+  const fsProbe = fakeFs(['/usr/bin/agy'], { '/home/dev/src/app': '/data/app' }, ['/home/dev/src/app/.git/hooks']);
+  const res = containInvocation(PLAN, {
+    command: '/usr/bin/agy', prefixArgs: [], args: [], cwd: '/home/dev/src/app', writableDirs: ['/home/dev/src/app'],
+    gitProtectPaths: ['/data/app/.git/config'], gitHookDirs: ['/data/app/.git/hooks'],
+  }, fsProbe);
+  const joined = res.args.join(' ');
+  assert.ok(joined.includes('--ro-bind-try /home/dev/src/app/.git/config /home/dev/src/app/.git/config'), joined);
+  assert.ok(joined.includes('--ro-bind-try /home/dev/src/app/.git/hooks /home/dev/src/app/.git/hooks'), joined);
+  assert.ok(!joined.includes('/data/app/.git'));
 });
 
 test('a CLI installed inside its read-write state directory has that installation mounted read-only over it', () => {
@@ -962,6 +1024,54 @@ test('under bubblewrap, missing hooks directories, the CLI installation and its 
   }
 });
 
+test('under bubblewrap, a workspace opened through a link keeps its git controls read-only with husky\'s layout, and a linked hooks directory is refused', { skip: liveBwrap() ? false : 'bubblewrap with user namespaces is not available' }, () => {
+  const dir = makeTempDir();
+  try {
+    const real = path.join(dir, 'real');
+    fs.mkdirSync(real);
+    initGitRepo(real, { 'a.txt': 'a\n', '.husky/pre-commit': 'npm test\n', '.husky/_/h': '#!/bin/sh\n' });
+    runGit(real, ['config', 'core.hooksPath', '.husky/_']);
+    const ws = path.join(dir, 'ws');
+    fs.symlinkSync(real, ws);
+    // In a directory of its own: the program's directory is mounted read-only.
+    fs.mkdirSync(path.join(dir, 'bin'));
+    const program = path.join(dir, 'bin', 'probe.mjs');
+    fs.writeFileSync(program, WRITE_PROBE);
+
+    const plan = prepareContainment({ mode: 'bwrap', provider: 'verify', env: {}, homeDir: os.homedir(), platform: 'linux' });
+    const { guard } = captureRunRepoGuard(ws);
+    assert.equal(guard.root, real, 'git reports the work tree by its real path');
+    const wrap = createSpawnWrapper(plan, [ws], { gitProtectPaths: gitProtectPaths(guard), gitHookDirs: gitHookDirs(guard) });
+    const targets = {
+      config: path.join(ws, '.git', 'config'),
+      huskyHook: path.join(ws, '.husky', '_', 'pre-commit'),
+      gitHook: path.join(ws, '.git', 'hooks', 'pre-commit'),
+      huskyScript: path.join(ws, '.husky', 'pre-commit'),
+    };
+    const resultFile = path.join(ws, 'result.json');
+    const inv = wrap({ command: process.execPath, prefixArgs: [program], args: [resultFile, ...Object.values(targets)], cwd: ws, env: process.env });
+    const res = spawnSync(inv.command, inv.args, { env: inv.env, encoding: 'utf8', timeout: 30000 });
+    assert.equal(res.status, 0, res.stderr);
+    const seen = JSON.parse(fs.readFileSync(resultFile, 'utf8'));
+    assert.deepEqual(Object.fromEntries(Object.entries(targets).map(([k, p]) => [k, seen[p]])), {
+      config: 'EROFS',
+      huskyHook: 'EROFS',
+      gitHook: 'EROFS',
+      huskyScript: 'written',
+    });
+
+    fs.rmSync(path.join(real, '.git', 'hooks'), { recursive: true, force: true });
+    fs.symlinkSync('../.husky/_', path.join(real, '.git', 'hooks'));
+    const linked = captureRunRepoGuard(ws).guard;
+    assert.throws(
+      () => createSpawnWrapper(plan, [ws], { gitProtectPaths: gitProtectPaths(linked), gitHookDirs: gitHookDirs(linked) }),
+      (err) => isContainmentRefusal(err) && err.message.includes(`through the link ${path.join(ws, '.git', 'hooks')}`),
+    );
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Fixed tables and helpers
 // ---------------------------------------------------------------------------
@@ -1013,6 +1123,7 @@ test('every existing hidden root is hidden and system files are mounted back whe
     isFile: (p) => Object.values(links).includes(p),
     isDirectory: (p) => dirs.includes(p),
     exists: (p) => p === '/home/dev',
+    isLink: (p) => Object.prototype.hasOwnProperty.call(links, p),
   });
   assert.deepEqual([...plan.hiddenRoots], dirs);
   assert.deepEqual([...plan.systemFiles], ['/mnt/wsl/resolv.conf', '/mnt/wsl/hosts']);

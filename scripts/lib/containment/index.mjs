@@ -75,6 +75,7 @@ const ENV_ALLOWLIST = new Set([
  * @property {(p: string) => boolean} isFile
  * @property {(p: string) => boolean} isDirectory
  * @property {(p: string) => boolean} exists  True for any entry, a dangling link included.
+ * @property {(p: string) => boolean} isLink  True for a symbolic link, which is not followed.
  */
 
 /**
@@ -108,6 +109,9 @@ export const HOST_FS = Object.freeze({
   exists: (/** @type {string} */ p) => {
     try { fs.lstatSync(p); return true; } catch { return false; }
   },
+  isLink: (/** @type {string} */ p) => {
+    try { return fs.lstatSync(p).isSymbolicLink(); } catch { return false; }
+  },
 });
 
 /**
@@ -124,6 +128,27 @@ function isWithin(child, parent) {
  */
 function isStrictlyInside(child, parent) {
   return child !== parent && isWithin(child, parent);
+}
+
+/**
+ * The first entry between `base` (exclusive) and `p` (inclusive) that is a
+ * symbolic link, or null. A mount placed at a path follows its links, so it
+ * protects what a link points to but not the link: inside a writable mount
+ * the agent can remove the link and put something else at its name.
+ *
+ * @param {string} base
+ * @param {string} p
+ * @param {FsProbe} fsProbe
+ * @returns {string | null}
+ */
+function linkBelow(base, p, fsProbe) {
+  const parts = path.posix.relative(base, p).split('/');
+  for (let i = 1; i <= parts.length; i += 1) {
+    const entry = path.posix.join(base, ...parts.slice(0, i));
+    if (fsProbe.isLink(entry)) return entry;
+    if (!fsProbe.exists(entry)) return null;
+  }
+  return null;
 }
 
 /**
@@ -247,22 +272,19 @@ export function prepareContainment(ctx) {
   for (const entry of layout.protected) {
     const owner = stateMounts.find((m) => isStrictlyInside(entry.path, m.dest));
     if (!owner) continue;
+    // The state directory stays writable, so a link at or above protected
+    // configuration could be replaced during the run however its target is
+    // mounted, and a missing file behind one could not be moved aside where
+    // the CLI loads it. A dotfiles manager's link is refused, not followed.
+    const link = linkBelow(owner.dest, entry.path, fsProbe);
+    if (link) {
+      refuseContainment(`Protected configuration ${entry.path} is reached through the link ${link} (to ${fsProbe.realpath(link)}) inside the writable state directory ${owner.dest}; a contained agent could replace the link, and a read-only mount protects only its target. Replace the link with a copy of what it points to (for a dotfiles manager, its copy mode) to use containment.`);
+    }
     if (fsProbe.exists(entry.path)) {
-      const real = resolveReal(entry.path, fsProbe);
-      if (!isStrictlyInside(real, owner.source)) {
-        refuseContainment(`Protected configuration ${entry.path} links to ${real}, outside its state directory ${owner.dest}; containment cannot mount it read-only in place.`);
-      }
-      protectedMounts.push({ source: real, dest: entry.path });
+      protectedMounts.push({ source: resolveReal(entry.path, fsProbe), dest: entry.path });
     } else if (entry.kind === 'dir') {
       protectedEmptyDirs.push(entry.path);
     } else {
-      // A missing file is moved aside after the run if the run creates it.
-      // That rename has to find the file where the CLI would load it, so the
-      // directories above it may not be links that lead elsewhere.
-      const real = resolveReal(entry.path, fsProbe);
-      if (real !== path.posix.join(owner.source, path.posix.relative(owner.dest, entry.path))) {
-        refuseContainment(`Protected configuration ${entry.path} resolves to ${real} through a link; containment can only watch it in its state directory ${owner.dest}.`);
-      }
       watchedFiles.push(entry.path);
     }
   }
@@ -416,10 +438,70 @@ function installMountsFor(names, plan, fsProbe) {
       if (!base) continue;
       const top = path.posix.relative(base, name).split('/')[0];
       const dest = path.posix.join(m.dest, top);
+      if (fsProbe.isLink(dest)) {
+        refuseContainment(`The CLI ${name} is started through the link ${dest} (to ${fsProbe.realpath(dest)}) inside its writable state directory ${m.dest}; a contained agent could repoint the link at another program for a later run on the host. Start the CLI by its real path ${fsProbe.realpath(name)} (its binary variable or PATH), or replace the link with the directory it points to, to use containment.`);
+      }
       if (fsProbe.exists(dest)) out.push({ source: resolveReal(dest, fsProbe), dest });
     }
   }
   return out;
+}
+
+/**
+ * Maps a path git reported (git resolves the work tree's links) onto the
+ * name the writable directory has in the sandbox, or null when it lies in
+ * no writable directory.
+ *
+ * @param {string} p
+ * @param {string[]} writableDirs
+ * @param {FsProbe} fsProbe
+ * @returns {{ dir: string, path: string } | null}
+ */
+function inWritableDir(p, writableDirs, fsProbe) {
+  for (const dir of writableDirs) {
+    for (const name of new Set([dir, normalizeMountPath(fsProbe.realpath(dir))])) {
+      if (isStrictlyInside(p, name)) return { dir, path: path.posix.join(dir, path.posix.relative(name, p)) };
+    }
+  }
+  return null;
+}
+
+/**
+ * The repository's git controls inside the writable directories, by their
+ * sandbox names: existing ones to mount read-only, and missing hooks
+ * directories to cover with an empty read-only tmpfs (git on the host would
+ * run whatever the agent put there). A control that is, or lies below, a
+ * link inside a writable directory refuses the run: the agent could replace
+ * the link, and a mount protects only its target. A linked .git/hooks is
+ * the usual case; `git config core.hooksPath <dir>` names the same
+ * directory without a link.
+ *
+ * @param {string[]} writableDirs
+ * @param {{ gitProtectPaths?: string[], gitHookDirs?: string[] }} inv
+ * @param {FsProbe} fsProbe
+ */
+function gitControlMounts(writableDirs, inv, fsProbe) {
+  /** @type {string[]} */
+  const gitProtectPaths = [];
+  /** @type {string[]} */
+  const gitProtectEmptyDirs = [];
+  /**
+   * @param {string} raw
+   * @param {boolean} hookDir
+   */
+  const add = (raw, hookDir) => {
+    const hit = inWritableDir(normalizeMountPath(raw), writableDirs, fsProbe);
+    if (!hit) return;
+    const link = linkBelow(hit.dir, hit.path, fsProbe);
+    if (link) {
+      refuseContainment(`The repository's git control ${hit.path} is reached through the link ${link} (to ${fsProbe.realpath(link)}) inside the writable directory ${hit.dir}; a contained agent could replace the link, and git on the host would then run what it put there. Replace the link with the directory or file it points to (for a linked .git/hooks, remove the link and run git config core.hooksPath <directory>) to use containment.`);
+    }
+    if (!hookDir || fsProbe.exists(hit.path)) gitProtectPaths.push(hit.path);
+    else gitProtectEmptyDirs.push(hit.path);
+  };
+  for (const p of inv.gitProtectPaths ?? []) add(p, false);
+  for (const p of inv.gitHookDirs ?? []) add(p, true);
+  return { gitProtectPaths, gitProtectEmptyDirs };
 }
 
 /**
@@ -455,15 +537,7 @@ export function containInvocation(plan, inv, fsProbe = HOST_FS) {
   const readOnlyPaths = (inv.readOnlyPaths ?? []).filter((p) => path.posix.isAbsolute(p));
   const cwd = normalizeMountPath(inv.cwd);
   if (!writableDirs.some((dir) => isWithin(cwd, dir))) readOnlyPaths.push(cwd);
-  /** @param {string} p */
-  const insideWritable = (p) => writableDirs.some((dir) => isStrictlyInside(p, dir));
-  const gitProtectPaths = (inv.gitProtectPaths ?? []).map(normalizeMountPath).filter(insideWritable);
-  // A hooks directory that does not exist yet gets an empty read-only tmpfs,
-  // like a missing protected configuration directory: git on the host would
-  // run whatever the agent put there.
-  const gitHookDirs = (inv.gitHookDirs ?? []).map(normalizeMountPath).filter(insideWritable);
-  const gitProtectEmptyDirs = gitHookDirs.filter((p) => !fsProbe.exists(p));
-  gitProtectPaths.push(...gitHookDirs.filter((p) => fsProbe.exists(p)));
+  const { gitProtectPaths, gitProtectEmptyDirs } = gitControlMounts(writableDirs, inv, fsProbe);
   const covered = [...plan.protectedMounts.map((m) => m.dest), ...plan.protectedEmptyDirs];
   const installMounts = installMountsFor(programNames, plan, fsProbe)
     .filter((m) => !covered.some((dest) => isWithin(m.dest, dest)));
@@ -498,6 +572,8 @@ export function containInvocation(plan, inv, fsProbe = HOST_FS) {
 export function createSpawnWrapper(plan, writableDirs, { gitProtectPaths = [], gitHookDirs = [], fsProbe = HOST_FS } = {}) {
   if (!plan) return null;
   assertWritableDirs(plan, writableDirs, fsProbe);
+  // Refused here, before anything is spawned, rather than at the first spawn.
+  gitControlMounts(writableDirs.map(normalizeMountPath), { gitProtectPaths, gitHookDirs }, fsProbe);
   return (inv) => containInvocation(plan, { ...inv, writableDirs, gitProtectPaths, gitHookDirs }, fsProbe);
 }
 

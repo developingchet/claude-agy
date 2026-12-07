@@ -9,6 +9,11 @@
  * next write. Only a later write of the same file, or a sync that finds the
  * file already holding the new conversion, clears it. --sync does not trust
  * the recorded hash of a marked record.
+ *
+ * Each backup entry records the SHA-256 of every file it copied. Backup
+ * entries of an unverified manifest are marked the same way and never lose
+ * the mark, so --restore and --uninstall copy a backup only when its hash
+ * comes from a signed, unmarked entry and still matches.
  */
 
 import fs from 'node:fs';
@@ -99,7 +104,7 @@ export function loadManifest(paths) {
       ? parsed.data.modified_permission_rules
       : [],
     appended_lines: Array.isArray(parsed.data.appended_lines) ? parsed.data.appended_lines : [],
-    backups: Array.isArray(parsed.data.backups) ? parsed.data.backups : [],
+    backups: fileRecords(parsed.data.backups),
     // The scope flags of the last apply, which --sync reuses. Older manifests
     // do not have them.
     migration_options: parsed.data.migration_options && typeof parsed.data.migration_options === 'object'
@@ -153,6 +158,23 @@ export function manifestTrustProblem(manifest, manifestPath) {
   return unverified > 0
     ? `${unverified} file record(s) in ${manifestPath} come from a manifest that could not be verified`
     : null;
+}
+
+const SHA256_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * The SHA-256 a signed manifest vouches for one backed-up file, or null when
+ * the manifest did not verify, the backup entry is marked unverified, or the
+ * entry records no hash (backups taken before hashes were recorded).
+ * @param {Record<string, any>} manifest  a manifest returned by loadManifest
+ * @param {Record<string, any>} snapshot  one of manifest.backups
+ * @param {Record<string, any>} file  one of snapshot.files
+ * @returns {string | null}
+ */
+export function signedBackupHash(manifest, snapshot, file) {
+  if (manifestIntegrity(manifest).status !== 'verified') return null;
+  if (!snapshot || snapshot.unverified === true || !file) return null;
+  return SHA256_RE.test(String(file.sha256 || '')) ? file.sha256 : null;
 }
 
 /**
@@ -239,7 +261,10 @@ export function createBackupSnapshot(backupsRoot, targetPaths, roots = []) {
       try { originalMode = fs.statSync(original).mode & 0o777; } catch {}
       try { fs.chmodSync(backupFile, 0o600); } catch {}
     }
-    backedUpFiles.push({ original, backup: backupFile, mode: originalMode });
+    // The hash of what the backup holds, which the signed manifest keeps so a
+    // backup changed later is never restored.
+    const backupHash = sha256Hex(fs.readFileSync(backupFile));
+    backedUpFiles.push({ original, backup: backupFile, mode: originalMode, sha256: backupHash });
   }
 
   atomicWriteFileSync(

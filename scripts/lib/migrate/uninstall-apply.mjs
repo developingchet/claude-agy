@@ -162,8 +162,12 @@ export function applyUninstallPlan(options = {}) {
       throw new Error(`Refusing to restore ${entry.path}: it changed after the plan was built`);
     }
     const backupReal = resolveContainedRealpath(canonicalAbsolutePath(paths.backupsRoot), entry.backup_path);
-    if (!backupReal || sha256Hex(fs.readFileSync(backupReal)) !== entry.backup_sha256) {
+    const backupHash = backupReal ? sha256Hex(fs.readFileSync(backupReal)) : null;
+    if (!backupReal || backupHash !== entry.backup_sha256) {
       throw new Error(`Refusing to restore ${entry.path}: its backup changed after the plan was built`);
+    }
+    if (!entry.backup_expected_sha256 || backupHash !== entry.backup_expected_sha256) {
+      throw new Error(`Refusing to restore ${entry.path}: its backup does not match the hash the signed manifest recorded`);
     }
     atomicWriteFileSync(
       entry.path,

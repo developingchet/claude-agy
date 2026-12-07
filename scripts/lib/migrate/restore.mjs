@@ -31,6 +31,7 @@ import { findBackupRecord, listBackupRecords } from './status.mjs';
  * @property {string | null} owning_root
  * @property {string | null} current_sha256
  * @property {string | null} backup_sha256
+ * @property {string | null} expected_sha256  the hash the signed manifest recorded for the backup
  * @property {number | null} mode
  * @property {'restore' | 'skip'} action
  * @property {string | null} reason
@@ -76,6 +77,15 @@ import { findBackupRecord, listBackupRecords } from './status.mjs';
 /**
  * @typedef {RestorePlan & { applied_changes: Array<{ type: string, target: string, from: string }>, backup_of_restore: string | null }} RestoreApplied
  */
+
+/**
+ * Why a backup record carries no hash the signed manifest vouches for.
+ * @param {Record<string, any>} record  a record from listBackupRecords
+ */
+function unverifiedBackupWhy(record) {
+  if (record.source === 'index') return 'it is listed only in its own backup-index.json, not in the signed manifest';
+  return 'the manifest that lists it could not be verified, or it was taken before backups recorded a hash';
+}
 
 /**
  * @param {Record<string, any>} [options]  parsed CLI options
@@ -153,6 +163,8 @@ export function buildRestorePlan(options = {}) {
     // Backup indexes and recorded roots live in the writable AGY profile, so
     // the original must also be a fixed migration destination.
     const destinationRefusal = unsafeDestinationReason(original, paths);
+    const backupHash = backupContained ? sha256Hex(fs.readFileSync(backupPath)) : null;
+    const expectedHash = typeof file.signed_sha256 === 'string' ? file.signed_sha256 : null;
     /** @type {string | null} */
     let reason = null;
     if (!backupContained) {
@@ -161,6 +173,10 @@ export function buildRestorePlan(options = {}) {
       reason = `original path is not a migration destination: ${destinationRefusal}`;
     } else if (!owningRoot || !realOriginal) {
       reason = 'original path is outside the roots recorded for this backup';
+    } else if (!expectedHash) {
+      reason = `the backup is unverified (${unverifiedBackupWhy(record)}); check ${backupPath} and copy it to ${original} by hand if it is the content you want`;
+    } else if (backupHash !== expectedHash) {
+      reason = `the backup no longer matches the hash recorded when it was taken (recorded ${expectedHash.slice(0, 12)}, now ${String(backupHash).slice(0, 12)})`;
     }
     restoreFiles.push({
       path: original,
@@ -168,7 +184,8 @@ export function buildRestorePlan(options = {}) {
       backup_path: backupPath || path.resolve(file.backup),
       owning_root: owningRoot,
       current_sha256: currentHash,
-      backup_sha256: backupContained ? sha256Hex(fs.readFileSync(backupPath)) : null,
+      backup_sha256: backupHash,
+      expected_sha256: expectedHash,
       mode: restoreMode,
       action: reason ? 'skip' : 'restore',
       reason,
@@ -187,6 +204,7 @@ export function buildRestorePlan(options = {}) {
       owning_root: f.owning_root,
       current_sha256: f.current_sha256,
       backup_sha256: f.backup_sha256,
+      expected_sha256: f.expected_sha256,
       mode: f.mode,
       action: f.action,
     })),
@@ -209,13 +227,20 @@ export function buildRestorePlan(options = {}) {
     })),
     restorable_count: restorable.length,
     manifest_integrity: integrity,
-    compatibility_warnings: trustProblem
-      ? [{
-        category: 'manifest_integrity',
-        target: paths.manifestPath,
-        message: `${trustProblem}, so the backup records it lists may not be the ones migration wrote. Restore still writes only migration destinations inside the roots recorded with the backup; check every restore_file in this dry-run.`,
-      }]
-      : [],
+    compatibility_warnings: [
+      ...(trustProblem
+        ? [{
+          category: 'manifest_integrity',
+          target: paths.manifestPath,
+          message: `${trustProblem}, so the backups it lists cannot be verified and are not restored.`,
+        }]
+        : []),
+      ...restoreFiles.filter((f) => f.action === 'skip' && f.backup_sha256 !== null && f.expected_sha256 !== f.backup_sha256).map((f) => ({
+        category: 'backup_unverified',
+        target: f.path,
+        message: `Not restored: ${f.reason}.`,
+      })),
+    ],
     manifest_path: paths.manifestPath,
   };
 }
@@ -293,8 +318,12 @@ export function applyRestorePlan(options = {}) {
       if (!isRegularFile(backupPath)) {
         throw new Error(`Refusing to restore ${file.path}: backup file is missing`);
       }
-      if (sha256Hex(fs.readFileSync(backupPath)) !== file.backup_sha256) {
+      const backupHash = sha256Hex(fs.readFileSync(backupPath));
+      if (backupHash !== file.backup_sha256) {
         throw new Error(`Refusing to restore ${file.path}: backup file changed since the plan was built`);
+      }
+      if (!file.expected_sha256 || backupHash !== file.expected_sha256) {
+        throw new Error(`Refusing to restore ${file.path}: backup does not match the hash the signed manifest recorded`);
       }
       const currentHash = isRegularFile(realTarget) ? sha256Hex(fs.readFileSync(realTarget)) : null;
       if (currentHash !== file.current_sha256) {

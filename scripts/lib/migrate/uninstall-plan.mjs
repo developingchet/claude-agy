@@ -15,7 +15,7 @@ import {
 } from './fs-utils.mjs';
 import { isRepositoryRoot, linkBelowRoot, unsafeDestinationReason } from './destination-guard.mjs';
 import { isHookConfigPath } from './hooks.mjs';
-import { countUnverifiedRecords, loadManifest, manifestIntegrity, manifestTrustProblem } from './manifest.mjs';
+import { countUnverifiedRecords, loadManifest, manifestIntegrity, manifestTrustProblem, signedBackupHash } from './manifest.mjs';
 import {
   canonicalAbsolutePath,
   isDangerousRecordPath,
@@ -57,17 +57,29 @@ function isCleanupDir(dir, paths) {
   return Boolean(root) && !linkBelowRoot(/** @type {string} */ (root), abs);
 }
 
+// The earliest recorded backup of a file, with the hash the signed manifest
+// vouches for (null when it vouches for none).
 function findRecordedBackup(manifest, target, paths) {
-  const entry = manifest.backups
-    .flatMap((snapshot) => (Array.isArray(snapshot?.files) ? snapshot.files : []))
-    .find((candidate) => candidate && typeof candidate.original === 'string' && sameFile(candidate.original, target));
-  if (!entry || typeof entry.backup !== 'string') return { entry: null, path: null, sha256: null, mode: null };
+  const none = { entry: null, path: null, sha256: null, mode: null, expected: null };
+  /** @type {{ snapshot: any, file: any } | null} */
+  let found = null;
+  for (const snapshot of manifest.backups) {
+    const files = snapshot && Array.isArray(snapshot.files) ? snapshot.files : [];
+    const file = files.find((candidate) => candidate && typeof candidate.original === 'string' && sameFile(candidate.original, target));
+    if (file) {
+      found = { snapshot, file };
+      break;
+    }
+  }
+  if (!found || typeof found.file.backup !== 'string') return none;
+  const entry = found.file;
+  const expected = signedBackupHash(manifest, found.snapshot, entry);
   // A backup must really lie inside the backup directory; a record cannot
   // point uninstall at an arbitrary file to copy from.
   const real = resolveContainedRealpath(canonicalAbsolutePath(paths.backupsRoot), path.resolve(entry.backup));
-  if (!real || !isRegularFile(real)) return { entry, path: null, sha256: null, mode: null };
+  if (!real || !isRegularFile(real)) return { ...none, entry, expected };
   const mode = Number.isInteger(entry.mode) ? entry.mode & 0o777 : null;
-  return { entry, path: real, sha256: sha256Hex(fs.readFileSync(real)), mode };
+  return { entry, path: real, sha256: sha256Hex(fs.readFileSync(real)), mode, expected };
 }
 
 export function buildUninstallPlan(options = {}) {
@@ -445,7 +457,7 @@ export function buildUninstallPlan(options = {}) {
     const resolved = path.resolve(rec.path);
     const refusal = recordRefusal(rec.path, paths);
     const currentHash = !refusal && isRegularFile(resolved) ? sha256Hex(fs.readFileSync(resolved)) : null;
-    const backup = refusal ? { path: null, sha256: null, mode: null } : findRecordedBackup(manifest, resolved, paths);
+    const backup = refusal ? { path: null, sha256: null, mode: null, expected: null } : findRecordedBackup(manifest, resolved, paths);
     const hashValid = SHA256_RE.test(String(rec.sha256 || ''));
     /** @type {string | null} */
     let reason = null;
@@ -458,12 +470,15 @@ export function buildUninstallPlan(options = {}) {
     else if (currentHash !== rec.sha256) reason = 'edited after migration; restore manually';
     else if (isHookConfigPath(resolved)) reason = 'hooks stay disabled; re-enable manually';
     else if (!backup.path) reason = 'no migration backup found inside the backup directory; restore manually';
+    else if (!backup.expected) reason = `its backup is unverified (the signed manifest records no hash for it); check ${backup.path} and restore it by hand`;
+    else if (backup.sha256 !== backup.expected) reason = `its backup ${backup.path} no longer matches the hash recorded when it was taken; restore manually`;
     restoreFiles.push({
       path: resolved,
       sha256: currentHash,
       backup_path: backup.path,
       backup_sha256: backup.sha256,
       backup_mode: backup.mode,
+      backup_expected_sha256: backup.expected,
       action: reason ? 'manual' : 'restore',
       reason,
       // Records of files that are gone are dropped; the rest stay so a later
