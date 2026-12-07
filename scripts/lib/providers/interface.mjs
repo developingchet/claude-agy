@@ -124,6 +124,7 @@
  * @property {RegExp | null} [loginPromptGuard] Output that means the CLI started an interactive sign-in; the run is stopped and reported as AUTH_REQUIRED.
  * @property {((rawText: string) => string[]) | null} parseModels
  * @property {readonly string[] | null} modelsArgs
+ * @property {{ accountChecked: boolean, note: string } | null} [modelsCatalog] What the model listing is: whether it reflects the signed-in account, and a note `models --provider` reports with it.
  */
 
 const REQUIRED_KEYS = [

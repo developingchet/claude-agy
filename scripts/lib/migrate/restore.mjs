@@ -14,7 +14,7 @@ import {
   sha256Hex,
 } from './fs-utils.mjs';
 import { assertSafeDestination, unsafeDestinationReason } from './destination-guard.mjs';
-import { createBackupSnapshot, loadManifest, saveManifest } from './manifest.mjs';
+import { createBackupSnapshot, loadManifest, manifestIntegrity, manifestTrustProblem, saveManifest } from './manifest.mjs';
 import {
   canonicalAbsolutePath,
   resolveContainedDestination,
@@ -46,7 +46,8 @@ import { findBackupRecord, listBackupRecords } from './status.mjs';
  * @property {{ restore_files: RestoreFile[] }} operations
  * @property {Array<{ type: string, target: string, detail: string }>} planned_changes
  * @property {number} restorable_count
- * @property {string[]} compatibility_warnings
+ * @property {'verified' | 'unverified' | 'absent'} manifest_integrity
+ * @property {Array<{ category: string, target: string, message: string }>} compatibility_warnings
  * @property {string} manifest_path
  */
 
@@ -83,6 +84,9 @@ import { findBackupRecord, listBackupRecords } from './status.mjs';
 export function buildRestorePlan(options = {}) {
   const paths = resolveRuntimePaths(options);
   const records = listBackupRecords(paths);
+  const manifest = loadManifest(paths);
+  const integrity = manifestIntegrity(manifest).status;
+  const trustProblem = manifestTrustProblem(manifest, paths.manifestPath);
   const { record, matches } = findBackupRecord(records, options.restore);
   if (!record) {
     const detail = matches.length > 1
@@ -174,6 +178,7 @@ export function buildRestorePlan(options = {}) {
 
   const planId = computePlanId({
     mode: 'restore',
+    manifest_integrity: integrity,
     backup_id: record.id,
     files: restoreFiles.map((f) => ({
       path: f.path,
@@ -203,7 +208,14 @@ export function buildRestorePlan(options = {}) {
         : `Skipped: ${f.reason}`,
     })),
     restorable_count: restorable.length,
-    compatibility_warnings: [],
+    manifest_integrity: integrity,
+    compatibility_warnings: trustProblem
+      ? [{
+        category: 'manifest_integrity',
+        target: paths.manifestPath,
+        message: `${trustProblem}, so the backup records it lists may not be the ones migration wrote. Restore still writes only migration destinations inside the roots recorded with the backup; check every restore_file in this dry-run.`,
+      }]
+      : [],
     manifest_path: paths.manifestPath,
   };
 }
@@ -244,7 +256,7 @@ export function applyRestorePlan(options = {}) {
   }
 
   const paths = plan.paths;
-  const manifest = loadManifest(paths.manifestPath);
+  const manifest = loadManifest(paths);
   const safety = createBackupSnapshot(
     paths.backupsRoot,
     restorable.map((f) => f.path),

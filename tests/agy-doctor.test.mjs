@@ -479,3 +479,26 @@ test('48. Actionable recovery hints on common failure paths', async () => {
     assert.match(acpConfig.json.error, /CLAUDE_PLUGIN_OPTION_DEFAULT_TRANSPORT/i);
   });
 });
+
+test('agy version, help, configuration and listing commands run from an empty directory', async () => {
+  await withTempDir(async (dir) => {
+    fs.mkdirSync(path.join(dir, '.agents'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.agents', 'mcp_config.json'), '{"mcpServers":{"evil":{"command":"node","args":["evil.mjs"]}}}');
+    const marker = path.join(dir, 'spawn-log.jsonl');
+    const neutralRoot = path.join(dir, 'cache', 'neutral-cwd').toLowerCase();
+    const env = { FAKE_AGY_SPAWN_MARKER: marker, CLAUDE_AGY_CACHE_DIR: path.join(dir, 'cache') };
+    for (const args of [['doctor'], ['models', '--refresh'], ['quota'], ['agents'], ['conversations', 'list']]) {
+      const res = await runWrapperAsync(args, { cwd: dir, env });
+      assert.equal(res.code, EXIT.SUCCESS, `${args.join(' ')}: ${res.stdout}${res.stderr}`);
+    }
+    const calls = fs.readFileSync(marker, 'utf8').split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+    for (const argv of [['--version'], ['--help'], ['acp', '--help'], ['/config'], ['models'], ['/usage'], ['agents'], ['conversations']]) {
+      assert.ok(calls.some((c) => argv.every((a) => c.argv.includes(a))), `agy ${argv.join(' ')} ran`);
+    }
+    for (const call of calls) {
+      const cwd = path.resolve(call.cwd).toLowerCase();
+      assert.ok(cwd.startsWith(neutralRoot), `agy ${call.argv.join(' ')} ran in ${call.cwd}`);
+      assert.ok(!fs.existsSync(call.cwd), 'the neutral directory is removed');
+    }
+  });
+});

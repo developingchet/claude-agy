@@ -159,6 +159,8 @@ const OWNER_ORIGINS = new Set(['composer', 'bridge', 'sdk']);
 
 // AGY's bypass flags and those of the other provider CLIs. The wrapper sets
 // every safety flag itself; none of these is forwarded from a slash command.
+// The Mod cannot import scripts/lib/providers/forbidden-flags.mjs, so this
+// mirrors every long flag listed there.
 const FORBIDDEN_ARG_FLAGS = new Set([
   '--dangerously-skip-permissions',
   '--yolo',
@@ -182,6 +184,16 @@ const FORBIDDEN_ARG_FLAGS = new Set([
   '--available-tools',
   '--autopilot',
   '--auto',
+  '--enable', '--disable', '--ignore-rules', '--oss', '--local-provider',
+  '--remote', '--remote-auth-token-env', '--approve-for-me', '--dangerously-bypass-hook-trust',
+  '--trust', '--worktree', '--cyber-access-program',
+  '--allowed-mcp-server-names', '--extensions', '--raw-output', '--accept-raw-output-risk',
+  '--include-directories',
+  '--excluded-tools', '--assisted-approval', '--experimental', '--allow-all-mcp-server-instructions',
+  '--enable-all-github-mcp-tools', '--add-github-mcp-toolset', '--add-github-mcp-tool',
+  '--additional-mcp-config', '--enable-mcp-server', '--mcp-github-auth', '--plugin-dir',
+  '--connect', '--share', '--share-gist',
+  '--server',
 ]);
 
 function joinPath(base, rel) {

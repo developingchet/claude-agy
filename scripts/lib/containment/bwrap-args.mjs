@@ -18,8 +18,10 @@
 //   7. read-only overlays last, so nothing mounted before can make them
 //      writable: the protected configuration inside the state directories
 //      (an empty read-only tmpfs where a directory does not exist yet), the
+//      CLI's installation where it lies inside a state directory, the
 //      configuration directories again, and the repository's git
-//      configuration, hooks and attributes.
+//      configuration, attributes and hooks directories (an empty read-only
+//      tmpfs where a hooks directory does not exist yet).
 // Paths keep their host names inside the sandbox, so the paths a CLI reports
 // (tool calls, changed files, the ACP session cwd) need no translation.
 
@@ -54,7 +56,9 @@ export const BWRAP_NAMESPACE_FLAGS = Object.freeze(['--unshare-all', '--share-ne
  * @property {string[]} writableDirs     Workspace and --add-dir directories, read-write.
  * @property {Mount[]} protectedMounts   Existing protected configuration, read-only over everything.
  * @property {string[]} protectedEmptyDirs  Missing protected directories, covered by an empty read-only tmpfs.
+ * @property {Mount[]} [installMounts]  The CLI's installation inside a state directory, read-only.
  * @property {string[]} gitProtectPaths  Repository git configuration, read-only when present.
+ * @property {string[]} [gitProtectEmptyDirs]  Missing hooks directories, covered by an empty read-only tmpfs.
  * @property {string} cwd                Working directory inside the sandbox.
  */
 
@@ -88,6 +92,18 @@ function uniqueMounts(mounts) {
 }
 
 /**
+ * An empty read-only tmpfs over a directory that does not exist yet, so
+ * nothing can be created there. bubblewrap creates the empty mount point on
+ * the host.
+ *
+ * @param {string[]} args
+ * @param {string} dir
+ */
+function emptyReadOnlyDir(args, dir) {
+  args.push('--perms', '0555', '--tmpfs', dir, '--remount-ro', dir);
+}
+
+/**
  * @param {BwrapLayout} layout
  * @param {string[]} program  Command and arguments to run inside.
  * @returns {string[]}
@@ -101,9 +117,11 @@ export function buildBwrapArgs(layout, program) {
   for (const p of unique([...layout.runtimePaths, ...layout.readOnlyPaths])) args.push('--ro-bind', p, p);
   for (const dir of unique(layout.writableDirs)) args.push('--bind', dir, dir);
   for (const m of uniqueMounts(layout.protectedMounts)) args.push('--ro-bind-try', m.source, m.dest);
-  for (const dir of unique(layout.protectedEmptyDirs)) args.push('--perms', '0555', '--tmpfs', dir, '--remount-ro', dir);
+  for (const dir of unique(layout.protectedEmptyDirs)) emptyReadOnlyDir(args, dir);
+  for (const m of uniqueMounts(layout.installMounts ?? [])) args.push('--ro-bind', m.source, m.dest);
   for (const m of uniqueMounts(layout.configMounts)) args.push('--ro-bind-try', m.source, m.dest);
   for (const p of unique(layout.gitProtectPaths)) args.push('--ro-bind-try', p, p);
+  for (const dir of unique(layout.gitProtectEmptyDirs ?? [])) emptyReadOnlyDir(args, dir);
   args.push('--chdir', layout.cwd, '--', ...program);
   return args;
 }

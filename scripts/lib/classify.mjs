@@ -1,4 +1,5 @@
 import { DOCTOR_HINT, EXIT, QUOTA_HINT } from './cli.mjs';
+import { dynamicLoaderError } from './providers/common.mjs';
 import { validateJsonSchema } from './schema-validate.mjs';
 import { AUTH_RE, AUTH_URL_RE } from './util.mjs';
 
@@ -37,6 +38,11 @@ export function classifyOutcome(ctx) {
   const failedOrIncomplete = childExitCode !== 0 || !hasOutput || result?.status !== 'SUCCESS';
 
   if (canceled) return { status: 'CANCELED', exitCode: EXIT.CANCELED, error: 'Delegation canceled by signal' };
+  // agy never started: the loader could not find its libraries.
+  const loaderError = failedOrIncomplete && !hasOutput && toolActionsSeen === 0
+    ? dynamicLoaderError('agy', stderrText, 'Runs under --contain bwrap start agy with an allowlisted environment that has no LD_* or DYLD_* variables')
+    : null;
+  if (loaderError) return { status: 'AGY_MISSING', exitCode: EXIT.AGY_MISSING, error: loaderError };
   if (quotaLikeResponse) {
     return {
       status: 'QUOTA_EXHAUSTED',

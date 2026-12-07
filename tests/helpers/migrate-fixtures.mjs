@@ -2,6 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -76,6 +77,37 @@ export function runMigrateCli(args, extraEnv = null) {
     stderr: res.stderr || '',
     json,
   };
+}
+
+// The manifest key a migration run with --home <homeDir> creates.
+export function manifestKeyFile(homeDir) {
+  return process.platform === 'win32'
+    ? path.join(homeDir, 'AppData', 'Local', 'claude-agy', 'migrate', 'manifest.key')
+    : path.join(homeDir, '.local', 'state', 'claude-agy', 'migrate', 'manifest.key');
+}
+
+function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.keys(value).sort()
+      .filter((key) => value[key] !== undefined)
+      .map((key) => [key, canonical(value[key])]));
+  }
+  return value;
+}
+
+// HMAC-SHA256 of a parsed manifest without its integrity field, computed
+// independently of the migration code.
+export function manifestMac(homeDir, manifest) {
+  const key = Buffer.from(fs.readFileSync(manifestKeyFile(homeDir), 'utf8').trim(), 'hex');
+  const { integrity: _unused, ...body } = manifest;
+  return crypto.createHmac('sha256', key).update(JSON.stringify(canonical(body)), 'utf8').digest('hex');
+}
+
+// Write a manifest signed with the home's manifest key, as an apply would.
+export function writeSignedManifest(filePath, homeDir, manifest) {
+  const { integrity: _unused, ...body } = manifest;
+  writeJson(filePath, { ...body, integrity: { algorithm: 'hmac-sha256', mac: manifestMac(homeDir, body) } });
 }
 
 /**

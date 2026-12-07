@@ -12,6 +12,7 @@ import { EXIT, emitJson, fail } from '../cli.mjs';
 import { buildContextBundle, writeBundleFiles } from '../context/bundle.mjs';
 import { CONTEXT_MCP_ENV, encodeContextMcpEnv } from '../context/mcp-launch.mjs';
 import { assertNotPrivateFile } from '../context/workspace-fs.mjs';
+import { captureRunRepoGuard, gitHookDirs, gitProtectPaths } from '../containment/git-guard.mjs';
 import { containmentPlatform, createSpawnWrapper, prepareContainment } from '../containment/index.mjs';
 import { buildCleanEnv, validateDirectoryPath, validateFilePath } from '../host-env.mjs';
 import { loadPluginUserConfig } from '../plugin-config.mjs';
@@ -143,7 +144,9 @@ function retryPrompt(nonce, results) {
  * contained, through `--contain bwrap` after "--" or the plugin
  * configuration. Prepared before the first run, so a host that cannot
  * contain the commands refuses the task (exit 17) instead of running
- * agent-written code uncontained.
+ * agent-written code uncontained. The repository's git configuration,
+ * attributes and hooks directories, recorded before the first run, are
+ * read-only to the commands, as they are to a contained run.
  * @param {string} cwd
  * @param {{contain: string|null}} seen
  * @param {NodeJS.ProcessEnv} env
@@ -161,7 +164,8 @@ export function verifyContainment(cwd, seen, env) {
     homeDir: typeof cleanEnv.HOME === 'string' && cleanEnv.HOME.trim() ? cleanEnv.HOME.trim() : os.homedir(),
     platform: containmentPlatform(env),
   });
-  return createSpawnWrapper(plan, [cwd]);
+  const { guard } = captureRunRepoGuard(cwd);
+  return createSpawnWrapper(plan, [cwd], guard ? { gitProtectPaths: gitProtectPaths(guard), gitHookDirs: gitHookDirs(guard) } : {});
 }
 
 /**

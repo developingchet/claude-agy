@@ -1,7 +1,7 @@
 import { DOCTOR_HINT, EXIT } from '../cli.mjs';
 import { validateJsonSchema } from '../schema-validate.mjs';
 import { AUTH_URL_RE } from '../util.mjs';
-import { COMMON_AUTH_RE, COMMON_MODEL_RE, COMMON_QUOTA_RE } from './common.mjs';
+import { ACCOUNT_MODEL_RE, COMMON_AUTH_RE, COMMON_MODEL_RE, COMMON_QUOTA_RE, dynamicLoaderError } from './common.mjs';
 
 /**
  * @typedef {object} ProviderOutcome
@@ -82,6 +82,12 @@ export function classifyProviderOutcome(adapter, run, { parsedSchema = null, rea
     return { status: 'AGY_FAILED', exitCode: EXIT.AGY_FAILED, error: `${name} output exceeded the stdout cap; run aborted` };
   }
 
+  // A CLI the loader could not start printed nothing but the loader's error.
+  const loaderError = !succeeded && !hasOutput && run.toolActionsSeen === 0
+    ? dynamicLoaderError(name, `${run.stderr || ''}\n${run.nonJsonStdout || ''}`)
+    : null;
+  if (loaderError) return { status: 'AGY_MISSING', exitCode: EXIT.AGY_MISSING, error: loaderError };
+
   if (run.loginPrompt) {
     return {
       status: 'AUTH_REQUIRED',
@@ -114,7 +120,10 @@ export function classifyProviderOutcome(adapter, run, { parsedSchema = null, rea
       return { status: 'QUOTA_EXHAUSTED', exitCode: EXIT.QUOTA_EXHAUSTED, error: `${name} quota or rate limit reached${detail ? `: ${detail}` : ''}. Hint: Switch models or wait for the reset.` };
     }
     if (kind === 'model') {
-      return { status: 'MODEL_UNAVAILABLE', exitCode: EXIT.MODEL_UNAVAILABLE, error: `${name} rejected the requested model${detail ? `: ${detail}` : ''}` };
+      const hint = ACCOUNT_MODEL_RE.test(diagText)
+        ? ` Hint: The signed-in ${name} account cannot use this model. Pick another with --model; \`models --provider ${adapter.id}\` lists the CLI's catalog, which is not checked against the account.`
+        : '';
+      return { status: 'MODEL_UNAVAILABLE', exitCode: EXIT.MODEL_UNAVAILABLE, error: `${name} rejected the requested model${detail ? `: ${detail}` : ''}${hint}` };
     }
     if (kind === 'usage') {
       return { status: 'CLI_FLAG_ERROR', exitCode: EXIT.CLI_FLAG_ERROR, error: `${name} rejected the generated arguments${detail ? `: ${detail}` : ''}. Hint: ${DOCTOR_HINT}` };

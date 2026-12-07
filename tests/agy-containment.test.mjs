@@ -8,16 +8,18 @@ import test from 'node:test';
 import { CliError, EXIT } from '../scripts/lib/cli.mjs';
 import { killNeedsStartTime } from '../scripts/lib/cmd-kill.mjs';
 import { BWRAP_NAMESPACE_FLAGS, buildBwrapArgs, normalizeMountPath } from '../scripts/lib/containment/bwrap-args.mjs';
-import { captureRunRepoGuard, changedGitControls, gitProtectPaths, hardenedGitRunner } from '../scripts/lib/containment/git-guard.mjs';
+import { captureRunRepoGuard, changedGitControls, gitHookDirs, gitProtectPaths, hardenedGitRunner } from '../scripts/lib/containment/git-guard.mjs';
 import {
   HOST_FS,
   assertWritableDirs,
   containInvocation,
   containedEnv,
   containmentProvenance,
+  createSpawnWrapper,
   createdProtectedFiles,
   prepareContainment,
 } from '../scripts/lib/containment/index.mjs';
+import { QUARANTINE_MARKER, quarantineCreatedConfig } from '../scripts/lib/containment/quarantine.mjs';
 import { probeBwrap, resolveBwrapBinary } from '../scripts/lib/containment/resolve.mjs';
 import { cliStateLayout, otherCliStatePaths } from '../scripts/lib/containment/state-dirs.mjs';
 import { snapshotGitWorkspace } from '../scripts/lib/git-snapshot.mjs';
@@ -292,6 +294,166 @@ test('missing protected directories get an empty read-only tmpfs and created pro
     ['/home/dev/.gemini/trustedFolders.json'],
   );
   assert.deepEqual(createdProtectedFiles(null), []);
+  const moved = { path: '/home/dev/.gemini/GEMINI.md', moved_to: `/home/dev/.gemini/GEMINI.md${QUARANTINE_MARKER}20261207T101530Z-a1b2c3` };
+  assert.deepEqual(containmentProvenance(plan, { quarantinedConfigFiles: [moved] }).quarantined_config_files, [moved]);
+  assert.equal(containmentProvenance(plan).quarantined_config_files, undefined);
+});
+
+test('a missing protected file below a directory that links elsewhere is refused, since it could not be moved aside in place', () => {
+  const fsProbe = fakeFs([], { '/home/dev/.gemini/antigravity-cli': '/home/dev/dotfiles/agy' }, ['/home/dev', '/home/dev/.gemini']);
+  assert.throws(
+    () => prepare('agy', {}, fsProbe),
+    (err) => isContainmentRefusal(err) && /antigravity-cli\/settings\.json resolves to \/home\/dev\/dotfiles\/agy\/settings\.json through a link/.test(err.message),
+  );
+});
+
+function quarantineFs(entries) {
+  const state = new Map(Object.entries(entries));
+  const calls = [];
+  return {
+    state,
+    calls,
+    fsApi: {
+      kind: (p) => state.get(p) ?? null,
+      rename: (from, to) => {
+        calls.push(['rename', from, to]);
+        if (!state.has(from)) throw Object.assign(new Error('gone'), { code: 'ENOENT' });
+        if (from.endsWith('busy.json')) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+        state.set(to, state.get(from));
+        for (const key of [...state.keys()]) if (key === from || key.startsWith(`${from}/`)) state.delete(key);
+      },
+      chmod: (p, mode) => calls.push(['chmod', p, mode]),
+    },
+  };
+}
+
+const QPLAN = {
+  stateMounts: [{ source: '/data/dev/.gemini', dest: '/home/dev/.gemini' }],
+  watchedFiles: [
+    '/home/dev/.gemini/settings.json',
+    '/home/dev/.gemini/GEMINI.md',
+    '/home/dev/.gemini/antigravity-cli/settings.json',
+    '/home/dev/.gemini/antigravity-cli/mcp_config.json',
+    '/home/dev/.gemini/.env',
+  ],
+};
+const QOPTS = { now: new Date('2026-12-07T10:15:30.123Z'), randomHex: () => 'a1b2c3' };
+
+test('a protected file the contained run created is renamed aside, owner-only and unread', () => {
+  const { fsApi, calls, state } = quarantineFs({
+    '/home/dev/.gemini/settings.json': 'file',
+    '/home/dev/.gemini/antigravity-cli': 'dir',
+    '/home/dev/.gemini/antigravity-cli/mcp_config.json': 'file',
+  });
+  const res = quarantineCreatedConfig(QPLAN, { fsApi, ...QOPTS });
+  const suffix = `${QUARANTINE_MARKER}20261207T101530Z-a1b2c3`;
+  assert.deepEqual(res, {
+    quarantined: [
+      { path: '/home/dev/.gemini/settings.json', moved_to: `/home/dev/.gemini/settings.json${suffix}` },
+      { path: '/home/dev/.gemini/antigravity-cli/mcp_config.json', moved_to: `/home/dev/.gemini/antigravity-cli/mcp_config.json${suffix}` },
+    ],
+    failed: [],
+  });
+  assert.equal(state.has('/home/dev/.gemini/settings.json'), false, 'nothing is left where the CLI loads it');
+  assert.deepEqual(calls.filter((c) => c[0] === 'chmod'), [
+    ['chmod', `/home/dev/.gemini/settings.json${suffix}`, 0o600],
+    ['chmod', `/home/dev/.gemini/antigravity-cli/mcp_config.json${suffix}`, 0o600],
+  ]);
+  assert.deepEqual(quarantineCreatedConfig(null), { quarantined: [], failed: [] });
+});
+
+test('a directory the run turned into a link is moved aside instead of the file it leads to', () => {
+  const { fsApi, calls } = quarantineFs({
+    '/home/dev/.gemini/antigravity-cli': 'link',
+    '/home/dev/.gemini/antigravity-cli/settings.json': 'file',
+    '/home/dev/.gemini/antigravity-cli/mcp_config.json': 'file',
+  });
+  const res = quarantineCreatedConfig(QPLAN, { fsApi, ...QOPTS });
+  assert.deepEqual(res.quarantined.map((q) => q.path), ['/home/dev/.gemini/antigravity-cli'], 'the link is moved once');
+  assert.deepEqual(calls.filter((c) => c[0] === 'chmod'), [], 'a moved link keeps its mode, so chmod never follows it');
+});
+
+test('a created file already moved by a concurrent run is skipped, one that cannot be moved is reported in place', () => {
+  const { fsApi } = quarantineFs({ '/home/dev/.gemini/.env': 'file', '/home/dev/.gemini/GEMINI.md': 'link' });
+  fsApi.rename = (from) => {
+    throw Object.assign(new Error('x'), { code: from.endsWith('.env') ? 'ENOENT' : 'EACCES' });
+  };
+  assert.deepEqual(quarantineCreatedConfig(QPLAN, { fsApi, ...QOPTS }), {
+    quarantined: [],
+    failed: [{ path: '/home/dev/.gemini/GEMINI.md', error: 'EACCES' }],
+  });
+});
+
+test('the quarantine name never replaces an existing entry', () => {
+  const taken = `/home/dev/.gemini/settings.json${QUARANTINE_MARKER}20261207T101530Z-000000`;
+  const { fsApi } = quarantineFs({ '/home/dev/.gemini/settings.json': 'file', [taken]: 'file' });
+  const names = ['000000', 'ffffff'];
+  const res = quarantineCreatedConfig(QPLAN, { fsApi, now: QOPTS.now, randomHex: () => names.shift() });
+  assert.equal(res.quarantined[0].moved_to, `/home/dev/.gemini/settings.json${QUARANTINE_MARKER}20261207T101530Z-ffffff`);
+});
+
+test('a created protected file on disk is renamed with its content untouched', () => {
+  withTempDirSync((dir) => {
+    const state = path.join(dir, 'state').replace(/\\/g, '/');
+    fs.mkdirSync(state);
+    const file = `${state}/config.toml`;
+    fs.writeFileSync(file, 'model = "x"\n', { mode: 0o644 });
+    const res = quarantineCreatedConfig({ stateMounts: [{ source: state, dest: state }], watchedFiles: [file, `${state}/hooks.json`] });
+    assert.equal(res.failed.length, 0);
+    assert.equal(res.quarantined.length, 1);
+    assert.equal(fs.existsSync(file), false);
+    const moved = res.quarantined[0].moved_to;
+    assert.ok(path.basename(moved).startsWith(`config.toml${QUARANTINE_MARKER}`), moved);
+    assert.equal(fs.readFileSync(moved, 'utf8'), 'model = "x"\n');
+    if (process.platform !== 'win32') assert.equal(fs.statSync(moved).mode & 0o777, 0o600);
+  });
+});
+
+test('a hooks directory inside the workspace is read-only, and one that does not exist gets an empty read-only tmpfs', () => {
+  const fsProbe = fakeFs(['/usr/bin/agy'], {}, ['/home/dev/src/app/.githooks']);
+  const res = containInvocation(PLAN, {
+    command: '/usr/bin/agy', prefixArgs: [], args: [], cwd: '/home/dev/src/app', writableDirs: ['/home/dev/src/app'],
+    gitProtectPaths: ['/home/dev/src/app/.git/config'],
+    gitHookDirs: ['/home/dev/src/app/.git/hooks', '/home/dev/src/app/.githooks', '/home/dev/main/.git/hooks'],
+  }, fsProbe);
+  const tail = res.args.slice(res.args.indexOf('--bind'));
+  assert.deepEqual(tail.slice(tail.indexOf('/home/dev/src/app/.git/config') - 1, tail.indexOf('--chdir')), [
+    '--ro-bind-try', '/home/dev/src/app/.git/config', '/home/dev/src/app/.git/config',
+    '--ro-bind-try', '/home/dev/src/app/.githooks', '/home/dev/src/app/.githooks',
+    '--perms', '0555', '--tmpfs', '/home/dev/src/app/.git/hooks', '--remount-ro', '/home/dev/src/app/.git/hooks',
+  ]);
+  assert.ok(!res.args.includes('/home/dev/main/.git/hooks'), 'a hooks directory outside the writable directories is already read-only');
+});
+
+test('a CLI installed inside its read-write state directory has that installation mounted read-only over it', () => {
+  const plan = {
+    ...PLAN,
+    stateMounts: [{ source: '/home/dev/.codex', dest: '/home/dev/.codex' }],
+    protectedMounts: [],
+    protectedEmptyDirs: [],
+  };
+  const real = '/home/dev/.codex/packages/standalone/releases/0.174.0/bin/codex';
+  const fsProbe = fakeFs([real], { '/home/dev/.codex/packages/standalone/current/bin/codex': real }, ['/home/dev/.codex/packages']);
+  const res = containInvocation(plan, {
+    command: '/home/dev/.codex/packages/standalone/current/bin/codex', prefixArgs: [], args: ['exec'], cwd: '/home/dev/w', writableDirs: ['/home/dev/w'],
+  }, fsProbe);
+  const joined = res.args.join(' ');
+  const stateBind = joined.indexOf('--bind-try /home/dev/.codex /home/dev/.codex');
+  const install = joined.indexOf('--ro-bind /home/dev/.codex/packages /home/dev/.codex/packages');
+  assert.ok(stateBind !== -1 && install > stateBind, joined);
+  assert.ok(install > joined.indexOf('--bind /home/dev/w /home/dev/w'), 'the installation is an overlay after the writable directories');
+
+  const protectedPlan = { ...plan, protectedMounts: [{ source: '/home/dev/.codex/packages', dest: '/home/dev/.codex/packages' }] };
+  const again = containInvocation(protectedPlan, {
+    command: real, prefixArgs: [], args: [], cwd: '/home/dev/w', writableDirs: ['/home/dev/w'],
+  }, fsProbe).args.join(' ');
+  assert.equal(again.split('/home/dev/.codex/packages /home/dev/.codex/packages').length - 1, 1, 'a protected directory is not mounted twice');
+
+  const outside = containInvocation(plan, {
+    command: '/home/dev/.nvm/versions/node/v24.0.0/bin/node', prefixArgs: [], args: [], cwd: '/home/dev/w', writableDirs: ['/home/dev/w'],
+  }, fakeFs(['/home/dev/.nvm/versions/node/v24.0.0/bin/node'])).args.join(' ');
+  assert.ok(outside.includes('--ro-bind /home/dev/.nvm/versions/node/v24.0.0/bin/node /home/dev/.nvm/versions/node/v24.0.0/bin/node'), 'a Node.js under the hidden home is mounted read-only as a file');
+  assert.ok(!outside.includes('/home/dev/.codex/packages'));
 });
 
 // C7: the sandbox gets an allowlisted environment.
@@ -485,7 +647,7 @@ test('an unchanged repository still reports changed files through the hardened g
     assert.deepEqual(res.modified, ['a.txt']);
     assert.deepEqual(res.added, ['b.txt']);
     assert.ok(gitProtectPaths(guard).some((p) => p.endsWith(path.join('.git', 'config'))));
-    assert.ok(gitProtectPaths(guard).some((p) => p.endsWith(path.join('.git', 'hooks'))));
+    assert.deepEqual(gitHookDirs(guard), [path.join(guard.commonDir, 'hooks')]);
   });
 });
 
@@ -722,6 +884,84 @@ test('a contained run writes the workspace but not the rest of the host', { skip
   });
 });
 
+// The program the live test runs inside the sandbox: it tries each write and
+// records which ones the sandbox allowed.
+const WRITE_PROBE = `import fs from 'node:fs';
+const [result, ...targets] = process.argv.slice(2);
+const out = {};
+for (const target of targets) {
+  try {
+    if (target === process.execPath) {
+      // The running binary answers ETXTBSY before EROFS, so its mount is read instead.
+      const mount = fs.readFileSync('/proc/self/mountinfo', 'utf8').split('\\n').map((l) => l.split(' ')).filter((f) => f[4] === target).pop();
+      out[target] = mount && mount[5].split(',').includes('ro') ? 'read-only mount' : 'writable';
+      continue;
+    } else { fs.mkdirSync(target.slice(0, target.lastIndexOf('/')), { recursive: true }); fs.writeFileSync(target, 'planted'); }
+    out[target] = 'written';
+  } catch (err) {
+    out[target] = err.code || 'error';
+  }
+}
+fs.writeFileSync(result, JSON.stringify(out));
+`;
+
+test('under bubblewrap, missing hooks directories, the CLI installation and its Node.js stay read-only, and created configuration is moved aside', { skip: liveBwrap() ? false : 'bubblewrap with user namespaces is not available' }, () => {
+  const state = fs.mkdtempSync(path.join(os.homedir(), '.claude-agy-contain-'));
+  const dir = makeTempDir();
+  try {
+    const ws = path.join(dir, 'ws');
+    fs.mkdirSync(ws);
+    initGitRepo(ws, { 'a.txt': 'a\n', '.githooks/README': 'hooks\n' });
+    fs.rmSync(path.join(ws, '.git', 'hooks'), { recursive: true, force: true });
+    runGit(ws, ['config', 'core.hooksPath', '.githooks']);
+    const program = path.join(state, 'tools', 'cli.mjs');
+    fs.mkdirSync(path.dirname(program));
+    fs.writeFileSync(program, WRITE_PROBE);
+
+    const plan = prepareContainment({ mode: 'bwrap', provider: 'codex', env: { CODEX_HOME: state }, homeDir: os.homedir(), platform: 'linux' });
+    assert.ok(plan.watchedFiles.includes(path.join(state, 'config.toml')));
+    const { guard } = captureRunRepoGuard(ws);
+    const wrap = createSpawnWrapper(plan, [ws], { gitProtectPaths: gitProtectPaths(guard), gitHookDirs: gitHookDirs(guard) });
+    const targets = {
+      hook: path.join(ws, '.git', 'hooks', 'pre-commit'),
+      configuredHook: path.join(ws, '.githooks', 'pre-commit'),
+      install: program,
+      installSibling: path.join(state, 'tools', 'lib.mjs'),
+      node: process.execPath,
+      config: path.join(state, 'config.toml'),
+      session: path.join(state, 'sessions', 'one.jsonl'),
+      workspace: path.join(ws, 'inside.txt'),
+    };
+    const resultFile = path.join(ws, 'result.json');
+    const inv = wrap({ command: process.execPath, prefixArgs: [program], args: [resultFile, ...Object.values(targets)], cwd: ws, env: process.env });
+    const res = spawnSync(inv.command, inv.args, { env: inv.env, encoding: 'utf8', timeout: 30000 });
+    assert.equal(res.status, 0, res.stderr);
+    const seen = JSON.parse(fs.readFileSync(resultFile, 'utf8'));
+    assert.deepEqual(Object.fromEntries(Object.entries(targets).map(([k, p]) => [k, seen[p]])), {
+      hook: 'EROFS',
+      configuredHook: 'EROFS',
+      install: 'EROFS',
+      installSibling: 'EROFS',
+      node: 'read-only mount',
+      config: 'written',
+      session: 'written',
+      workspace: 'written',
+    });
+    assert.deepEqual(fs.readdirSync(path.join(ws, '.git', 'hooks')), [], 'only the empty mount point is left on the host');
+    assert.equal(fs.readFileSync(program, 'utf8'), WRITE_PROBE);
+
+    const quarantine = quarantineCreatedConfig(plan);
+    assert.deepEqual(quarantine.failed, []);
+    assert.deepEqual(quarantine.quarantined.map((q) => q.path), [targets.config]);
+    assert.equal(fs.existsSync(targets.config), false);
+    assert.equal(fs.statSync(quarantine.quarantined[0].moved_to).mode & 0o777, 0o600);
+    assert.equal(fs.readFileSync(targets.session, 'utf8'), 'planted', 'the rest of the state directory stays writable');
+  } finally {
+    fs.rmSync(state, { recursive: true, force: true });
+    removeTempDir(dir);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Fixed tables and helpers
 // ---------------------------------------------------------------------------
@@ -747,16 +987,16 @@ test('mount paths lose a trailing slash but the root stays the root', () => {
   assert.equal(normalizeMountPath('/a/./c/../b'), '/a/b');
 });
 
-test('gitProtectPaths names the repository configuration, hooks, attributes and the pointer file of a linked worktree', () => {
+test('gitProtectPaths names the repository configuration, attributes and the pointer file of a linked worktree', () => {
   withTempDirSync((dir) => {
     const common = path.join(dir, 'main', '.git');
     const guard = { root: path.join(dir, 'wt'), gitDir: path.join(common, 'worktrees', 'wt'), commonDir: common, files: {} };
     const fixed = [
       path.join(common, 'config'),
       path.join(common, 'worktrees', 'wt', 'config.worktree'),
-      path.join(common, 'hooks'),
       path.join(common, 'info', 'attributes'),
     ];
+    assert.deepEqual(gitHookDirs(guard), [path.join(common, 'hooks')], 'a linked worktree runs the hooks of the common git directory');
     fs.mkdirSync(path.join(dir, 'wt', '.git'), { recursive: true });
     assert.deepEqual(gitProtectPaths(guard), fixed, 'a .git directory is covered by the paths inside it');
     fs.rmSync(path.join(dir, 'wt', '.git'), { recursive: true });
@@ -847,6 +1087,7 @@ test('cliStateLayout protects each CLI\'s configuration files and directories', 
   assert.deepEqual(paths('codex'), [
     'file:/home/dev/.codex/config.toml', 'file:/home/dev/.codex/AGENTS.md', 'file:/home/dev/.codex/AGENTS.override.md', 'file:/home/dev/.codex/hooks.json',
     'dir:/home/dev/.codex/rules', 'dir:/home/dev/.codex/prompts', 'dir:/home/dev/.codex/skills', 'dir:/home/dev/.codex/agents', 'dir:/home/dev/.codex/plugins',
+    'dir:/home/dev/.codex/packages',
   ]);
   assert.deepEqual(paths('copilot'), [
     'file:/home/dev/.copilot/config.json', 'file:/home/dev/.copilot/mcp-config.json', 'file:/home/dev/.copilot/copilot-instructions.md',
@@ -858,4 +1099,37 @@ test('cliStateLayout protects each CLI\'s configuration files and directories', 
     '/home/dev/.local/share/opencode', '/home/dev/.local/state/opencode', '/home/dev/.cache/opencode',
   ]);
   assert.deepEqual(otherCliStatePaths('agy', home), ['.codex', '.copilot', '.local/share/opencode', '.local/state/opencode', '.cache/opencode']);
+});
+
+test('under bubblewrap, contained verify commands cannot change the git configuration or add hooks', { skip: liveBwrap() ? false : 'bubblewrap with user namespaces is not available' }, () => {
+  const dir = makeTempDir();
+  try {
+    const ws = path.join(dir, 'ws');
+    fs.mkdirSync(ws);
+    initGitRepo(ws, { 'a.txt': 'a\n' });
+    fs.rmSync(path.join(ws, '.git', 'hooks'), { recursive: true, force: true });
+    const program = path.join(ws, 'probe.mjs');
+    fs.writeFileSync(program, WRITE_PROBE);
+
+    const env = { ...process.env, CLAUDE_AGY_TEST_ISOLATED: '1' };
+    const wrap = verifyContainment(ws, { contain: 'bwrap' }, env);
+    assert.ok(wrap, 'a contained task contains its verify commands');
+    const targets = {
+      config: path.join(ws, '.git', 'config'),
+      hook: path.join(ws, '.git', 'hooks', 'pre-commit'),
+      workspace: path.join(ws, 'inside.txt'),
+    };
+    const resultFile = path.join(ws, 'result.json');
+    const inv = wrap({ command: process.execPath, prefixArgs: [program], args: [resultFile, ...Object.values(targets)], cwd: ws, env: process.env });
+    const res = spawnSync(inv.command, inv.args, { env: inv.env, encoding: 'utf8', timeout: 30000 });
+    assert.equal(res.status, 0, res.stderr);
+    const seen = JSON.parse(fs.readFileSync(resultFile, 'utf8'));
+    assert.deepEqual(Object.fromEntries(Object.entries(targets).map(([k, p]) => [k, seen[p]])), {
+      config: 'EROFS',
+      hook: 'EROFS',
+      workspace: 'written',
+    });
+  } finally {
+    removeTempDir(dir);
+  }
 });

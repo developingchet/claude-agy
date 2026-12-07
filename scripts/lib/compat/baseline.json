@@ -140,7 +140,7 @@
       "display_name": "Codex",
       "recorded_at": "2026-12-07",
       "platform": "win32",
-      "version": "0.124.0",
+      "version": "0.174.0",
       "help_ok": true,
       "help_args": [
         "exec",
@@ -148,14 +148,16 @@
       ],
       "flags": [
         "--add-dir",
+        "--approve-for-me",
         "--cd",
         "--color",
         "--config",
+        "--cyber-access-program",
         "--dangerously-bypass-approvals-and-sandbox",
+        "--dangerously-bypass-hook-trust",
         "--disable",
         "--enable",
         "--ephemeral",
-        "--full-auto",
         "--help",
         "--ignore-rules",
         "--ignore-user-config",
@@ -168,9 +170,15 @@
         "--output-last-message",
         "--output-schema",
         "--profile",
+        "--remote",
+        "--remote-auth-token-env",
         "--sandbox",
         "--skip-git-repo-check",
-        "--version"
+        "--strict-config",
+        "--thread-source",
+        "--trust",
+        "--version",
+        "--worktree"
       ],
       "required_flags": [
         "--sandbox",
@@ -193,16 +201,22 @@
         "--skip-git-repo-check": true
       },
       "forbidden_flags_present": [
+        "--approve-for-me",
         "--config",
+        "--cyber-access-program",
         "--dangerously-bypass-approvals-and-sandbox",
+        "--dangerously-bypass-hook-trust",
         "--disable",
         "--enable",
-        "--full-auto",
         "--ignore-rules",
         "--local-provider",
         "--oss",
         "--profile",
-        "--sandbox"
+        "--remote",
+        "--remote-auth-token-env",
+        "--sandbox",
+        "--trust",
+        "--worktree"
       ],
       "modes": {
         "read-only": {

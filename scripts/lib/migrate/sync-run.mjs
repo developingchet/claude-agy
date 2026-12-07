@@ -48,6 +48,7 @@ function countLine(report) {
     `conflicts ${report.conflicts.length}`,
     `destinations deleted ${report.destination_deleted.length}`,
     `kept user edits ${report.kept_user_edits.length}`,
+    `records verified again ${report.reverified.length}`,
   ].join(', ');
 }
 
@@ -57,6 +58,9 @@ function formatSyncSummary(mode, plan, result, options) {
     lines.push(`Sync DRY-RUN complete (plan_id: ${plan.plan_id}). No files were modified.`);
     lines.push(`Flags from ${plan.flags_source === 'manifest' ? 'the manifest' : 'the command line (--original-flags)'}.`);
     lines.push(`Since the last migration: ${countLine(plan.sync)}.`);
+    if (plan.manifest_integrity !== 'verified' || plan.unverified_records > 0) {
+      lines.push(`WARNING: manifest integrity ${plan.manifest_integrity}, ${plan.unverified_records} unverified file record(s); destinations that differ from the new conversion are conflicts. See compatibility_warnings.`);
+    }
     if (plan.sync.conflicts.length > 0) {
       lines.push('Conflicting destinations are kept as they are; see you_check.');
     }
@@ -85,6 +89,8 @@ export function runSyncDryRun(options) {
     ok: true,
     mode: 'sync-dry-run',
     plan_id: plan.plan_id,
+    manifest_integrity: plan.manifest_integrity,
+    unverified_records: plan.unverified_records,
     flags_source: plan.flags_source,
     migration_flags: plan.migration_flags,
     summary: formatSyncSummary('sync-dry-run', plan, null, plan.options),
@@ -132,6 +138,7 @@ export function runSyncApply(options) {
     ok: true,
     mode: 'sync-apply',
     plan_id: plan.plan_id,
+    manifest_integrity: plan.manifest_integrity,
     flags_source: plan.flags_source,
     summary: formatSyncSummary('sync-apply', plan, result, plan.options),
     applied_changes: result.applied_changes,

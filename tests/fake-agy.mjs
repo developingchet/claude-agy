@@ -13,7 +13,7 @@ const FAKE_GCP_KEY = ['AIza', 'SyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe'].join('');
 
 if (env.FAKE_AGY_SPAWN_MARKER) {
   fs.mkdirSync(path.dirname(env.FAKE_AGY_SPAWN_MARKER), { recursive: true });
-  fs.appendFileSync(env.FAKE_AGY_SPAWN_MARKER, `${JSON.stringify({ pid: process.pid, argv })}\n`, 'utf8');
+  fs.appendFileSync(env.FAKE_AGY_SPAWN_MARKER, `${JSON.stringify({ pid: process.pid, argv, cwd: process.cwd() })}\n`, 'utf8');
 }
 
 // Concurrent runs (review reviewers, fanout tasks) can share one record

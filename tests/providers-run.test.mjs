@@ -276,6 +276,37 @@ test('models --provider lists models where the CLI can and refuses where it cann
   });
 });
 
+test('models --provider codex says the catalog is not checked against the signed-in account', async () => {
+  await withTempDir(async (dir) => {
+    const codex = await runWrapperAsync(['models', '--provider', 'codex'], { env: providerEnv(dir), cwd: dir });
+    assert.equal(codex.code, EXIT.SUCCESS, codex.stdout + codex.stderr);
+    assert.deepEqual(codex.json.catalog, { source: 'codex debug models', account_checked: false });
+    assert.ok(codex.json.warnings.some((w) => /not checked against the models the signed-in account/.test(w)));
+    assert.ok(codex.json.warnings.some((w) => /model_not_in_accessible_catalog/.test(w)));
+    assert.ok(!codex.json.models.some((m) => m.slug === 'codex-auto-review'), 'hidden catalog entries are not listed');
+  });
+});
+
+test('a provider CLI the dynamic loader cannot start is reported with the dropped variables', async () => {
+  await withTempDir(async (dir) => {
+    const env = { FAKE_PROVIDER_LOADER_ERROR: '1', LD_LIBRARY_PATH: path.join(dir, 'lib') };
+    const checks = [
+      await runProvider(dir, 'codex', ['--read-only'], env),
+      await runWrapperAsync(['doctor', '--provider', 'codex'], { env: providerEnv(dir, env), cwd: dir }),
+      await runWrapperAsync(['models', '--provider', 'codex'], { env: providerEnv(dir, env), cwd: dir }),
+    ];
+    for (const res of checks) {
+      assert.equal(res.code, EXIT.AGY_MISSING, res.stdout + res.stderr);
+      assert.equal(res.json.status, 'AGY_MISSING');
+      assert.match(res.json.error, /dynamic loader did not find one of its shared libraries \(codex: error while loading shared libraries: libfake\.so\.3/);
+      assert.match(res.json.error, /LD_\*, DYLD_\*/);
+      assert.match(res.json.error, /must start without LD_LIBRARY_PATH/);
+      assert.match(res.json.error, /Hint: Fix the CLI's installation/);
+    }
+    assert.equal(readLog(dir).length, 0, 'no turn started');
+  });
+});
+
 test('a cancel file stops a provider run', async () => {
   await withTempDir(async (dir) => {
     const cancel = path.join(dir, 'cancel.flag');

@@ -117,6 +117,27 @@ export function validateCliPath(rawPath, label) {
   return resolved;
 }
 
+/**
+ * Where the key that signs the manifest lives: outside the AGY profile, in
+ * the plugin's own state directory (%LOCALAPPDATA%\claude-agy on Windows,
+ * $XDG_STATE_HOME/claude-agy or ~/.local/state/claude-agy elsewhere). With
+ * --home the same locations below that home are used, ignoring the
+ * environment.
+ * @param {{ homeDir: string, homeOverridden: boolean }} home
+ * @param {{ platform?: string, env?: Record<string, string | undefined> }} [host]
+ */
+export function resolveManifestKeyPath({ homeDir, homeOverridden }, { platform = process.platform, env = process.env } = {}) {
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const fromEnv = (name) => {
+    const value = homeOverridden ? '' : String(env[name] || '').trim();
+    return value && pathApi.isAbsolute(value) ? value : '';
+  };
+  const base = platform === 'win32'
+    ? (fromEnv('LOCALAPPDATA') || pathApi.join(homeDir, 'AppData', 'Local'))
+    : (fromEnv('XDG_STATE_HOME') || pathApi.join(homeDir, '.local', 'state'));
+  return pathApi.join(base, 'claude-agy', 'migrate', 'manifest.key');
+}
+
 export function resolveRuntimePaths(options) {
   const homeOverridden = Boolean(options.home);
   const homeDir = options.home ? validateCliPath(options.home, '--home') : os.homedir();
@@ -157,6 +178,7 @@ export function resolveRuntimePaths(options) {
     stateDir,
     backupsRoot: path.join(stateDir, 'backups'),
     manifestPath: path.join(stateDir, 'manifest.json'),
+    manifestKeyPath: resolveManifestKeyPath({ homeDir, homeOverridden }),
   };
 }
 

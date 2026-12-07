@@ -6,9 +6,11 @@
 // info/attributes, any .gitattributes, a repointed .git file) would make
 // that git call run the agent's command outside the sandbox, and so would
 // the same files of a submodule (its config under .git/modules/, its
-// .gitattributes) if host git descended into it. So the run records the
-// orchestration RepoGuard before it starts, keeps the repository's and its
-// submodules' config, hooks and attributes read-only inside the sandbox,
+// .gitattributes) if host git descended into it. A hook the agent wrote would
+// run at the person's next commit. So the run records the orchestration
+// RepoGuard before it starts, keeps the repository's and its submodules'
+// config and attributes read-only inside the sandbox, and the hooks
+// directories too, an empty read-only tmpfs where one does not exist yet,
 // runs every host git call with the orchestration hardening (private hooks
 // directory, fsmonitor off, empty global attributes, no inherited GIT_*
 // variables, submodules ignored, the recorded git directory), and skips the
@@ -59,8 +61,8 @@ function isFile(p) {
 
 /**
  * Files to mount read-only in the sandbox so the agent cannot change what
- * host git runs: the repository and worktree config, the hooks directory,
- * info/attributes, the .git pointer file of a linked worktree, and the
+ * host git runs: the repository and worktree config, info/attributes, the
+ * .git pointer file of a linked worktree, and the
  * guarded submodule files that exist (config, config.worktree and
  * info/attributes under modules/, each submodule's .git pointer file and
  * .gitattributes files).
@@ -72,7 +74,6 @@ export function gitProtectPaths(guard) {
   const paths = [
     path.join(guard.commonDir, 'config'),
     path.join(guard.gitDir, 'config.worktree'),
-    path.join(guard.commonDir, 'hooks'),
     path.join(guard.commonDir, 'info', 'attributes'),
   ];
   const dotGit = path.join(guard.root, '.git');
@@ -81,6 +82,19 @@ export function gitProtectPaths(guard) {
     if (isFile(p) && !paths.includes(p)) paths.push(p);
   }
   return paths;
+}
+
+/**
+ * Directories git runs hooks from (the common git directory's hooks/ and a
+ * configured core.hooksPath), existing or not. A contained run mounts each
+ * one inside the workspace read-only, or covers it with an empty read-only
+ * tmpfs when it does not exist, so no hook can be added for the host.
+ *
+ * @param {RepoGuard} guard
+ * @returns {string[]}
+ */
+export function gitHookDirs(guard) {
+  return [...(guard.hookDirs ?? [path.join(guard.commonDir, 'hooks')])];
 }
 
 /**

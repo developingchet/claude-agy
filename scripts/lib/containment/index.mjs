@@ -64,7 +64,7 @@ const ENV_ALLOWLIST = new Set([
  * @property {readonly Mount[]} configMounts
  * @property {readonly Mount[]} protectedMounts
  * @property {readonly string[]} protectedEmptyDirs
- * @property {readonly string[]} watchedFiles   Missing protected files, checked after the run.
+ * @property {readonly string[]} watchedFiles   Missing protected files, moved aside after the run if it creates them.
  * @property {readonly string[]} credentialPaths
  * @property {readonly string[]} envKeys
  */
@@ -256,6 +256,13 @@ export function prepareContainment(ctx) {
     } else if (entry.kind === 'dir') {
       protectedEmptyDirs.push(entry.path);
     } else {
+      // A missing file is moved aside after the run if the run creates it.
+      // That rename has to find the file where the CLI would load it, so the
+      // directories above it may not be links that lead elsewhere.
+      const real = resolveReal(entry.path, fsProbe);
+      if (real !== path.posix.join(owner.source, path.posix.relative(owner.dest, entry.path))) {
+        refuseContainment(`Protected configuration ${entry.path} resolves to ${real} through a link; containment can only watch it in its state directory ${owner.dest}.`);
+      }
       watchedFiles.push(entry.path);
     }
   }
@@ -384,7 +391,36 @@ export function containedEnv(env, extraKeys) {
  * @typedef {object} ContainOptions
  * @property {string[]} writableDirs
  * @property {string[]} [gitProtectPaths]  Repository git configuration to keep read-only.
+ * @property {string[]} [gitHookDirs]      Directories git runs hooks from, read-only even when missing.
  */
+
+/**
+ * Read-only mounts for a program that lies inside a read-write state
+ * directory (Codex's standalone install under ~/.codex/packages/): the
+ * top-level entry of the state directory that holds it, so neither the
+ * binary nor the links and libraries around it can be replaced for a later
+ * run on the host. Checked by the name the program was started under and by
+ * its real path.
+ *
+ * @param {string[]} names
+ * @param {ContainmentPlan} plan
+ * @param {FsProbe} fsProbe
+ * @returns {Mount[]}
+ */
+function installMountsFor(names, plan, fsProbe) {
+  /** @type {Mount[]} */
+  const out = [];
+  for (const name of names) {
+    for (const m of plan.stateMounts) {
+      const base = [m.dest, m.source].find((root) => isStrictlyInside(name, root));
+      if (!base) continue;
+      const top = path.posix.relative(base, name).split('/')[0];
+      const dest = path.posix.join(m.dest, top);
+      if (fsProbe.exists(dest)) out.push({ source: resolveReal(dest, fsProbe), dest });
+    }
+  }
+  return out;
+}
 
 /**
  * Wraps one spawn in bubblewrap. Programs are started by their real path,
@@ -403,11 +439,14 @@ export function containInvocation(plan, inv, fsProbe = HOST_FS) {
   const writableDirs = inv.writableDirs.map(normalizeMountPath);
   /** @type {string[]} */
   const runtimePaths = [];
+  /** @type {string[]} */
+  const programNames = [];
   /** @param {string} p */
   const mountProgram = (p) => {
     if (!path.posix.isAbsolute(p) || !fsProbe.isFile(p)) return p;
     const real = fsProbe.realpath(p);
     runtimePaths.push(runtimeRoot(real, plan));
+    programNames.push(normalizeMountPath(p), real);
     return real;
   };
   const command = mountProgram(inv.command);
@@ -416,9 +455,18 @@ export function containInvocation(plan, inv, fsProbe = HOST_FS) {
   const readOnlyPaths = (inv.readOnlyPaths ?? []).filter((p) => path.posix.isAbsolute(p));
   const cwd = normalizeMountPath(inv.cwd);
   if (!writableDirs.some((dir) => isWithin(cwd, dir))) readOnlyPaths.push(cwd);
-  const gitProtectPaths = (inv.gitProtectPaths ?? [])
-    .map(normalizeMountPath)
-    .filter((p) => writableDirs.some((dir) => isStrictlyInside(p, dir)));
+  /** @param {string} p */
+  const insideWritable = (p) => writableDirs.some((dir) => isStrictlyInside(p, dir));
+  const gitProtectPaths = (inv.gitProtectPaths ?? []).map(normalizeMountPath).filter(insideWritable);
+  // A hooks directory that does not exist yet gets an empty read-only tmpfs,
+  // like a missing protected configuration directory: git on the host would
+  // run whatever the agent put there.
+  const gitHookDirs = (inv.gitHookDirs ?? []).map(normalizeMountPath).filter(insideWritable);
+  const gitProtectEmptyDirs = gitHookDirs.filter((p) => !fsProbe.exists(p));
+  gitProtectPaths.push(...gitHookDirs.filter((p) => fsProbe.exists(p)));
+  const covered = [...plan.protectedMounts.map((m) => m.dest), ...plan.protectedEmptyDirs];
+  const installMounts = installMountsFor(programNames, plan, fsProbe)
+    .filter((m) => !covered.some((dest) => isWithin(m.dest, dest)));
   const args = buildBwrapArgs({
     hiddenRoots: [...plan.hiddenRoots],
     systemFiles: [...plan.systemFiles],
@@ -429,7 +477,9 @@ export function containInvocation(plan, inv, fsProbe = HOST_FS) {
     writableDirs,
     protectedMounts: [...plan.protectedMounts],
     protectedEmptyDirs: [...plan.protectedEmptyDirs],
+    installMounts,
     gitProtectPaths,
+    gitProtectEmptyDirs,
     cwd,
   }, [command, ...prefixArgs, ...inv.args]);
   const env = inv.env ? containedEnv(inv.env, [...plan.envKeys, ...(inv.keepEnv ?? [])]) : undefined;
@@ -442,13 +492,13 @@ export function containInvocation(plan, inv, fsProbe = HOST_FS) {
  *
  * @param {ContainmentPlan | null} plan
  * @param {string[]} writableDirs
- * @param {{ gitProtectPaths?: string[], fsProbe?: FsProbe }} [opts]
+ * @param {{ gitProtectPaths?: string[], gitHookDirs?: string[], fsProbe?: FsProbe }} [opts]
  * @returns {SpawnWrapper | null}
  */
-export function createSpawnWrapper(plan, writableDirs, { gitProtectPaths = [], fsProbe = HOST_FS } = {}) {
+export function createSpawnWrapper(plan, writableDirs, { gitProtectPaths = [], gitHookDirs = [], fsProbe = HOST_FS } = {}) {
   if (!plan) return null;
   assertWritableDirs(plan, writableDirs, fsProbe);
-  return (inv) => containInvocation(plan, { ...inv, writableDirs, gitProtectPaths }, fsProbe);
+  return (inv) => containInvocation(plan, { ...inv, writableDirs, gitProtectPaths, gitHookDirs }, fsProbe);
 }
 
 /**
@@ -466,12 +516,15 @@ export function createdProtectedFiles(plan, fsProbe = HOST_FS) {
 }
 
 /**
- * `provenance.containment` for the run envelope.
+ * `provenance.containment` for the run envelope. `quarantined_config_files`
+ * lists the configuration the run created and the wrapper moved aside;
+ * `created_config_files` the configuration it created that could not be
+ * moved and is still where the CLI loads it.
  *
  * @param {ContainmentPlan | null} plan
- * @param {{ createdConfigFiles?: string[] }} [extra]
+ * @param {{ createdConfigFiles?: string[], quarantinedConfigFiles?: { path: string, moved_to: string }[] }} [extra]
  */
-export function containmentProvenance(plan, { createdConfigFiles = [] } = {}) {
+export function containmentProvenance(plan, { createdConfigFiles = [], quarantinedConfigFiles = [] } = {}) {
   if (!plan) return { mode: 'off' };
   return {
     mode: plan.mode,
@@ -479,6 +532,7 @@ export function containmentProvenance(plan, { createdConfigFiles = [] } = {}) {
     version: plan.version,
     network: 'shared',
     state_dirs: plan.stateMounts.map((m) => m.dest),
+    ...(quarantinedConfigFiles.length > 0 ? { quarantined_config_files: quarantinedConfigFiles.map((q) => ({ ...q })) } : {}),
     ...(createdConfigFiles.length > 0 ? { created_config_files: [...createdConfigFiles] } : {}),
   };
 }

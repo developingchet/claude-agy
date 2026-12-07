@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DOCTOR_HINT, EXIT, fail } from './cli.mjs';
-import { getWslInfo, isWsl, isWslWindowsMount, validateFilePath } from './host-env.mjs';
+import { getWslInfo, isWsl, isWslWindowsMount, resolveCacheDirForIo, validateFilePath } from './host-env.mjs';
 import { atomicWriteFile } from './journal.mjs';
 import { computeModelsFingerprint } from './models.mjs';
 import { isDangerousPath, isTestIsolation, readJsonSafe } from './util.mjs';
@@ -222,6 +222,54 @@ export function resolveAgyBinary(opts = {}) {
 }
 
 /**
+ * Creates a new empty working directory: under the wrapper's cache directory,
+ * whose parents are the user's own, or in the system temporary directory when
+ * no cache directory is configured or usable. On a shared /tmp another user
+ * could plant a `.env` that a CLI would find walking up.
+ *
+ * @param {Record<string, string | undefined>} [env]
+ */
+function makeNeutralDir(env = process.env) {
+  try {
+    const cacheDir = resolveCacheDirForIo(env);
+    if (cacheDir) {
+      const base = path.join(cacheDir, 'neutral-cwd');
+      fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+      return fs.mkdtempSync(path.join(base, 'claude-agy-cmd-'));
+    }
+  } catch {}
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'claude-agy-cmd-'));
+}
+
+/**
+ * Runs a CLI's version, help, configuration or listing command from a new
+ * empty directory that is removed afterwards. These commands load project
+ * configuration from their working directory as a run does (workspace MCP
+ * servers, a Gemini project `.env`, Codex and Copilot project folders), and
+ * the directory the wrapper was started in is usually a repository.
+ *
+ * @param {{ command: string, prefixArgs: string[] }} resolved
+ * @param {string[]} args
+ * @param {Record<string, string | undefined>} env
+ * @param {number} timeoutMs
+ * @returns {import('node:child_process').SpawnSyncReturns<string> & { error?: NodeJS.ErrnoException }}
+ */
+export function runInNeutralDirSync(resolved, args, env, timeoutMs) {
+  const cwd = makeNeutralDir();
+  try {
+    return spawnSync(resolved.command, [...resolved.prefixArgs, ...args], {
+      cwd, env, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8', timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024,
+    });
+  } finally {
+    try { fs.rmSync(cwd, { recursive: true, force: true }); } catch {}
+  }
+}
+
+/**
+ * Runs one of AGY's non-turn commands (version, help, `/config`, models,
+ * quota, agents, conversations) from a new empty directory.
+ *
  * @param {{ command: string, prefixArgs: string[] }} resolved
  * @param {string[]} args
  * @param {NodeJS.ProcessEnv} env
@@ -229,10 +277,7 @@ export function resolveAgyBinary(opts = {}) {
  * @returns {import('node:child_process').SpawnSyncReturns<string> & { error?: NodeJS.ErrnoException }}
  */
 export function runQuickSync(resolved, args, env, timeoutMs = 10000) {
-  return spawnSync(resolved.command, [...resolved.prefixArgs, ...args], {
-    env, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
-    encoding: 'utf8', timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024,
-  });
+  return runInNeutralDirSync(resolved, args, env, timeoutMs);
 }
 
 function readCapabilityCache(cacheFile, fingerprint, ttlMs = 60 * 60 * 1000) {

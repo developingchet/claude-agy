@@ -61,6 +61,16 @@ export const KNOWN_ISSUES = Object.freeze({
       versions: '0.124',
       detail: 'Folder trust lives in user configuration the wrapper does not read, so a `.codex/config.toml`, `.codex/hooks.json`, `.codex/rules/` or `.codex/agents/` (agent roles that can add MCP servers or change the sandbox) in the workspace or a parent refuses the run with exit `17`.',
     },
+    {
+      title: 'The model listing is a catalog, not the models the account may use',
+      versions: '0.124, 0.174',
+      detail: '`codex debug models` prints the catalog for the CLI version (from OpenAI\'s servers, or bundled with the CLI), and a ChatGPT account can refuse a listed model with `model_not_in_accessible_catalog`. `models --provider codex` reports `catalog.account_checked: false` with a warning, leaves out entries the catalog hides, and the refusal exits `14` with a hint that the account cannot use the model.',
+    },
+    {
+      title: 'The standalone install links its binary in from `~/.codex`',
+      versions: '0.174',
+      detail: 'The standalone installer keeps `codex` under `~/.codex/packages/standalone/current/bin` and, on Windows, puts the junction `%LOCALAPPDATA%\\Programs\\OpenAI\\Codex\\bin` on the user PATH. The wrapper resolves it from PATH like any native executable; an older npm install earlier on PATH is resolved first, through its package entry, so set `CODEX_BIN` to pick one.',
+    },
   ]),
   gemini: Object.freeze([
     {

@@ -1,6 +1,7 @@
 // OpenAI Codex CLI, driven through `codex exec --json`.
 //
-// Docs and source this adapter follows (CLI 0.124):
+// Docs and source this adapter follows (CLI 0.124; flags checked against the
+// `codex exec --help` of 0.174):
 //   https://developers.openai.com/codex/cli (now served from learn.chatgpt.com/docs)
 //   https://learn.chatgpt.com/docs/non-interactive-mode
 //   https://learn.chatgpt.com/docs/agent-approvals-security
@@ -31,9 +32,18 @@
 // `.codex/agents/` in the working directory or a parent refuses the run (see
 // workspace-config.mjs). A resumed session id is passed after `--`, so it is
 // never read as a flag.
+//
+// `codex debug models` prints Codex's model catalog: the list for this CLI
+// version from OpenAI's servers, or the one bundled with the CLI when the
+// refresh fails. It costs no quota and is not checked against the models the
+// signed-in account may use; a model outside the account's plan is refused at
+// run time with `model_not_in_accessible_catalog`. Entries the catalog marks
+// `visibility: "hide"` (internal models such as the auto-review model) are not
+// listed.
 
 import { EXIT, fail } from '../cli.mjs';
 import {
+  ACCOUNT_MODEL_RE,
   asObject,
   assertResumeId,
   COMMON_AUTH_RE,
@@ -211,7 +221,7 @@ export default defineProvider({
   classifyError(text) {
     if (AUTH_RE.test(text) || COMMON_AUTH_RE.test(text)) return 'auth';
     if (QUOTA_RE.test(text)) return 'quota';
-    if (MODEL_RE.test(text)) return 'model';
+    if (MODEL_RE.test(text) || ACCOUNT_MODEL_RE.test(text)) return 'model';
     if (SANDBOX_RE.test(text)) return 'sandbox';
     if (COMMON_USAGE_RE.test(text)) return 'usage';
     return null;
@@ -222,8 +232,13 @@ export default defineProvider({
     const list = Array.isArray(parsed) ? parsed : (asObject(parsed)?.models ?? asObject(parsed)?.data ?? []);
     if (!Array.isArray(list)) return [];
     return list
+      .filter((m) => asObject(m)?.visibility !== 'hide')
       .map((m) => (typeof m === 'string' ? m : asObject(m)?.slug ?? asObject(m)?.id ?? asObject(m)?.model ?? null))
       .filter((s) => typeof s === 'string' && s.length > 0);
   },
   modelsArgs: ['debug', 'models'],
+  modelsCatalog: {
+    accountChecked: false,
+    note: 'Codex\'s model catalog (`codex debug models`): the list for this CLI version from OpenAI\'s servers, or the one bundled with the CLI when that refresh fails. It is not checked against the models the signed-in account may use, so a listed model can still be refused with model_not_in_accessible_catalog (exit 14).',
+  },
 });

@@ -25,6 +25,15 @@ export const PROVIDER_FORBIDDEN_FLAGS = Object.freeze({
     '--ignore-rules',
     '--oss', '--local-provider',
     '--remote', '--remote-auth-token-env',
+    // Codex 0.174: route approvals to automatic review, run hooks without
+    // trust, save project trust (which lets MCP commands run outside the
+    // sandbox), move the session into a managed git worktree, request an
+    // access program for the turn.
+    '--approve-for-me',
+    '--dangerously-bypass-hook-trust',
+    '--trust',
+    '--worktree',
+    '--cyber-access-program',
   ]),
   gemini: Object.freeze([
     '--yolo', '-y',

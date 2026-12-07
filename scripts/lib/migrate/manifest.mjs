@@ -1,6 +1,14 @@
 /**
  * The migration manifest (what was created or modified) and pre-write backup snapshots.
  * Both live in the state directory, outside plugins/.
+ *
+ * Every manifest write carries an HMAC-SHA256 keyed outside the AGY profile
+ * (manifest-key.mjs), and every read verifies it. A manifest whose MAC is
+ * missing or wrong is still loaded, but its created_files and modified_files
+ * records are marked `unverified`, and the mark is signed with them on the
+ * next write. Only a later write of the same file, or a sync that finds the
+ * file already holding the new conversion, clears it. --sync does not trust
+ * the recorded hash of a marked record.
  */
 
 import fs from 'node:fs';
@@ -14,39 +22,77 @@ import {
   readJsonSafe,
   sha256Hex,
 } from './fs-utils.mjs';
+import {
+  MANIFEST_MAC_ALGORITHM,
+  computeManifestMac,
+  ensureManifestKey,
+  readManifestKey,
+  verifyManifestMac,
+} from './manifest-key.mjs';
 import { canonicalAbsolutePath } from './path-guard.mjs';
 
-export function loadManifest(manifestPath) {
+/**
+ * @typedef {{ status: 'verified' | 'unverified' | 'absent', reason: 'missing_mac' | 'missing_key' | 'mac_mismatch' | null }} ManifestIntegrity
+ * @typedef {{ manifestPath: string, manifestKeyPath: string, homeDir: string, geminiConfigDir: string, stateDir: string }} ManifestPaths
+ */
+
+/** @type {WeakMap<object, { paths: ManifestPaths, key: Buffer | null, integrity: ManifestIntegrity }>} */
+const manifestContext = new WeakMap();
+
+function emptyManifest() {
+  return {
+    version: 1,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+    last_plan_id: null,
+    apply_state: null,
+    created_files: [],
+    modified_files: [],
+    created_dirs: [],
+    modified_json_entries: [],
+    modified_permission_rules: [],
+    appended_lines: [],
+    backups: [],
+    migration_options: null,
+    migration_options_mixed: false,
+  };
+}
+
+function markUnverified(records) {
+  return records.map((rec) => (rec && typeof rec === 'object' && !Array.isArray(rec) ? { ...rec, unverified: true } : rec));
+}
+
+/**
+ * Load the manifest and verify its MAC. The key is read, and an unsafe key
+ * file refused, even when there is no manifest yet, so an apply stops before
+ * its first write; the key itself is created by the first manifest write.
+ * @param {ManifestPaths} paths
+ */
+export function loadManifest(paths) {
+  const { manifestPath } = paths;
+  const key = readManifestKey(paths);
   if (!isRegularFile(manifestPath)) {
-    return {
-      version: 1,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-      last_plan_id: null,
-      apply_state: null,
-      created_files: [],
-      modified_files: [],
-      created_dirs: [],
-      modified_json_entries: [],
-      modified_permission_rules: [],
-      appended_lines: [],
-      backups: [],
-      migration_options: null,
-      migration_options_mixed: false,
-    };
+    const fresh = emptyManifest();
+    manifestContext.set(fresh, { paths, key, integrity: { status: 'absent', reason: null } });
+    return fresh;
   }
   const parsed = readJsonSafe(manifestPath);
   if (!parsed.ok || !parsed.data || typeof parsed.data !== 'object') {
     throw new Error(`Existing manifest is unreadable (${manifestPath}): ${parsed.error || 'invalid JSON'}`);
   }
-  return {
+  const integrity = /** @type {ManifestIntegrity} */ (verifyManifestMac(key, parsed.data));
+  const fileRecords = (list) => {
+    const records = Array.isArray(list) ? list : [];
+    return integrity.status === 'verified' ? records : markUnverified(records);
+  };
+  const manifest = {
     version: 1,
     created_at: parsed.data.created_at || new Date().toISOString(),
     updated_at: parsed.data.updated_at || new Date().toISOString(),
     last_plan_id: parsed.data.last_plan_id || null,
     apply_state: typeof parsed.data.apply_state === 'string' ? parsed.data.apply_state : null,
-    created_files: Array.isArray(parsed.data.created_files) ? parsed.data.created_files : [],
-    modified_files: Array.isArray(parsed.data.modified_files) ? parsed.data.modified_files : [],
+    created_files: fileRecords(parsed.data.created_files),
+    modified_files: fileRecords(parsed.data.modified_files),
     created_dirs: Array.isArray(parsed.data.created_dirs) ? parsed.data.created_dirs : [],
     modified_json_entries: Array.isArray(parsed.data.modified_json_entries) ? parsed.data.modified_json_entries : [],
     modified_permission_rules: Array.isArray(parsed.data.modified_permission_rules)
@@ -61,11 +107,69 @@ export function loadManifest(manifestPath) {
       : null,
     migration_options_mixed: parsed.data.migration_options_mixed === true,
   };
+  manifestContext.set(manifest, { paths, key, integrity });
+  return manifest;
 }
 
+/**
+ * Whether the manifest's MAC verified when it was loaded: `absent` when there
+ * was no manifest, `unverified` (with a reason) when the MAC was missing, made
+ * with another key or did not match.
+ * @param {object} manifest  a manifest returned by loadManifest
+ * @returns {ManifestIntegrity}
+ */
+export function manifestIntegrity(manifest) {
+  const context = manifestContext.get(manifest);
+  if (!context) throw new Error('The manifest was not loaded with loadManifest');
+  return context.integrity;
+}
+
+/**
+ * File records whose hash the manifest key does not vouch for.
+ * @param {Record<string, any>} manifest
+ */
+export function countUnverifiedRecords(manifest) {
+  return [...manifest.created_files, ...manifest.modified_files].filter((rec) => rec && rec.unverified === true).length;
+}
+
+const UNVERIFIED_REASONS = Object.freeze({
+  missing_mac: 'carries no MAC (written by an older version, or edited)',
+  missing_key: 'carries a MAC, but the manifest key is missing',
+  mac_mismatch: 'does not match its MAC (edited after migration wrote it, or signed with another key)',
+});
+
+/**
+ * Why the manifest's file records are not all vouched for by the manifest
+ * key, or null when they are.
+ * @param {Record<string, any>} manifest  a manifest returned by loadManifest
+ * @param {string} manifestPath
+ */
+export function manifestTrustProblem(manifest, manifestPath) {
+  const integrity = manifestIntegrity(manifest);
+  if (integrity.status === 'unverified') {
+    return `The manifest at ${manifestPath} ${UNVERIFIED_REASONS[integrity.reason || 'missing_mac']}`;
+  }
+  const unverified = countUnverifiedRecords(manifest);
+  return unverified > 0
+    ? `${unverified} file record(s) in ${manifestPath} come from a manifest that could not be verified`
+    : null;
+}
+
+/**
+ * Sign and write the manifest, creating the key on the first write.
+ * @param {string} manifestPath
+ * @param {Record<string, any>} manifest  a manifest returned by loadManifest
+ */
 export function saveManifest(manifestPath, manifest) {
+  const context = manifestContext.get(manifest);
+  if (!context) throw new Error('The manifest was not loaded with loadManifest');
+  if (!context.key) context.key = ensureManifestKey(context.paths);
   manifest.updated_at = new Date().toISOString();
-  atomicWriteFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
+  // Sign exactly what a later read parses back.
+  const { integrity: _unused, ...body } = manifest;
+  const data = JSON.parse(JSON.stringify(body));
+  const signed = { ...data, integrity: { algorithm: MANIFEST_MAC_ALGORITHM, mac: computeManifestMac(context.key, data) } };
+  atomicWriteFileSync(manifestPath, `${JSON.stringify(signed, null, 2)}\n`, { mode: 0o600 });
 }
 
 export function ensureDirTracked(dirPath, manifest, manifestPath) {
@@ -158,8 +262,25 @@ export function recordCreatedFile(manifest, filePath, hash) {
   const existing = manifest.created_files.find((f) => normalizePathForCompare(f.path) === norm);
   if (existing) {
     existing.sha256 = hash;
+    delete existing.unverified;
   } else {
     manifest.created_files.push({ path: resolved, sha256: hash });
+  }
+}
+
+/**
+ * Record a file's hash again and clear its unverified mark, keeping whether it
+ * is a created or an overwritten file.
+ * @param {Record<string, any>} manifest
+ * @param {string} filePath
+ * @param {string} hash
+ */
+export function reverifyRecord(manifest, filePath, hash) {
+  const norm = normalizePathForCompare(path.resolve(filePath));
+  for (const rec of [...manifest.created_files, ...manifest.modified_files]) {
+    if (!rec || typeof rec.path !== 'string' || normalizePathForCompare(rec.path) !== norm) continue;
+    rec.sha256 = hash;
+    delete rec.unverified;
   }
 }
 
@@ -173,6 +294,7 @@ export function recordModifiedFile(manifest, filePath, hash, action = 'overwritt
   if (existing) {
     existing.sha256 = hash;
     existing.action = action;
+    delete existing.unverified;
   } else {
     manifest.modified_files.push({ path: resolved, sha256: hash, action });
   }

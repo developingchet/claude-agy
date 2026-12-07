@@ -15,7 +15,7 @@ import {
 } from './fs-utils.mjs';
 import { isRepositoryRoot, linkBelowRoot, unsafeDestinationReason } from './destination-guard.mjs';
 import { isHookConfigPath } from './hooks.mjs';
-import { loadManifest } from './manifest.mjs';
+import { countUnverifiedRecords, loadManifest, manifestIntegrity, manifestTrustProblem } from './manifest.mjs';
 import {
   canonicalAbsolutePath,
   isDangerousRecordPath,
@@ -79,6 +79,8 @@ export function buildUninstallPlan(options = {}) {
     return {
       paths,
       has_manifest: false,
+      manifest_integrity: 'absent',
+      unverified_records: 0,
       plan_id: computePlanId(emptyPayload),
       operations: {
         files_to_remove: [],
@@ -97,7 +99,17 @@ export function buildUninstallPlan(options = {}) {
     };
   }
 
-  const manifest = loadManifest(paths.manifestPath);
+  const manifest = loadManifest(paths);
+  const integrity = manifestIntegrity(manifest).status;
+  const unverifiedRecords = countUnverifiedRecords(manifest);
+  const trustProblem = manifestTrustProblem(manifest, paths.manifestPath);
+  if (trustProblem) {
+    warnings.push({
+      category: 'manifest_integrity',
+      target: paths.manifestPath,
+      message: `${trustProblem}, so its recorded hashes and paths may not be the ones migration wrote. Uninstall still acts only on migration destinations and removes or restores over a file only when it matches its recorded hash; check every remove_file and restore_file in this dry-run.`,
+    });
+  }
 
   const filesToRemove = [];
   const skippedModifiedFiles = [];
@@ -464,6 +476,8 @@ export function buildUninstallPlan(options = {}) {
 
   const hashPayload = {
     mode: 'uninstall',
+    manifest_integrity: integrity,
+    unverified_records: unverifiedRecords,
     refused_records: refusedRecords,
     restore_files: restoreFiles,
     files_to_remove: filesToRemove,
@@ -526,6 +540,8 @@ export function buildUninstallPlan(options = {}) {
   return {
     paths,
     has_manifest: true,
+    manifest_integrity: integrity,
+    unverified_records: unverifiedRecords,
     plan_id: planId,
     operations: {
       restore_files: restoreFiles,

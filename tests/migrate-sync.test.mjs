@@ -453,8 +453,8 @@ test('sync reports a destination that is no regular file, a file edited on both 
     fs.writeFileSync(edited, 'user edit');
     const op = (file, content) => ({ path: file, content, category: 'rules', detail: file });
     const tracked = new Map([
-      [normalizePathForCompare(blocked), { path: blocked, sha256: sha256Hex(Buffer.from('old')), kind: 'created' }],
-      [normalizePathForCompare(edited), { path: edited, sha256: sha256Hex(Buffer.from('old')), kind: 'created' }],
+      [normalizePathForCompare(blocked), { path: blocked, sha256: sha256Hex(Buffer.from('old')), kind: 'created', trusted: true }],
+      [normalizePathForCompare(edited), { path: edited, sha256: sha256Hex(Buffer.from('old')), kind: 'created', trusted: true }],
     ]);
     const res = classifyFileWrites(
       { files_to_write: [op(blocked, 'new'), op(edited, 'new'), op(fresh, 'new')], copied_plugin_files: [] },
@@ -467,6 +467,33 @@ test('sync reports a destination that is no regular file, a file edited on both 
       [edited, 'edited after migration and its source changed too', true],
     ]);
     assert.deepEqual(res.filesToWrite.map((f) => [f.path, f.action, f.sync_status]), [[fresh, 'create', 'added']]);
+  });
+});
+
+test('sync does not trust a recorded hash the manifest key does not vouch for', async () => {
+  await withTempDir(async (dir) => {
+    const paths = destinationPaths(dir);
+    const rules = path.join(paths.geminiConfigDir, 'rules');
+    const edited = path.join(rules, 'edited.md');
+    const same = path.join(rules, 'same.md');
+    fs.mkdirSync(rules, { recursive: true });
+    fs.writeFileSync(edited, 'user edit');
+    fs.writeFileSync(same, 'new');
+    const op = (file, content) => ({ path: file, content, category: 'rules', detail: file });
+    // The recorded hash claims the user's edit is what migration wrote.
+    const tracked = new Map([
+      [normalizePathForCompare(edited), { path: edited, sha256: sha256Hex(Buffer.from('user edit')), kind: 'created', trusted: false }],
+      [normalizePathForCompare(same), { path: same, sha256: sha256Hex(Buffer.from('forged')), kind: 'created', trusted: false }],
+    ]);
+    const operations = { files_to_write: [op(edited, 'new'), op(same, 'new')], copied_plugin_files: [] };
+    const res = classifyFileWrites(operations, tracked, new Set(), paths);
+    assert.deepEqual(res.report.conflicts.map((c) => [c.target, c.take_source_allowed]), [[edited, true]]);
+    assert.match(res.report.conflicts[0].reason, /could not be verified/);
+    assert.deepEqual(res.filesToWrite, []);
+    assert.deepEqual(res.report.updated, []);
+
+    const taken = classifyFileWrites(operations, tracked, new Set([normalizePathForCompare(edited)]), paths);
+    assert.deepEqual(taken.filesToWrite.map((f) => [f.path, f.sync_status]), [[edited, 'taken_from_source']]);
   });
 });
 

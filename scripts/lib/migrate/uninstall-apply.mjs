@@ -70,7 +70,7 @@ export function applyUninstallPlan(options = {}) {
     ...(operations.restore_files || []).map((r) => r.owning_root),
   ]);
   if (backupRecord) {
-    const preManifest = loadManifest(paths.manifestPath);
+    const preManifest = loadManifest(paths);
     preManifest.backups.push(backupRecord);
     saveManifest(paths.manifestPath, preManifest);
   }
@@ -144,7 +144,7 @@ export function applyUninstallPlan(options = {}) {
 
   // 5. Restore files migration overwrote, then update or remove manifest.json
   const skippedJsonFiles = Array.isArray(operations.skipped_json_files) ? operations.skipped_json_files : [];
-  const manifest = loadManifest(paths.manifestPath);
+  const manifest = loadManifest(paths);
   const remainingModified = [];
 
   const keptRecords = new Set();

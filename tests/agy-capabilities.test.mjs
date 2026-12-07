@@ -110,7 +110,10 @@ test('a CLI that cannot be found is reported as not installed instead of failing
 test('provider probes check the adapter flags of every mode and list refused flags', () => {
   const records = probeAllCapabilities({ env: probeEnv(), only: ['codex', 'gemini', 'copilot', 'opencode'] });
   assert.deepEqual(Object.keys(records), ['codex', 'gemini', 'copilot', 'opencode']);
-  assert.equal(records.codex.version, '0.124.0');
+  assert.equal(records.codex.version, '0.174.0');
+  for (const flag of ['--approve-for-me', '--dangerously-bypass-hook-trust', '--trust', '--worktree', '--cyber-access-program']) {
+    assert.ok(records.codex.forbidden_flags_present.includes(flag), flag);
+  }
   assert.equal(records.copilot.version, '1.0.91');
   assert.deepEqual(records.codex.help_args, ['exec', '--help']);
   for (const record of Object.values(records)) {

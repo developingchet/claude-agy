@@ -12,7 +12,7 @@
 import { buildMigrationPlan } from './build-plan.mjs';
 import { parseOnlyGroups } from './cli-args.mjs';
 import { computePlanId, isRegularFile, normalizePathForCompare } from './fs-utils.mjs';
-import { loadManifest } from './manifest.mjs';
+import { countUnverifiedRecords, loadManifest, manifestIntegrity, manifestTrustProblem } from './manifest.mjs';
 import { unsafeDestinationReason } from './destination-guard.mjs';
 import { pickMigrationOptions, restoreMigrationOptions } from './migration-options.mjs';
 import { resolveRuntimePaths } from './path-guard.mjs';
@@ -116,9 +116,11 @@ function bindEntryTargets(expected, entries) {
   }
 }
 
-function syncHashPayload(recorded, operations, expected) {
+function syncHashPayload(recorded, operations, expected, trust) {
   return {
     mode: 'sync',
+    manifest_integrity: trust.status,
+    unverified_records: trust.unverifiedRecords,
     migration_options: recorded,
     files_to_write: operations.files_to_write.map((f) => ({
       path: f.path, action: f.action, content: f.content, containment_root: f.containment_root || null,
@@ -133,6 +135,7 @@ function syncHashPayload(recorded, operations, expected) {
     })),
     removals: operations.removals.map((r) => ({ path: r.path, sha256: r.sha256 })),
     forgotten: operations.forgotten.map((f) => f.path),
+    reverified: operations.reverified.map((r) => ({ path: r.path, sha256: r.sha256 })),
     expected: [...expected.values()]
       .map((e) => [e.path, e.sha256])
       .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
@@ -188,7 +191,26 @@ function plannedChanges(operations) {
     ...operations.forgotten.map((f) => ({
       type: 'drop_manifest_record', target: f.path, sync_status: 'forgotten', detail: 'Drop the manifest record of a file that is gone along with its source',
     })),
+    ...operations.reverified.map((r) => ({
+      type: 'reverify_record', target: r.path, sync_status: 'reverified', new_sha256: r.sha256, detail: `Record the hash again: the destination already holds the new conversion (${shortHash(r.sha256)}), so its record no longer depends on the unverified manifest`,
+    })),
   ];
+}
+
+/**
+ * The warning a dry-run shows when the manifest's recorded hashes are not all
+ * vouched for by the manifest key.
+ * @param {Record<string, any>} manifest
+ * @param {Record<string, any>} paths
+ */
+function integrityNotes(manifest, paths) {
+  const problem = manifestTrustProblem(manifest, paths.manifestPath);
+  if (!problem) return [];
+  return [{
+    category: 'manifest_integrity',
+    target: paths.manifestPath,
+    message: `${problem}, so --sync does not trust those recorded hashes: each such destination that differs from the new conversion is a conflict that needs --take-source, and none is removed when its source is gone. An apply signs the manifest again; each file it writes, and each destination that already holds the new conversion (reverify_record), is trusted from then on.`,
+  }];
 }
 
 /**
@@ -199,13 +221,15 @@ export function buildSyncPlan(options = {}) {
   if (!isRegularFile(paths.manifestPath)) {
     return refuse(`No migration manifest at ${paths.manifestPath}. --sync updates a migration that was already applied; run a normal migration first (a dry-run, then --apply --plan-id <id>).`);
   }
-  const manifest = loadManifest(paths.manifestPath);
+  const manifest = loadManifest(paths);
   if (manifest.apply_state !== 'complete') {
     const state = manifest.apply_state || 'never applied';
     return refuse(`The last migration recorded in ${paths.manifestPath} is "${state}", not complete. --sync needs a completed migration; inspect it with --status and run a normal migration or --restore first.`);
   }
   const index = indexManifestFiles(manifest, paths.manifestPath);
   if (!index.ok) return refuse(index.error);
+  const trust = { status: manifestIntegrity(manifest).status, unverifiedRecords: countUnverifiedRecords(manifest) };
+  const trustNotes = integrityNotes(manifest, paths);
   const resolved = resolveSyncOptions(options, manifest, paths);
   if (!resolved.ok) return resolved;
   const syncOptions = resolved.options;
@@ -247,9 +271,10 @@ export function buildSyncPlan(options = {}) {
     agents_md_appends: entries.agentsMdAppends,
     removals: removed.removals,
     forgotten: removed.forgotten,
+    reverified: files.reverified,
   };
   const recorded = pickMigrationOptions(syncOptions);
-  const planId = computePlanId(syncHashPayload(recorded, operations, expected));
+  const planId = computePlanId(syncHashPayload(recorded, operations, expected, trust));
   const report = {
     ...files.report,
     added: [
@@ -268,6 +293,8 @@ export function buildSyncPlan(options = {}) {
     ok: /** @type {const} */ (true),
     paths: base.paths,
     plan_id: planId,
+    manifest_integrity: trust.status,
+    unverified_records: trust.unverifiedRecords,
     options: syncOptions,
     flags_source: resolved.source,
     migration_flags: recorded,
@@ -277,8 +304,8 @@ export function buildSyncPlan(options = {}) {
     expected_hashes: expected,
     planned_changes: plannedChanges(operations),
     sync: report,
-    compatibility_warnings: [...resolved.notes, ...base.compatibility_warnings],
-    you_check: [...resolved.notes, ...files.youCheck, ...removed.youCheck, ...base.you_check],
+    compatibility_warnings: [...trustNotes, ...resolved.notes, ...base.compatibility_warnings],
+    you_check: [...trustNotes, ...resolved.notes, ...files.youCheck, ...removed.youCheck, ...base.you_check],
     stays_behind: base.stays_behind,
     skipped_denied: base.skipped_denied,
   };

@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { isDirectory, normalizePathForCompare } from './fs-utils.mjs';
-import { loadManifest } from './manifest.mjs';
+import { countUnverifiedRecords, loadManifest, manifestIntegrity, manifestTrustProblem } from './manifest.mjs';
 import { isInsideRoot, resolveRuntimePaths } from './path-guard.mjs';
 
 const BACKUP_ID_RE = /^[A-Za-z0-9._-]+$/;
@@ -32,7 +32,7 @@ export function listBackupRecords(paths) {
     });
   };
 
-  const manifest = loadManifest(paths.manifestPath);
+  const manifest = loadManifest(paths);
   for (const record of manifest.backups) add(record);
 
   if (isDirectory(paths.backupsRoot)) {
@@ -65,10 +65,14 @@ export function findBackupRecord(records, rawId) {
 
 export function buildStatusReport(options = {}) {
   const paths = resolveRuntimePaths(options);
-  const manifest = loadManifest(paths.manifestPath);
+  const manifest = loadManifest(paths);
   const backups = listBackupRecords(paths);
+  const integrity = manifestIntegrity(manifest);
+  const unverifiedRecords = countUnverifiedRecords(manifest);
+  const trustProblem = manifestTrustProblem(manifest, paths.manifestPath);
   const summaryLines = [
     `Migration status (${paths.manifestPath})`,
+    `Manifest integrity: ${integrity.status}${integrity.reason ? ` (${integrity.reason})` : ''}${unverifiedRecords > 0 ? `, ${unverifiedRecords} unverified file record(s)` : ''}`,
     `Apply state: ${manifest.apply_state || 'never applied'}`,
     `Last plan ID: ${manifest.last_plan_id || 'none'}`,
     `Created files: ${manifest.created_files.length}`,
@@ -86,6 +90,17 @@ export function buildStatusReport(options = {}) {
     ok: true,
     mode: 'status',
     manifest_path: paths.manifestPath,
+    manifest_key_path: paths.manifestKeyPath,
+    manifest_integrity: integrity.status,
+    manifest_integrity_reason: integrity.reason,
+    unverified_records: unverifiedRecords,
+    compatibility_warnings: trustProblem
+      ? [{
+        category: 'manifest_integrity',
+        target: paths.manifestPath,
+        message: `${trustProblem}. --sync treats those recorded hashes as untrusted, and --uninstall and --restore warn before acting on them; the next applied migration or sync signs the manifest again.`,
+      }]
+      : [],
     manifest: {
       version: manifest.version,
       created_at: manifest.created_at,

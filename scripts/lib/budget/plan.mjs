@@ -7,7 +7,7 @@
 // above its limit by up to one step.
 
 import { CliError, EXIT } from '../cli.mjs';
-import { familyForModel, loadCostTable, ratesForFamily } from './pricing.mjs';
+import { familyForModel, loadCostTable, priceInfoForFamily, ratesForFamily } from './pricing.mjs';
 import { readQuotaCache } from './quota.mjs';
 import { createBudgetMeter, hasBudget } from './usage.mjs';
 
@@ -17,7 +17,7 @@ export const BUDGET_STATUS = 'BUDGET_EXCEEDED';
  * @typedef {import('./usage.mjs').BudgetLimits} BudgetLimits
  * @typedef {import('./usage.mjs').BudgetMeter} BudgetMeter
  * @typedef {{group: string | null, remaining_percent: number | null, source: 'cache' | 'unknown', age_seconds?: number, reason?: string, groups_checked?: string[]}} QuotaCheck
- * @typedef {{model: string | null, family: string, usd_per_mtok: import('./usage.mjs').PriceRates, source: string}} PriceInfo
+ * @typedef {import('./pricing.mjs').PriceInfo} PriceInfo
  * @typedef {{limits: BudgetLimits, meter: BudgetMeter, price: PriceInfo | null, quota: QuotaCheck | null}} BudgetPlan
  */
 
@@ -139,12 +139,12 @@ export function resolveBudgetPlan({ opts, providerId, env = process.env, warning
       const subject = model ? `model "${model}"` : 'the default model (no --model or default_model)';
       const why = family ? `its family "${family.id}" has no price_usd_per_mtok` : 'it matches no family';
       throw new CliError(
-        `--max-cost needs a price to estimate from, and ${subject} has none: ${why} in the cost table (scripts/lib/orchestrate/models.json). The cost is not guessed. Hint: Pass --model with a priced family, add price_usd_per_mtok to the family, or use --max-tokens.`,
+        `--max-cost needs a price to estimate from, and ${subject} has none: ${why} in the cost table (scripts/lib/orchestrate/models.json). The cost is not guessed. Hint: Pass --model with a priced family, add price_usd_per_mtok with its price_source to the family, or use --max-tokens.`,
         EXIT.USAGE_ERROR,
         'USAGE_ERROR',
       );
     }
-    price = { model, family: family.id, usd_per_mtok: rates, source: 'models.json' };
+    price = priceInfoForFamily(family, model, rates);
   }
   /** @type {BudgetPlan} */
   const plan = { limits, meter: createBudgetMeter({ limits, rates }), price, quota: null };
@@ -177,7 +177,7 @@ export function applyBudgetOutcome(outcome, plan, run) {
   const used = plan.meter.snapshot().used;
   const what = which === 'tokens'
     ? `Token budget exceeded: ${used.tokens} tokens (input + output + thinking) used against --max-tokens ${plan.limits.tokens}.`
-    : `Cost budget exceeded: an estimated $${used.cost_usd} used against --max-cost $${plan.limits.cost_usd} (prices of the ${plan.price?.family} family in models.json).`;
+    : `Cost budget exceeded: an estimated $${used.cost_usd} used against --max-cost $${plan.limits.cost_usd} (API list prices of the ${plan.price?.family} family in models.json, not the amount charged).`;
   const how = run.budgetStopped
     ? ' The process tree was stopped. Usage is reported after each step, so the last step can overshoot the limit.'
     : ' The usage arrived only after the turn had finished, so the budget could not stop it.';

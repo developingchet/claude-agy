@@ -9,11 +9,11 @@ import { EXIT, emitJson, fail, readJsonFileSafe } from './cli.mjs';
 import {
   containmentPlatform,
   containmentProvenance,
-  createdProtectedFiles,
   createSpawnWrapper,
   prepareContainment,
 } from './containment/index.mjs';
-import { captureRunRepoGuard, changedGitControls, gitProtectPaths, hardenedGitRunner } from './containment/git-guard.mjs';
+import { captureRunRepoGuard, changedGitControls, gitHookDirs, gitProtectPaths, hardenedGitRunner } from './containment/git-guard.mjs';
+import { quarantineCreatedConfig } from './containment/quarantine.mjs';
 import { tryParseJsonFromResponse } from './envelope.mjs';
 import { snapshotGitWorkspace } from './git-snapshot.mjs';
 import {
@@ -150,6 +150,24 @@ async function runStreamJsonTransport(ctx) {
   }
 }
 
+/**
+ * Warnings for configuration a contained run created.
+ * @param {ReturnType<typeof quarantineCreatedConfig>} quarantine
+ * @returns {string[]}
+ */
+function quarantineWarnings(quarantine) {
+  const out = [];
+  if (quarantine.quarantined.length > 0) {
+    const moves = quarantine.quarantined.map((q) => `${q.path} -> ${q.moved_to}`).join(', ');
+    out.push(`QUARANTINED CONFIGURATION: the contained run created configuration a later run of the CLI would load; it was moved aside unread (${moves}). Inspect it before renaming it back.`);
+  }
+  if (quarantine.failed.length > 0) {
+    const failed = quarantine.failed.map((f) => `${f.path} (${f.error})`).join(', ');
+    out.push(`UNPROTECTED CONFIGURATION CREATED: the contained run created ${failed}, which could not be moved aside and which a later uncontained run of the CLI loads. Inspect or remove it before running the CLI without containment.`);
+  }
+  return out;
+}
+
 // The repository's git controls are recorded before the run, so host git
 // after the run can refuse a tree the agent reconfigured.
 function prepareRunGit(absCwd, opts, preWarnings) {
@@ -248,6 +266,10 @@ export async function cmdRun(argv) {
   let progressTracker = null;
   /** @type {ReturnType<typeof createStreamProgressEmitter> | null} */
   let streamProgress = null;
+  // Set once a contained CLI may have run, cleared once its configuration
+  // was checked; the finally block checks it when the run ends by an error.
+  /** @type {import('./containment/index.mjs').ContainmentPlan | null} */
+  let pendingQuarantine = null;
 
   try {
     const absCancelFile = opts.cancelFile !== null ? validateFilePath(opts.cancelFile, '--cancel-file') : null;
@@ -331,7 +353,9 @@ export async function cmdRun(argv) {
 
     const wrapSpawn = createSpawnWrapper(containPlan, [execCwd, ...absAddDirs], {
       gitProtectPaths: gitCtx?.guard ? gitProtectPaths(gitCtx.guard) : [],
+      gitHookDirs: gitCtx?.guard ? gitHookDirs(gitCtx.guard) : [],
     });
+    pendingQuarantine = containPlan;
     const turnCtx = {
       opts, resolved, execCwd, effectivePrompt, cleanEnv, absCancelFile, absAddDirs, parsedSchema, validatedSchema,
       syncedPerms, preWarnings, progressTracker, streamProgress, journal, homeDir, sandbox, wrapSpawn, budgetPlan,
@@ -362,10 +386,10 @@ export async function cmdRun(argv) {
     if (changedFiles?.git_config_changed) {
       preWarnings.push(`The run changed git configuration, hooks or attributes (${changedFiles.git_config_changed.join(', ')}); changed files were not collected. Inspect these files before running git in this workspace.`);
     }
-    const createdConfigFiles = createdProtectedFiles(containPlan);
-    if (createdConfigFiles.length > 0) {
-      preWarnings.push(`UNPROTECTED CONFIGURATION CREATED: the contained run created ${createdConfigFiles.join(', ')}, which a later uncontained run of the CLI loads. Inspect or remove them before running the CLI without containment.`);
-    }
+    pendingQuarantine = null;
+    const quarantine = quarantineCreatedConfig(containPlan);
+    preWarnings.push(...quarantineWarnings(quarantine));
+    const createdConfigFiles = quarantine.failed.map((f) => f.path);
     const baseOutcome = isAgy
       ? applyClientOutcome(
         classifyOutcome({ ...run, parsedSchema, readOnly: opts.readOnly }),
@@ -392,7 +416,7 @@ export async function cmdRun(argv) {
       agyVersion, resumedFrom, diffSummary, syncedPerms, absCwd, durationMs,
       providerVersion: prepared?.version ?? null,
       providerModeEnforcement: isAgy ? null : adapter.modes[prepared?.mode ?? 'read-only'].enforcement,
-      containment: containmentProvenance(containPlan, { createdConfigFiles }),
+      containment: containmentProvenance(containPlan, { createdConfigFiles, quarantinedConfigFiles: quarantine.quarantined }),
       budget,
     });
     // The diff is taken once the envelope names what a policy refused, so
@@ -428,6 +452,9 @@ export async function cmdRun(argv) {
     emitJson(envelope, opts.pretty);
     return outcome.exitCode;
   } finally {
+    if (pendingQuarantine) {
+      for (const warning of quarantineWarnings(quarantineCreatedConfig(pendingQuarantine))) process.stderr.write(`${warning}\n`);
+    }
     streamProgress?.stop();
     progressTracker?.stop();
     isolatedSnap?.cleanup();

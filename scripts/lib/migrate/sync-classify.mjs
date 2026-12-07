@@ -6,7 +6,9 @@
  * (the current source), the content the last apply wrote (the manifest), and
  * the destination as it is on disk. A source change shows as a fresh hash that
  * differs from the recorded one; a user edit shows as a destination that
- * differs from the recorded one.
+ * differs from the recorded one. A recorded hash the manifest key does not
+ * vouch for is ignored: a destination that differs from the fresh content is
+ * then a conflict, and a file whose source is gone is kept.
  */
 
 import fs from 'node:fs';
@@ -55,6 +57,7 @@ function emptyReport() {
     conflicts: [],
     destination_deleted: [],
     kept_user_edits: [],
+    reverified: [],
     source_removed_kept: [],
     user_removed_entries: [],
     forgotten: [],
@@ -87,6 +90,14 @@ function decideFile(freshHash, state, rec, take, unsafe) {
     }
     return { status: 'recreated', write: true };
   }
+  if (!rec.trusted) {
+    // The recorded hash is not vouched for by the manifest key, so it cannot
+    // tell a destination migration wrote from one the user edited.
+    if (freshHash === state.sha256) return { status: 'unchanged', write: false };
+    return take
+      ? { status: 'taken_from_source', write: true }
+      : { status: 'conflict', write: false, reason: 'the manifest could not be verified, so its recorded hash is not trusted, and the destination differs from the new conversion', takeAllowed: true };
+  }
   if (state.sha256 === rec.sha256) {
     return freshHash === state.sha256 ? { status: 'unchanged', write: false } : { status: 'updated', write: true };
   }
@@ -113,6 +124,10 @@ const YOU_CHECK_MESSAGES = Object.freeze({
  * recorded and the hash the write would produce, so each overwrite can be
  * checked in the dry-run: the recorded hash comes from the writable manifest.
  *
+ * An untrusted record whose destination already holds exactly the new
+ * conversion is returned in `reverified`: its hash can be recorded again
+ * without trusting the manifest, which clears the record's unverified mark.
+ *
  * @param {Record<string, any>} operations  the fresh plan's operations
  * @param {Map<string, TrackedFile>} tracked
  * @param {Set<string>} takeSource  normalized --take-source paths
@@ -126,6 +141,7 @@ export function classifyFileWrites(operations, tracked, takeSource, paths) {
   /** @type {Map<string, { path: string, sha256: string | null }>} */
   const expected = new Map();
   const takenSources = new Set();
+  const reverified = [];
 
   const candidates = [
     ...operations.files_to_write.map((op) => ({ op, target: op.path, freshHash: sha256Hex(Buffer.from(op.content, 'utf8')), list: filesToWrite })),
@@ -136,7 +152,14 @@ export function classifyFileWrites(operations, tracked, takeSource, paths) {
     const state = destinationState(target);
     const rec = tracked.get(norm);
     const decision = decideFile(freshHash, state, rec, takeSource.has(norm), unsafeDestinationReason(target, paths));
-    if (decision.status === 'unchanged') continue;
+    if (decision.status === 'unchanged') {
+      if (rec && !rec.trusted) {
+        reverified.push({ path: target, sha256: freshHash });
+        report.reverified.push({ target, category: op.category, current_sha256: state.sha256, recorded_sha256: rec.sha256 });
+        expected.set(norm, { path: target, sha256: stateFingerprint(state) });
+      }
+      continue;
+    }
     const item = {
       target,
       category: op.category,
@@ -167,7 +190,7 @@ export function classifyFileWrites(operations, tracked, takeSource, paths) {
       : { ...op, ...digests, sync_status: decision.status });
     expected.set(norm, { path: target, sha256: stateFingerprint(state) });
   }
-  return { filesToWrite, copiedFiles, expected, report, youCheck, takenSources };
+  return { filesToWrite, copiedFiles, expected, report, youCheck, takenSources, reverified };
 }
 
 function sameEntryPath(a, b) {
@@ -259,6 +282,8 @@ export function classifyRemovals({ created, modified, produced, paths, planRepos
     if (state.kind === 'missing') {
       forgotten.push({ path: target });
       report.forgotten.push({ target });
+    } else if (!rec.trusted) {
+      keep(target, 'its source is gone, but the manifest could not be verified, so the file cannot be shown to be as migration wrote it; remove it by hand if it is no longer wanted');
     } else if (state.kind === 'other') {
       keep(target, 'its source is gone, but the destination is no longer a regular file');
     } else if (state.sha256 !== rec.sha256) {

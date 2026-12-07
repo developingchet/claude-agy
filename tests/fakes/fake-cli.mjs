@@ -21,6 +21,8 @@
 // version, help or model-listing invocation: argv, working directory and the
 // same environment subset.
 // FAKE_PROVIDER_HELP_OMIT drops comma-separated flags from the help text.
+// FAKE_PROVIDER_LOADER_ERROR=1 makes every invocation fail the way a binary
+// fails when the dynamic loader cannot find one of its shared libraries.
 
 import fs from 'node:fs';
 
@@ -43,14 +45,17 @@ function logCommand(argv) {
 }
 
 const HELP_FLAGS = {
-  codex: ['--sandbox', '--json', '--model', '--config', '--add-dir', '--skip-git-repo-check', '--cd', '--color', '--ignore-rules'],
+  codex: [
+    '--sandbox', '--json', '--model', '--config', '--add-dir', '--skip-git-repo-check', '--cd', '--color', '--ignore-rules',
+    '--approve-for-me', '--dangerously-bypass-hook-trust', '--trust', '--worktree', '--cyber-access-program',
+  ],
   gemini: ['--approval-mode', '--output-format', '--admin-policy', '--allowed-mcp-server-names', '--model', '--resume', '--include-directories', '--sandbox', '--yolo'],
   copilot: ['--prompt', '--output-format', '--available-tools', '--deny-tool', '--session-id', '--resume', '--disallow-temp-dir', '--no-ask-user', '--allow-tool', '--sandbox', '--add-dir', '--model', '--disable-builtin-mcps', '--no-color'],
   opencode: ['--standalone', '--format', '--session', '--model', '--auto'],
 };
 
 const VERSIONS = {
-  codex: 'codex-cli 0.124.0',
+  codex: 'codex-cli 0.174.0',
   gemini: '0.39.0',
   copilot: 'GitHub Copilot CLI 1.0.91.',
   opencode: '2.0.32',
@@ -249,7 +254,11 @@ function isHelp(id, argv) {
 
 function listModels(id, argv) {
   if (id === 'codex' && argv[0] === 'debug' && argv[1] === 'models') {
-    out({ models: [{ slug: 'gpt-5.4' }, { slug: 'gpt-5.4-mini' }] });
+    out({ models: [
+      { slug: 'gpt-5.4', visibility: 'list' },
+      { slug: 'gpt-5.4-mini', visibility: 'list' },
+      { slug: 'codex-auto-review', visibility: 'hide' },
+    ] });
     return true;
   }
   if (id === 'opencode' && argv[0] === 'models') {
@@ -262,6 +271,11 @@ function listModels(id, argv) {
 /** @param {'codex' | 'gemini' | 'copilot' | 'opencode'} id */
 export function runFake(id) {
   const argv = process.argv.slice(2);
+  if (process.env.FAKE_PROVIDER_LOADER_ERROR === '1') {
+    process.stderr.write(`${id}: error while loading shared libraries: libfake.so.3: cannot open shared object file: No such file or directory\n`);
+    process.exitCode = 127;
+    return;
+  }
   if (argv.length === 1 && (argv[0] === '--version' || argv[0] === '-V')) {
     logCommand(argv);
     process.stdout.write(`${VERSIONS[id]}\n`);

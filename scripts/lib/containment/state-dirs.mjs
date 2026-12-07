@@ -10,8 +10,8 @@
 // hooks, commands, skills, agents, policies, trusted folders, global
 // instructions, plugins and downloaded tools) is protected: an existing path
 // is mounted read-only over the state directory, a missing directory is
-// covered by an empty read-only tmpfs, and a missing file is reported if the
-// run creates it (see index.mjs). The lists cover the locations the sources
+// covered by an empty read-only tmpfs, and a missing file that the run
+// creates is moved aside after the run (see quarantine.mjs). The lists cover the locations the sources
 // below document; a CLI release that reads configuration from a new place is
 // not protected until the list is extended.
 //
@@ -23,7 +23,10 @@
 //   .env, commands/, extensions/, policies/, skills/, agents/),
 //   https://github.com/google-gemini/gemini-cli/blob/main/docs/get-started/configuration.md
 // - Codex: $CODEX_HOME, default ~/.codex (config.toml, AGENTS.md, hooks.json,
-//   rules/, prompts/, skills/), https://github.com/openai/codex/blob/main/docs/config.md
+//   rules/, prompts/, skills/), https://github.com/openai/codex/blob/main/docs/config.md;
+//   the standalone installer keeps the releases it runs, and the `current`
+//   link to one of them, in packages/standalone/, so packages/ is protected
+//   like configuration.
 // - GitHub Copilot CLI: $COPILOT_HOME, default ~/.copilot (config.json,
 //   mcp-config.json, agents/, skills/, hooks/, pkg/),
 //   https://github.com/github/copilot-cli
@@ -113,7 +116,7 @@ export function cliStateLayout(providerId, { homeDir, env }) {
         protected: protect(
           codexHome,
           ['config.toml', 'AGENTS.md', 'AGENTS.override.md', 'hooks.json'],
-          ['rules', 'prompts', 'skills', 'agents', 'plugins'],
+          ['rules', 'prompts', 'skills', 'agents', 'plugins', 'packages'],
         ),
         envKeys: ['CODEX_HOME'],
       };

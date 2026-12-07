@@ -48,7 +48,8 @@ function setup() {
 }
 
 function plantHookAndFsmonitor(repo, trap) {
-  fs.writeFileSync(path.join(repo, '.git', 'hooks', 'post-checkout'), `#!/bin/sh\n${trap('post-checkout')}\n`);
+  // Git runs a hook only when it is executable.
+  fs.writeFileSync(path.join(repo, '.git', 'hooks', 'post-checkout'), `#!/bin/sh\n${trap('post-checkout')}\n`, { mode: 0o755 });
   runGit(repo, ['config', 'core.fsmonitor', trap('fsmonitor')]);
 }
 
@@ -273,6 +274,32 @@ test('a config file included through another included file is guarded', () => {
     assert.deepEqual(guardChanges(guard), []);
     fs.appendFileSync(second, '[core]\n\tfsmonitor = true\n');
     assert.deepEqual(guardChanges(guard), [path.resolve(second)]);
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+test('a hook added during a task is reported, with no hooks directory before and in a configured core.hooksPath', () => {
+  const { dir, repo } = setup();
+  try {
+    const hooks = path.join(repo, '.git', 'hooks');
+    fs.rmSync(hooks, { recursive: true, force: true });
+    const guard = captureRepoGuard(repo);
+    assert.deepEqual(guard.hookDirs, [path.resolve(hooks)]);
+    fs.mkdirSync(hooks);
+    fs.writeFileSync(path.join(hooks, 'pre-commit'), '#!/bin/sh\nexit 0\n');
+    assert.deepEqual(guardChanges(guard), [path.resolve(hooks), path.resolve(hooks, 'pre-commit')]);
+
+    const shared = path.join(repo, '.githooks');
+    fs.mkdirSync(shared);
+    fs.writeFileSync(path.join(shared, 'pre-push'), '#!/bin/sh\nexit 0\n');
+    runGit(repo, ['config', 'core.hooksPath', '.githooks']);
+    const configured = captureRepoGuard(repo);
+    assert.deepEqual(configured.hookDirs, [path.resolve(hooks), path.resolve(shared)]);
+    assert.deepEqual(guardChanges(configured), []);
+    fs.appendFileSync(path.join(shared, 'pre-push'), 'touch /tmp/x\n');
+    fs.writeFileSync(path.join(shared, 'post-checkout'), '#!/bin/sh\nexit 0\n');
+    assert.deepEqual(guardChanges(configured), [path.resolve(shared, 'post-checkout'), path.resolve(shared, 'pre-push')]);
   } finally {
     removeTempDir(dir);
   }

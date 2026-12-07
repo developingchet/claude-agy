@@ -124,6 +124,7 @@ function createWriteRecorder(operations, manifest) {
 export function executeMigrationPlan(plan, options, hooks = {}) {
   const { paths, operations } = plan;
   const extraBackupTargets = hooks.extraBackupTargets || [];
+  const manifest = loadManifest(paths);
   const backupRecord = createBackupSnapshot(paths.backupsRoot, backupTargets(operations, extraBackupTargets), [
     paths.homeDir,
     paths.geminiConfigDir,
@@ -131,7 +132,6 @@ export function executeMigrationPlan(plan, options, hooks = {}) {
     ...operations.files_to_write.map((f) => f.containment_root),
     ...operations.agents_md_appends.map((a) => a.containment_root),
   ]);
-  const manifest = loadManifest(paths.manifestPath);
   manifest.apply_state = 'in_progress';
   if (backupRecord) {
     manifest.backups.push(backupRecord);

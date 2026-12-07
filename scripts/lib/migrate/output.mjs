@@ -171,6 +171,9 @@ export function formatUninstallSummary(mode, plan, applyResult, options) {
   if (mode === 'uninstall-dry-run') {
     lines.push(`Uninstall DRY-RUN complete (plan_id: ${plan.plan_id}). No files were modified.`);
     lines.push(`Planned removals/edits: ${plan.planned_changes.length}`);
+    if (plan.manifest_integrity !== 'verified' || plan.unverified_records > 0) {
+      lines.push(`WARNING: manifest integrity ${plan.manifest_integrity}, ${plan.unverified_records} unverified file record(s); see compatibility_warnings.`);
+    }
     if (plan.operations.skipped_modified_files.length > 0) {
       lines.push(
         `Preserved user-modified files (will NOT be deleted): ${plan.operations.skipped_modified_files.length}`

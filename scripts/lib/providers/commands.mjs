@@ -6,7 +6,7 @@
 import { probeContainmentReadiness, probeProviderCapabilities } from '../capabilities.mjs';
 import { ANSI_ESCAPE_RE, CliError, EXIT, fail } from '../cli.mjs';
 import { resolveCacheDirForIo } from '../host-env.mjs';
-import { buildProviderEnv, detectProviderAmbientEnv, probeProvider, providerCommandEnv, runProviderCommandSync } from './common.mjs';
+import { buildProviderEnv, detectProviderAmbientEnv, dynamicLoaderError, probeProvider, providerCommandEnv, runProviderCommandSync } from './common.mjs';
 import { getProvider } from './index.mjs';
 
 /** @typedef {import('./interface.mjs').ProviderAdapter} ProviderAdapter */
@@ -60,7 +60,9 @@ function classifyListingError(adapter, text) {
 }
 
 /**
- * Lists a provider's models with its own listing command.
+ * Lists a provider's models with its own listing command. An adapter whose
+ * listing is a catalog rather than the signed-in account's models says so in
+ * `catalog` and a warning.
  *
  * @param {string} providerId
  * @returns {Record<string, unknown>}
@@ -82,13 +84,22 @@ export function providerModelCatalog(providerId) {
   if (res.error && /** @type {NodeJS.ErrnoException} */ (res.error).code === 'ETIMEDOUT') {
     return { ok: false, status: 'TIMEOUT', exit_code: EXIT.TIMEOUT, provider: adapter.id, models: [], error: `${adapter.displayName} model listing timed out` };
   }
+  const loaderError = res.status !== 0 ? dynamicLoaderError(adapter.displayName, `${errText}\n${raw}`) : null;
+  if (loaderError) {
+    return { ok: false, status: 'AGY_MISSING', exit_code: EXIT.AGY_MISSING, provider: adapter.id, models: [], error: loaderError };
+  }
   if (res.status !== 0) {
     const { status, exit_code: exitCode, hint } = classifyListingError(adapter, `${raw}\n${errText}`);
     const base = errText || res.error?.message || `${modelsArgs.join(' ')} exited ${res.status}`;
     return { ok: false, status, exit_code: exitCode, provider: adapter.id, models: [], error: hint ? `${base}. ${hint}` : base };
   }
   const models = parseModels(raw).map((slug) => ({ slug, name: slug }));
-  return { ok: true, status: 'SUCCESS', exit_code: EXIT.SUCCESS, provider: adapter.id, models, cached: false };
+  const catalog = {
+    source: [adapter.id, ...modelsArgs].join(' '),
+    account_checked: adapter.modelsCatalog?.accountChecked ?? null,
+  };
+  const warnings = adapter.modelsCatalog?.note ? [adapter.modelsCatalog.note] : [];
+  return { ok: true, status: 'SUCCESS', exit_code: EXIT.SUCCESS, provider: adapter.id, models, cached: false, catalog, warnings };
 }
 
 /**
@@ -141,6 +152,8 @@ export function providerDoctorReport(providerId, meta = {}) {
   const cleanEnv = buildProviderEnv(adapter.scrubEnvKeys);
   const cacheDir = resolveCacheDirForIo();
   let anyUsable = false;
+  /** @type {string | null} */
+  let loaderError = null;
   for (const mode of MODES) {
     const support = adapter.modes[mode];
     if (!support.supported) {
@@ -152,6 +165,7 @@ export function providerDoctorReport(providerId, meta = {}) {
     const usable = probe.help_ok && probe.missing_flags.length === 0;
     anyUsable = anyUsable || usable;
     report.modes[mode] = { supported: true, usable, enforcement: support.enforcement, missing_flags: probe.missing_flags };
+    if (probe.loader_error) loaderError ??= probe.error;
     if (!probe.help_ok) warnings.push(`${adapter.helpArgs.join(' ')} failed: ${probe.error}`);
     else if (!usable) warnings.push(`${mode} runs are refused: this build does not expose ${probe.missing_flags.join(', ')}`);
   }
@@ -163,6 +177,10 @@ export function providerDoctorReport(providerId, meta = {}) {
     report.ok = true;
     report.status = 'SUCCESS';
     report.exit_code = EXIT.SUCCESS;
+  } else if (loaderError) {
+    report.status = 'AGY_MISSING';
+    report.exit_code = EXIT.AGY_MISSING;
+    report.error = loaderError;
   } else {
     report.status = 'CLI_FLAG_ERROR';
     report.exit_code = EXIT.CLI_FLAG_ERROR;

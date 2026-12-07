@@ -6,7 +6,8 @@
  * safe path and a SHA-256 hash, a path may be recorded once (identical
  * duplicates are merged), and no path may be both created and overwritten.
  * Anything else makes the manifest invalid, and sync refuses it rather than
- * stopping partway through an apply.
+ * stopping partway through an apply. A record the manifest key does not vouch
+ * for (marked `unverified` by loadManifest) is indexed as untrusted.
  */
 
 import path from 'node:path';
@@ -17,7 +18,7 @@ import { isDangerousRecordPath } from './path-guard.mjs';
 const SHA256_RE = /^[0-9a-f]{64}$/;
 
 /**
- * @typedef {{ path: string, sha256: string, kind: 'created' | 'modified', action?: string }} TrackedFile
+ * @typedef {{ path: string, sha256: string, kind: 'created' | 'modified', trusted: boolean, action?: string }} TrackedFile
  * @typedef {{ ok: true, tracked: Map<string, TrackedFile>, created: TrackedFile[], modified: TrackedFile[] }
  *   | { ok: false, error: string }} ManifestIndex
  */
@@ -36,10 +37,11 @@ function indexList(records, kind, index, listName) {
     if (existing) {
       if (existing.kind !== kind) return `${rec.path} is recorded as both created and overwritten`;
       if (existing.sha256 !== rec.sha256) return `${listName} records ${rec.path} twice with different hashes`;
+      if (rec.unverified === true) existing.trusted = false;
       continue;
     }
     /** @type {TrackedFile} */
-    const entry = { path: path.resolve(rec.path), sha256: rec.sha256, kind };
+    const entry = { path: path.resolve(rec.path), sha256: rec.sha256, kind, trusted: rec.unverified !== true };
     if (typeof rec.action === 'string') entry.action = rec.action;
     index.set(key, entry);
     list.push(entry);

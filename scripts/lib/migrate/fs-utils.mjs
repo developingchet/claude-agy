@@ -52,7 +52,7 @@ function canonicalize(value) {
   return value;
 }
 
-function canonicalJson(value) {
+export function canonicalJson(value) {
   return JSON.stringify(canonicalize(value));
 }
 

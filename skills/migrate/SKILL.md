@@ -46,7 +46,7 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/migrate.mjs" --status [--json | --human]
    ```text
    node "${CLAUDE_PLUGIN_ROOT}/scripts/migrate.mjs" [flags...]
    ```
-   For `--sync`, also present `sync` (`added`, `updated`, `recreated`, `removed`, `conflicts`, `destination_deleted`, `kept_user_edits`, `user_removed_entries`).
+   For `--sync`, also present `sync` (`added`, `updated`, `recreated`, `removed`, `conflicts`, `destination_deleted`, `kept_user_edits`, `user_removed_entries`). For `--sync`, `--uninstall` and `--restore`, state `manifest_integrity`; when it is not `verified`, or `unverified_records` is above zero, quote the `manifest_integrity` warning: the manifest may have been edited outside a migration.
 3. **Stop and end the turn.** Ask the user to confirm `plan_id`.
 
 ### Turn 2 — Apply After Confirmation

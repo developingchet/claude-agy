@@ -127,6 +127,28 @@ test('an uncontained run that plants a git filter gets no changed-file collectio
   });
 });
 
+test('an uncontained run that adds a git hook in a repository without a hooks directory is reported and its changes are not collected', async () => {
+  await withTempDir(async (dir) => {
+    const repo = makeRepo(dir);
+    fs.rmSync(path.join(repo, '.git', 'hooks'), { recursive: true, force: true });
+    const promptPath = writePromptFile(dir, 'Change app.js');
+    const res = await runWrapperAsync(['run', '--prompt-file', promptPath, '--cwd', repo], {
+      env: {
+        FAKE_AGY_MUTATE_JSON: JSON.stringify([
+          { op: 'write', path: '.git/hooks/pre-commit', content: '#!/bin/sh\nexit 0\n' },
+          { op: 'append', path: 'app.js', content: 'export const b = 2;\n' },
+        ]),
+      },
+    });
+    assert.equal(res.code, 0, res.stdout + res.stderr);
+    const cf = res.json.changed_files;
+    assert.equal(cf.skipped, true);
+    assert.equal(cf.diff, undefined);
+    assert.deepEqual(cf.git_config_changed.map((p) => path.relative(repo, p).replace(/\\/g, '/')), ['.git/hooks', '.git/hooks/pre-commit']);
+    assert.ok(res.json.warnings.some((w) => /changed git configuration, hooks or attributes/.test(w)), JSON.stringify(res.json.warnings));
+  });
+});
+
 test('git is never asked to diff a file a policy refused, and changed paths are read as literal pathspecs', () => {
   return withTempDir(async (dir) => {
     const repo = makeRepo(dir);

@@ -3,13 +3,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
+import { classifyOutcome } from '../scripts/lib/classify.mjs';
 import { CliError, EXIT } from '../scripts/lib/cli.mjs';
 import { parseRunArgs } from '../scripts/lib/run-args.mjs';
 import { classifyProviderOutcome } from '../scripts/lib/providers/classify.mjs';
 import {
   buildProviderEnv,
   detectProviderAmbientEnv,
+  dynamicLoaderError,
   resolveNpmPackageBin,
   resolveProviderBinary,
 } from '../scripts/lib/providers/common.mjs';
@@ -381,6 +384,108 @@ test('binary resolution never runs a .cmd shim and follows the npm package entry
     assert.equal(resolveNpmPackageBin(dir, '@openai/codex', 'codex', 'win32'), null);
     const viaEnv = cliErrorOf(() => resolveProviderBinary(spec, { env: { CODEX_BIN: path.join(dir, 'codex.cmd') }, platform: 'win32' }));
     assert.match(viaEnv.message, /cannot be a \.cmd/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('codex approval-review, hook-trust, project-trust, worktree and access-program flags are refused', () => {
+  const added = ['--approve-for-me', '--dangerously-bypass-hook-trust', '--trust', '--worktree', '--cyber-access-program'];
+  for (const flag of [...added, '--full-auto']) {
+    assert.ok(forbiddenFlagProviders(flag).includes('codex'), `${flag} not listed for codex`);
+    const err = cliErrorOf(() => parseRunArgs(['--prompt', 'x', '--provider', 'codex', flag]));
+    assert.equal(err.exitCode, EXIT.USAGE_ERROR, flag);
+    assert.match(err.message, /Forbidden flag/);
+  }
+  for (const mode of ['read-only', 'workspace-write']) {
+    const { args } = getProvider('codex').buildArgs(baseInput({ mode, model: 'gpt-5.4-mini', resume: '0f8fad5b-d9cb-469f-a165-70867728950e' }));
+    for (const flag of [...added, '--full-auto', '--dangerously-bypass-approvals-and-sandbox']) {
+      assert.ok(!args.includes(flag), `${mode} run passes ${flag}`);
+    }
+  }
+});
+
+test('the Mod refuses every long flag the provider forbidden lists name', () => {
+  const src = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'hooks', 'register.mjs'), 'utf8');
+  const block = /const FORBIDDEN_ARG_FLAGS = new Set\(\[([\s\S]*?)\]\);/.exec(src)?.[1] ?? '';
+  const modFlags = new Set([...block.matchAll(/'(--[^']+)'/g)].map((m) => m[1]));
+  const listed = Object.values(PROVIDER_FORBIDDEN_FLAGS).flat()
+    .filter((flag) => flag.startsWith('--') && forbiddenFlagProviders(flag).length > 0);
+  assert.deepEqual(listed.filter((flag) => !modFlags.has(flag)), []);
+});
+
+test('a dynamic loader error is classified as a CLI that could not start', () => {
+  const loaderText = 'codex: error while loading shared libraries: libssl.so.3: cannot open shared object file: No such file or directory';
+  const notStarted = runState({ childExitCode: 127, result: null, conversationId: null, stderr: `${loaderText}\n` });
+  const outcome = classifyProviderOutcome(getProvider('codex'), notStarted, { parsedSchema: null, readOnly: true });
+  assert.equal(outcome.exitCode, EXIT.AGY_MISSING);
+  assert.equal(outcome.status, 'AGY_MISSING');
+  assert.match(outcome.error, /libssl\.so\.3/);
+  assert.match(outcome.error, /LD_\*, DYLD_\*, RIPGREP_\*, GIT_\*/);
+  assert.match(outcome.error, /Hint: Fix the CLI's installation/);
+  const dyld = 'dyld[4242]: Library not loaded: @rpath/libgit2.dylib\n  Referenced from: /opt/bin/opencode';
+  assert.match(dynamicLoaderError('opencode', dyld) ?? '', /Library not loaded: @rpath\/libgit2\.dylib/);
+  assert.equal(dynamicLoaderError('codex', 'error: unexpected argument --foo'), null);
+  // A tool the agent ran printing the loader's error does not change a finished turn.
+  const toolNoise = runState({ stderr: `${loaderText}\n`, toolActionsSeen: 2 });
+  assert.equal(classifyProviderOutcome(getProvider('codex'), toolNoise, { parsedSchema: null, readOnly: true }).exitCode, EXIT.SUCCESS);
+
+  const agy = classifyOutcome({
+    initMissing: true, childExitCode: 127, result: null, stderr: 'agy: error while loading shared libraries: libsecret-1.so.0: cannot open shared object file\n',
+  });
+  assert.equal(agy.exitCode, EXIT.AGY_MISSING);
+  assert.match(agy.error, /--contain bwrap start agy with an allowlisted environment that has no LD_\* or DYLD_\*/);
+  assert.match(agy.error, /must start without LD_LIBRARY_PATH/);
+});
+
+test('codex model_not_in_accessible_catalog is MODEL_UNAVAILABLE with an account hint', () => {
+  const codex = getProvider('codex');
+  const msg = "unexpected status 400 Bad Request: {\"detail\":\"The 'gpt-5.4' model is not available for this account.\",\"code\":\"model_not_in_accessible_catalog\"}";
+  const failed = runState({ childExitCode: 1, result: { ...runState().result, status: 'ERROR', response: null, error: msg }, streamErrors: [msg] });
+  const outcome = classifyProviderOutcome(codex, failed, { parsedSchema: null, readOnly: true });
+  assert.equal(outcome.exitCode, EXIT.MODEL_UNAVAILABLE);
+  assert.match(outcome.error, /Hint: The signed-in Codex account cannot use this model/);
+  assert.match(outcome.error, /models --provider codex/);
+  assert.equal(codex.classifyError('{"code":"model_not_in_accessible_catalog"}'), 'model');
+});
+
+test('codex model listing keeps the catalog entries its picker shows', () => {
+  const raw = JSON.stringify({ models: [
+    { slug: 'gpt-6-sol', visibility: 'list' },
+    { slug: 'codex-auto-review', visibility: 'hide' },
+    { slug: 'gpt-6-luna' },
+  ] });
+  assert.deepEqual(getProvider('codex').parseModels?.(raw), ['gpt-6-sol', 'gpt-6-luna']);
+  assert.equal(getProvider('codex').modelsCatalog?.accountChecked, false);
+});
+
+test('a standalone codex reached through a linked bin directory on PATH resolves as a native executable', () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'claude-agy-standalone-')));
+  try {
+    const exeName = process.platform === 'win32' ? 'codex.exe' : 'codex';
+    const release = path.join(dir, 'home', '.codex', 'packages', 'standalone', 'releases', '0.174.0', 'bin');
+    fs.mkdirSync(release, { recursive: true });
+    fs.writeFileSync(path.join(release, exeName), '');
+    fs.chmodSync(path.join(release, exeName), 0o755);
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    const current = path.join(dir, 'home', '.codex', 'packages', 'standalone', 'current');
+    fs.symlinkSync(path.dirname(release), current, linkType);
+    const programs = path.join(dir, 'Programs', 'OpenAI', 'Codex');
+    fs.mkdirSync(programs, { recursive: true });
+    const linkedBin = path.join(programs, 'bin');
+    fs.symlinkSync(path.join(current, 'bin'), linkedBin, linkType);
+    // An npm shim later on PATH is never reached.
+    const npmDir = path.join(dir, 'npm');
+    fs.mkdirSync(npmDir);
+    fs.writeFileSync(path.join(npmDir, 'codex.cmd'), '@echo off\r\n');
+    const delim = process.platform === 'win32' ? ';' : ':';
+    const resolved = resolveProviderBinary(
+      { id: 'codex', displayName: 'Codex', binEnvVar: 'CODEX_BIN', binName: 'codex', packageName: '@openai/codex' },
+      { env: { PATH: [linkedBin, npmDir].join(delim) } },
+    );
+    assert.deepEqual(resolved.prefixArgs, []);
+    assert.equal(path.basename(resolved.command), exeName);
+    assert.equal(fs.realpathSync(resolved.command), fs.realpathSync(path.join(release, exeName)));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

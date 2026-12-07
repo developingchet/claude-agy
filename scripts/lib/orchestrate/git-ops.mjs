@@ -24,6 +24,11 @@
 //   tree). Commands that read or write the agent-touched work tree check the
 //   guard first, refuse when anything changed, and locate the repository
 //   through the recorded git directory instead of the tree's own .git.
+// - hooks never run in these commands, but the person's own git runs them
+//   later, so the guard also records the entries of each hooks directory
+//   (the common git directory's hooks/ and a configured core.hooksPath): a
+//   hook that appears or changes during a task is reported like a changed
+//   config file.
 
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -58,6 +63,7 @@ export { SUBMODULE_ISOLATION_CONFIG, withSubmodulesIgnored };
  * @property {string} commonDir absolute common git directory
  * @property {Record<string, string>} files hash per guarded path
  * @property {string[]} [submoduleFiles] guarded paths that belong to submodules
+ * @property {string[]} [hookDirs] directories git runs hooks from, whether or not they exist
  *
  * @typedef {object} RepoState
  * @property {string} root
@@ -347,12 +353,41 @@ function submoduleControlPaths(repo) {
 }
 
 /**
- * Hashes of every file that can make git run a program in this work tree,
- * and the submodule files among them.
+ * Directories git runs hooks from in this work tree: hooks/ in the common
+ * git directory, and the directory core.hooksPath names in any config git
+ * reads for the repository (the command-line value these calls set
+ * themselves is left out). A relative core.hooksPath is relative to the top
+ * of the work tree, where git runs hooks.
  * @param {string} root
  * @param {string} gitDir
  * @param {string} commonDir
- * @returns {{files: Record<string, string>, submoduleFiles: string[]}}
+ * @returns {string[]}
+ */
+function hookDirectories(root, gitDir, commonDir) {
+  const dirs = [path.join(commonDir, 'hooks')];
+  const res = git(root, ['config', '--show-scope', '-z', '--type=path', '--get-all', 'core.hooksPath'], {
+    repo: { root, gitDir, commonDir, files: {} },
+  });
+  if (res.status === 0) {
+    const parts = res.stdout.split('\0');
+    /** @type {string|null} */
+    let configured = null;
+    // The last value wins, as it does for git.
+    for (let i = 0; i + 1 < parts.length; i += 2) {
+      if (parts[i] !== 'command' && parts[i + 1]) configured = parts[i + 1];
+    }
+    if (configured) dirs.push(path.resolve(root, configured));
+  }
+  return [...new Set(dirs.map((d) => path.resolve(d)))];
+}
+
+/**
+ * Hashes of every file that can make git run a program in this work tree,
+ * the submodule files among them and the hooks directories.
+ * @param {string} root
+ * @param {string} gitDir
+ * @param {string} commonDir
+ * @returns {{files: Record<string, string>, submoduleFiles: string[], hookDirs: string[]}}
  */
 function guardedFileHashes(root, gitDir, commonDir) {
   const repo = { root, gitDir, commonDir, files: {} };
@@ -369,7 +404,12 @@ function guardedFileHashes(root, gitDir, commonDir) {
   for (const rel of new Set(ls.split('\0').filter(Boolean))) add(path.join(root, rel));
   const submoduleFiles = submoduleControlPaths(repo);
   for (const p of submoduleFiles) add(p);
-  return { files, submoduleFiles };
+  const hookDirs = hookDirectories(root, gitDir, commonDir);
+  for (const dir of hookDirs) {
+    add(dir);
+    for (const entry of listDir(dir)) add(path.join(dir, entry.name));
+  }
+  return { files, submoduleFiles, hookDirs };
 }
 
 /**
@@ -384,8 +424,8 @@ export function captureRepoGuard(cwd) {
   const root = path.resolve(top.stdout.trim());
   const gitDir = path.resolve(gitOk(root, ['rev-parse', '--absolute-git-dir']).trim());
   const commonDir = path.resolve(gitOk(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim());
-  const { files, submoduleFiles } = guardedFileHashes(root, gitDir, commonDir);
-  return { root, gitDir, commonDir, files, submoduleFiles };
+  const { files, submoduleFiles, hookDirs } = guardedFileHashes(root, gitDir, commonDir);
+  return { root, gitDir, commonDir, files, submoduleFiles, hookDirs };
 }
 
 /**

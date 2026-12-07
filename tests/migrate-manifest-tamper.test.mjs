@@ -1,6 +1,8 @@
 // A manifest or backup index edited by something with write access to the AGY
 // profile must not steer --sync, --uninstall or --restore outside the
-// migration destinations.
+// migration destinations. These guards hold even for a manifest whose MAC
+// verifies, so the edits below are signed with the manifest key unless a test
+// is about an edit that breaks the MAC.
 
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -14,6 +16,7 @@ import {
   walkFiles,
   withTempDir,
   writeJson,
+  writeSignedManifest,
   writeText,
 } from './helpers/migrate-fixtures.mjs';
 
@@ -37,6 +40,13 @@ const manifestPath = (fx) => path.join(fx.geminiRoot, '.claude-agy-migrate', 'ma
 const readManifest = (fx) => JSON.parse(fs.readFileSync(manifestPath(fx), 'utf8'));
 
 function tamper(fx, change) {
+  const manifest = readManifest(fx);
+  change(manifest);
+  writeSignedManifest(manifestPath(fx), fx.homeDir, manifest);
+}
+
+// An edit made without the manifest key: the old MAC stays and no longer matches.
+function forge(fx, change) {
   const manifest = readManifest(fx);
   change(manifest);
   writeJson(manifestPath(fx), manifest);
@@ -206,7 +216,34 @@ test('sync does not replay a permission mode written into the manifest', async (
   });
 });
 
-test('sync shows current, recorded and new hashes for an overwrite the manifest calls safe', async () => {
+test('sync turns an update into a conflict when a recorded hash was forged without the manifest key', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    migrate(fx);
+    const edited = `${fs.readFileSync(skillDest(fx), 'utf8')}\nUser edit.\n`;
+    fs.writeFileSync(skillDest(fx), edited);
+    forge(fx, (m) => {
+      for (const rec of m.created_files) if (path.resolve(rec.path) === skillDest(fx)) rec.sha256 = sha256(edited);
+    });
+    writeText(skillSource(fx), skillText('good-skill', 'Upstream'));
+
+    const res = sync(fx);
+    assert.equal(res.code, 0, res.stdout);
+    assert.equal(res.json.manifest_integrity, 'unverified');
+    assert.ok(res.json.compatibility_warnings.some((w) => w.category === 'manifest_integrity' && /does not match its MAC/.test(w.message)));
+    assert.equal(res.json.planned_changes.some((c) => path.resolve(c.target) === skillDest(fx)), false);
+    const conflict = res.json.sync.conflicts.find((c) => path.resolve(c.target) === skillDest(fx));
+    assert.match(conflict.reason, /could not be verified/);
+    assert.equal(conflict.take_source_allowed, true);
+    assert.deepEqual(res.json.sync.updated, []);
+
+    const applied = syncApply(fx, res.json.plan_id);
+    assert.equal(applied.code, 0, applied.stdout);
+    assert.equal(fs.readFileSync(skillDest(fx), 'utf8'), edited);
+  });
+});
+
+test('sync shows current, recorded and new hashes for an overwrite a signed manifest calls safe', async () => {
   await withTempDir(async (root) => {
     const fx = buildSyntheticFixture(root);
     migrate(fx);

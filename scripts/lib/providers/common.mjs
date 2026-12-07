@@ -1,10 +1,9 @@
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { hasHelpFlagToken, parseSemver } from '../binary.mjs';
+import { hasHelpFlagToken, parseSemver, runInNeutralDirSync } from '../binary.mjs';
 import { DOCTOR_HINT, EXIT, fail } from '../cli.mjs';
-import { filterEnv, isWsl, isWslWindowsMount, resolveCacheDirForIo, validateFilePath } from '../host-env.mjs';
+import { filterEnv, isWsl, isWslWindowsMount, validateFilePath } from '../host-env.mjs';
 import { atomicWriteFile } from '../journal.mjs';
 import { SCRUB_ENV_KEYS, isDangerousPath, isInsideRoot, readJsonSafe, realPathSafe } from '../util.mjs';
 
@@ -246,29 +245,10 @@ export function providerCommandEnv(adapter, cleanEnv) {
 }
 
 /**
- * Creates a new empty working directory: under the wrapper's cache directory,
- * whose parents are the user's own, or in the system temporary directory when
- * no cache directory is configured or usable. On a shared /tmp another user
- * could plant a `.env` that the Gemini CLI would find walking up.
- */
-function makeNeutralDir() {
-  try {
-    const cacheDir = resolveCacheDirForIo();
-    if (cacheDir) {
-      const base = path.join(cacheDir, 'neutral-cwd');
-      fs.mkdirSync(base, { recursive: true, mode: 0o700 });
-      return fs.mkdtempSync(path.join(base, 'claude-agy-cmd-'));
-    }
-  } catch {}
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'claude-agy-cmd-'));
-}
-
-/**
  * Runs a provider's version, help or model-listing command from a new empty
- * directory that is removed afterwards. These commands load configuration
- * from their working directory like a run does (opencode project files, a
- * Gemini project `.env`, Codex and Copilot project folders), and the
- * directory the wrapper was started in is usually a repository.
+ * directory that is removed afterwards (opencode project files, a Gemini
+ * project `.env`, Codex and Copilot project folders load from the working
+ * directory as in a run).
  *
  * @param {import('./interface.mjs').ResolvedBinary} resolved
  * @param {string[]} args
@@ -277,16 +257,36 @@ function makeNeutralDir() {
  * @returns {import('node:child_process').SpawnSyncReturns<string>}
  */
 export function runProviderCommandSync(resolved, args, env, timeoutMs = PROBE_TIMEOUT_MS) {
-  const cwd = makeNeutralDir();
-  try {
-    return spawnSync(resolved.command, [...resolved.prefixArgs, ...args], {
-      cwd, env, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
-      encoding: 'utf8', timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024,
-    });
-  } finally {
-    try { fs.rmSync(cwd, { recursive: true, force: true }); } catch {}
-  }
+  return runInNeutralDirSync(resolved, args, env, timeoutMs);
 }
+
+// What the dynamic loader prints when a program cannot load a shared library
+// it links against: glibc's and musl's ld.so on Linux, dyld on macOS.
+export const DYNAMIC_LOADER_ERROR_RE = /(?:error while loading shared libraries|cannot open shared object file|Error loading shared library|\bdyld(?:\[\d+\])?:[^\n]*(?:Library not loaded|image not found|Symbol not found)|Library not loaded: )/i;
+
+/**
+ * The message for a CLI that did not start because the dynamic loader could
+ * not find its libraries, or null when `text` shows no loader error. The
+ * variables named here are dropped on purpose and there is no option to pass
+ * them through, so the hint points at the installation.
+ *
+ * @param {string} displayName
+ * @param {string} text   The CLI's stderr and stdout.
+ * @param {string} [dropped]  Which launches drop the loader variables.
+ * @returns {string | null}
+ */
+export function dynamicLoaderError(displayName, text, dropped = `Provider runs and their version, help and model-listing commands drop ${PROVIDER_PROCESS_ENV_KEYS.join(', ')} from the CLI's environment`) {
+  const source = String(text || '');
+  if (!DYNAMIC_LOADER_ERROR_RE.test(source)) return null;
+  const line = source.split(/\r?\n/).find((l) => DYNAMIC_LOADER_ERROR_RE.test(l))?.trim() ?? '';
+  const shown = line.length > 300 ? `${line.slice(0, 297)}...` : line;
+  return `${displayName} could not start because the dynamic loader did not find one of its shared libraries (${shown}). ${dropped}, so the CLI must start without LD_LIBRARY_PATH, DYLD_LIBRARY_PATH or LD_PRELOAD. Hint: Fix the CLI's installation so it finds its libraries on its own (an rpath, the system library directories or ldconfig), then check it with doctor.`;
+}
+
+// Codex refuses a model that the signed-in account's plan does not include
+// with this code, even when the model is in the catalog `codex debug models`
+// prints.
+export const ACCOUNT_MODEL_RE = /(?:model_not_in_accessible_catalog|not in (?:your|the) accessible (?:model )?catalog)/i;
 
 /**
  * Runs `<cli> --version` and parses the first semantic version it prints.
@@ -312,7 +312,7 @@ export function readProviderVersion(resolved, cleanEnv, timeoutMs = PROBE_TIMEOU
  * @param {Record<string, string>} cleanEnv
  * @param {string | null} cacheDir
  * @param {import('./interface.mjs').RunMode | null} [mode]
- * @returns {{ version: string | null, help_ok: boolean, missing_flags: string[], error: string | null, cached: boolean }}
+ * @returns {{ version: string | null, help_ok: boolean, missing_flags: string[], error: string | null, loader_error?: boolean, cached: boolean }}
  */
 export function probeProvider(adapter, resolved, cleanEnv, cacheDir, mode = null) {
   const fingerprint = binaryFingerprint(resolved);
@@ -337,11 +337,13 @@ export function probeProvider(adapter, resolved, cleanEnv, cacheDir, mode = null
   const helpText = `${helpRes.stdout || ''}\n${helpRes.stderr || ''}`;
   const helpOk = helpRes.status === 0;
   const missing = required.filter((flag) => !hasHelpFlagToken(helpText, flag));
+  const loaderError = helpOk ? null : dynamicLoaderError(adapter.displayName, `${verRes.stderr || ''}\n${helpText}`);
   const probe = {
     version,
     help_ok: helpOk,
     missing_flags: missing,
-    error: helpOk ? null : (helpRes.error?.message || helpText.trim().slice(0, 400) || `exit ${helpRes.status}`),
+    error: helpOk ? null : (loaderError || helpRes.error?.message || helpText.trim().slice(0, 400) || `exit ${helpRes.status}`),
+    loader_error: Boolean(loaderError),
   };
   if (cacheFile && fingerprint && helpOk && missing.length === 0) {
     try {
@@ -364,6 +366,7 @@ export function probeProvider(adapter, resolved, cleanEnv, cacheDir, mode = null
  * @param {import('./interface.mjs').RunMode | null} [mode]
  */
 export function assertProbeUsable(adapter, probe, mode = null) {
+  if (probe.loader_error) fail(String(probe.error), EXIT.AGY_MISSING, 'AGY_MISSING');
   const modeFlags = (mode && adapter.requiredHelpFlagsByMode?.[mode]) || [];
   const missingModeFlags = probe.missing_flags.filter((flag) => modeFlags.includes(flag));
   if (probe.help_ok && missingModeFlags.length > 0) {

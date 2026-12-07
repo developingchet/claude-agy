@@ -5,7 +5,7 @@ import test from 'node:test';
 
 import { CliError, EXIT } from '../scripts/lib/cli.mjs';
 import { applyBudgetOutcome, resolveBudgetPlan } from '../scripts/lib/budget/plan.mjs';
-import { familyForModel, loadCostTable, ratesForFamily } from '../scripts/lib/budget/pricing.mjs';
+import { PRICE_BASIS_NOTE, familyForModel, loadCostTable, priceSourceProblem, ratesForFamily } from '../scripts/lib/budget/pricing.mjs';
 import { parseQuotaGroups, readQuotaCache, writeQuotaCache as storeQuotaGroups } from '../scripts/lib/budget/quota.mjs';
 import { createBudgetMeter, estimateCostUsd, normalizeUsage } from '../scripts/lib/budget/usage.mjs';
 import { loadRouterConfig } from '../scripts/lib/orchestrate/router.mjs';
@@ -27,11 +27,21 @@ const TWO_STEPS = JSON.stringify([
   { input_tokens: 600, output_tokens: 60, thinking_tokens: 10, cache_read_tokens: 3000, total_tokens: 660 },
 ]);
 
-// A copy of the shipped cost table with prices for the hydrogen family.
+const SHIPPED_MODELS_FILE = path.join(REPO_ROOT, 'scripts', 'lib', 'orchestrate', 'models.json');
+
+function readShippedTable() {
+  return JSON.parse(fs.readFileSync(SHIPPED_MODELS_FILE, 'utf8'));
+}
+
+// A copy of the shipped cost table with round test prices for the hydrogen
+// family and no price for the neon family.
 function pricedModelsFile(dir) {
-  const table = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'lib', 'orchestrate', 'models.json'), 'utf8'));
+  const table = readShippedTable();
   const hydrogen = table.families.find((f) => f.id === 'hydrogen');
   hydrogen.price_usd_per_mtok = { input: 1, output: 10, cache_read: 0.1 };
+  const neon = table.families.find((f) => f.id === 'neon');
+  delete neon.price_usd_per_mtok;
+  delete neon.price_source;
   const file = path.join(dir, 'models-priced.json');
   fs.writeFileSync(file, JSON.stringify(table));
   return file;
@@ -133,6 +143,72 @@ test('the cost table refuses malformed prices', async () => {
       'the test override is honoured under isolation',
     );
   });
+});
+
+test('every shipped price names its vendor page, API model and the date it was read', () => {
+  const config = loadCostTable({});
+  const priced = config.families.filter((f) => f.price_usd_per_mtok !== undefined);
+  assert.deepEqual(priced.map((f) => f.id).sort(), ['carbon', 'hydrogen', 'neon', 'opus', 'sonnet']);
+  const officialHosts = new Set(['aistudio.google.com', 'platform.claude.com']);
+  for (const family of priced) {
+    assert.equal(priceSourceProblem(family), null, family.id);
+    const source = family.price_source;
+    assert.ok(officialHosts.has(new URL(source.url).hostname), `${family.id}: ${source.url}`);
+    assert.ok(family.slug.startsWith(`${source.api_model}-`), `${family.id}: the AGY slug is the API model with an effort suffix`);
+    assert.ok(Date.parse(source.checked) <= Date.now(), `${family.id}: checked ${source.checked} is not in the future`);
+    const p = family.price_usd_per_mtok;
+    assert.equal(p.thinking, p.output, `${family.id}: thinking is billed as output`);
+    assert.ok(p.cache_read < p.input, `${family.id}: cached input is cheaper than input`);
+  }
+});
+
+test('a price without a complete source is refused with the whole table', async () => {
+  await withTempDir(async (dir) => {
+    const file = path.join(dir, 'models.json');
+    const env = { CLAUDE_AGY_TEST_ISOLATED: '1', AGY_TEST_MODELS_FILE: file };
+    const cases = [
+      [(s) => undefined, /needs a price_source/],
+      [(s) => ({ ...s, url: 'http://aistudio.google.com/docs/pricing' }), /https URL/],
+      [(s) => ({ ...s, url: 'pricing page' }), /https URL/],
+      [(s) => ({ ...s, checked: '2026-02-30' }), /YYYY-MM-DD/],
+      [(s) => ({ ...s, checked: 'December 2026' }), /YYYY-MM-DD/],
+      [(s) => ({ ...s, api_model: ' ' }), /api_model/],
+      [(s) => { const { tier, ...rest } = s; return rest; }, /tier/],
+    ];
+    for (const [edit, re] of cases) {
+      const table = readShippedTable();
+      const hydrogen = table.families.find((f) => f.id === 'hydrogen');
+      const source = edit(hydrogen.price_source);
+      if (source === undefined) delete hydrogen.price_source;
+      else hydrogen.price_source = source;
+      fs.writeFileSync(file, JSON.stringify(table));
+      assert.throws(() => loadCostTable(env), (err) => err instanceof CliError && /family hydrogen/.test(err.message) && re.test(err.message), String(re));
+    }
+    const unpriced = readShippedTable();
+    for (const family of unpriced.families) {
+      delete family.price_usd_per_mtok;
+      delete family.price_source;
+    }
+    fs.writeFileSync(file, JSON.stringify(unpriced));
+    assert.equal(loadCostTable(env).families.length, unpriced.families.length, 'an unpriced family needs no source');
+  });
+});
+
+test('list prices turn reported usage into a cost for Gemini and Claude families alike', () => {
+  const config = loadCostTable({});
+  // One AGY step: 400 input, 50 output and 20 thinking tokens, then a step with 3000 cached input tokens.
+  const steps = JSON.parse(TWO_STEPS);
+  const expected = { hydrogen: 0.002775, neon: 0.00555, carbon: 0.0074, sonnet: 0.0037, opus: 0.0074 };
+  for (const [id, cost] of Object.entries(expected)) {
+    const family = config.families.find((f) => f.id === id);
+    const meter = createBudgetMeter({ limits: { ...NO_LIMITS, cost_usd: 1 }, rates: ratesForFamily(family) });
+    steps.forEach((step, i) => meter.observeStep(i + 1, step));
+    assert.equal(meter.snapshot().used.cost_usd, cost, id);
+  }
+  const sonnet = resolveBudgetPlan({ opts: { maxTokens: null, maxCost: 1, minQuota: null, model: 'claude-sonnet-5-5-high' }, providerId: 'agy', env: {}, warnings: [] });
+  assert.equal(sonnet.price.api_model, 'claude-sonnet-5-5');
+  assert.equal(sonnet.price.price_url, 'https://platform.claude.com/docs/en/about-claude/pricing');
+  assert.deepEqual(sonnet.price.usd_per_mtok, { input: 2, output: 10, thinking: 10, cache_read: 0.1 });
 });
 
 test('configured budgets can be tightened by later layers but never loosened or cleared', async () => {
@@ -243,6 +319,11 @@ test('a cost budget needs a priced model and is not guessed', async () => {
       family: 'hydrogen',
       usd_per_mtok: { input: 1, output: 10, thinking: 10, cache_read: 0.1 },
       source: 'models.json',
+      basis: 'api_list_price',
+      api_model: 'gemini-4-hydrogen',
+      price_url: 'https://aistudio.google.com/docs/pricing',
+      price_checked: '2026-12-07',
+      note: PRICE_BASIS_NOTE,
     });
     assert.equal(resolveBudgetPlan({ opts: { ...base, maxCost: null }, providerId: 'agy', env, warnings: [] }), null);
   });
@@ -366,8 +447,9 @@ test('ACP runs refuse token and cost budgets, which AGY could only check after t
 test('--max-cost estimates from the cost table and is refused for an unpriced model', async () => {
   await withTempDir(async (dir) => {
     const promptPath = writePromptFile(dir, 'Priced task');
+    // AGY lists the orchestrator, but no vendor publishes an API price for it.
     const unpriced = await runWrapperAsync(
-      ['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff', '--max-cost', '0.5', '--model', 'gemini-4-hydrogen-low'],
+      ['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff', '--max-cost', '0.5', '--model', 'gemini-pro-orchestrator'],
       { env: { FAKE_AGY_SCENARIO: 'usage_steps_hang', FAKE_AGY_STEP_USAGE_JSON: TWO_STEPS } },
     );
     assert.equal(unpriced.code, EXIT.USAGE_ERROR, unpriced.stdout);
@@ -390,6 +472,27 @@ test('--max-cost estimates from the cost table and is refused for an unpriced mo
     assert.equal(priced.json.budget.used.cost_usd, 0.0011, 'stopped after the first step');
     assert.equal(priced.json.budget.price.family, 'hydrogen');
     assert.match(priced.json.error, /Cost budget exceeded: an estimated \$0\.0011 .* --max-cost \$0\.001/);
+    assert.match(priced.json.error, /API list prices .* not the amount charged/);
+  });
+});
+
+test('a model priced in the shipped table runs under --max-cost and reports its list-price estimate', async () => {
+  await withTempDir(async (dir) => {
+    const promptPath = writePromptFile(dir, 'Priced task');
+    const res = await runWrapperAsync(
+      ['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff', '--max-cost', '1', '--model', 'gemini-4-hydrogen-low'],
+      { env: { FAKE_AGY_STEP_USAGE_JSON: TWO_STEPS } },
+    );
+    assert.equal(res.code, EXIT.SUCCESS, res.stdout + res.stderr);
+    const budget = res.json.budget;
+    assert.equal(budget.exceeded, null);
+    // Gemini 4 Hydrogen: $1.50 input, $7.50 output and thinking, $0.075 cached input per million tokens.
+    // (1000 * 1.5 + 140 * 7.5 + 3000 * 0.075) / 1e6
+    assert.equal(budget.used.cost_usd, 0.002775);
+    assert.equal(budget.price.family, 'hydrogen');
+    assert.equal(budget.price.api_model, 'gemini-4-hydrogen');
+    assert.equal(budget.price.basis, 'api_list_price');
+    assert.match(budget.price.note, /not the amount charged/);
   });
 });
 

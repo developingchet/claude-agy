@@ -14,7 +14,7 @@ import {
   rmdirWithRetrySync,
   unlinkWithRetrySync,
 } from './fs-utils.mjs';
-import { saveManifest } from './manifest.mjs';
+import { reverifyRecord, saveManifest } from './manifest.mjs';
 import { isInsideRoot } from './path-guard.mjs';
 import { destinationState, stateFingerprint } from './sync-classify.mjs';
 import { buildSyncPlan } from './sync-plan.mjs';
@@ -85,6 +85,11 @@ function createRemovalStep(plan, assertUnchanged) {
     for (const record of operations.forgotten) {
       dropCreatedRecord(manifest, record.path);
       appliedChanges.push({ type: 'drop_manifest_record', target: record.path });
+    }
+    for (const record of operations.reverified) {
+      assertUnchanged(record.path);
+      reverifyRecord(manifest, record.path, record.sha256);
+      appliedChanges.push({ type: 'reverify_record', target: record.path });
     }
     saveManifest(manifestPath, manifest);
   };

@@ -8,7 +8,15 @@
       "quota_group": "gemini",
       "cost_tier": 1,
       "slug": "gemini-4-hydrogen-{effort}",
-      "efforts": ["low", "medium", "high", "xhigh"]
+      "efforts": ["low", "medium", "high", "xhigh"],
+      "price_usd_per_mtok": { "input": 1.5, "output": 7.5, "thinking": 7.5, "cache_read": 0.075 },
+      "price_source": {
+        "model": "Gemini 4 Hydrogen",
+        "api_model": "gemini-4-hydrogen",
+        "tier": "Gemini API paid tier, Standard",
+        "url": "https://aistudio.google.com/docs/pricing",
+        "checked": "2026-12-07"
+      }
     },
     {
       "id": "carbon",
@@ -16,7 +24,15 @@
       "quota_group": "gemini",
       "cost_tier": 2,
       "slug": "gemini-4-carbon-{effort}",
-      "efforts": ["low", "medium", "high"]
+      "efforts": ["low", "medium", "high"],
+      "price_usd_per_mtok": { "input": 4, "output": 20, "thinking": 20, "cache_read": 0.2 },
+      "price_source": {
+        "model": "Gemini 4 Carbon",
+        "api_model": "gemini-4-carbon",
+        "tier": "Gemini API paid tier, Standard",
+        "url": "https://aistudio.google.com/docs/pricing",
+        "checked": "2026-12-07"
+      }
     },
     {
       "id": "neon",
@@ -24,7 +40,15 @@
       "quota_group": "gemini",
       "cost_tier": 3,
       "slug": "gemini-4-neon-{effort}",
-      "efforts": ["low", "medium", "high", "xhigh"]
+      "efforts": ["low", "medium", "high", "xhigh"],
+      "price_usd_per_mtok": { "input": 3, "output": 15, "thinking": 15, "cache_read": 0.15 },
+      "price_source": {
+        "model": "Gemini 4 Neon",
+        "api_model": "gemini-4-neon",
+        "tier": "Gemini API paid tier, Standard",
+        "url": "https://aistudio.google.com/docs/pricing",
+        "checked": "2026-12-07"
+      }
     },
     {
       "id": "sonnet",
@@ -32,7 +56,15 @@
       "quota_group": "claude",
       "cost_tier": 3,
       "slug": "claude-sonnet-5-5-{effort}",
-      "efforts": ["low", "medium", "high"]
+      "efforts": ["low", "medium", "high"],
+      "price_usd_per_mtok": { "input": 2, "output": 10, "thinking": 10, "cache_read": 0.1 },
+      "price_source": {
+        "model": "Claude Sonnet 5.5",
+        "api_model": "claude-sonnet-5-5",
+        "tier": "Claude API, standard global pricing",
+        "url": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "checked": "2026-12-07"
+      }
     },
     {
       "id": "opus",
@@ -40,7 +72,15 @@
       "quota_group": "claude",
       "cost_tier": 5,
       "slug": "claude-opus-5-5-{effort}",
-      "efforts": ["low", "medium", "high"]
+      "efforts": ["low", "medium", "high"],
+      "price_usd_per_mtok": { "input": 4, "output": 20, "thinking": 20, "cache_read": 0.2 },
+      "price_source": {
+        "model": "Claude Opus 5.5",
+        "api_model": "claude-opus-5-5",
+        "tier": "Claude API, standard global pricing",
+        "url": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "checked": "2026-12-07"
+      }
     }
   ],
   "task_types": {
