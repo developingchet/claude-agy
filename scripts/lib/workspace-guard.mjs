@@ -78,6 +78,32 @@ export function normalizeReportedPath(raw) {
 }
 
 /**
+ * Where a path really lands: the nearest existing ancestor is resolved through
+ * symlinks and junctions, and the segments that do not exist yet are appended.
+ * A write through a link inside the workspace therefore resolves to the link's
+ * target.
+ * @param {string} p absolute path
+ * @returns {string}
+ */
+export function resolveRealPath(p) {
+  const abs = path.resolve(p);
+  /** @type {string[]} */
+  const rest = [];
+  let cur = abs;
+  for (;;) {
+    try {
+      const real = fs.realpathSync.native(cur);
+      return rest.length > 0 ? path.join(real, ...rest.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return abs;
+      rest.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+/**
  * @param {string} rootAbs
  * @param {number} maxFiles
  * @returns {{files: string[], complete: boolean}}
@@ -183,14 +209,14 @@ export function createWorkspaceGuard({ roots, env = process.env, limits = {}, pl
    * @param {string} p
    * @returns {GuardRoot|null}
    */
+  // Containment is decided on the real location only, so a link inside a root
+  // that points elsewhere does not count as inside.
   const rootOf = (p) => {
-    const key = normPath(p, platform);
+    const key = normPath(resolveRealPath(p), platform);
     const sep = platform === 'win32' ? '\\' : '/';
     for (const r of guardRoots) {
-      for (const base of [r.key, r.realKey]) {
-        if (!base) continue;
-        if (key === base || key.startsWith(base.endsWith(sep) ? base : `${base}${sep}`)) return r;
-      }
+      const base = r.realKey || r.key;
+      if (key === base || key.startsWith(base.endsWith(sep) ? base : `${base}${sep}`)) return r;
     }
     return null;
   };
@@ -216,9 +242,15 @@ export function createWorkspaceGuard({ roots, env = process.env, limits = {}, pl
     stats,
     isInside: (p) => rootOf(p) !== null,
     restore(p) {
-      const abs = path.resolve(p);
-      const root = rootOf(abs);
+      const lexical = path.resolve(p);
+      const root = rootOf(lexical);
       if (!root) return { reverted: false, action: 'none', detail: 'outside the workspace, no copy was taken' };
+      // Restore through the real location; a path whose parent directories
+      // were swapped for links since the copy resolves elsewhere and is refused.
+      const abs = resolveRealPath(lexical);
+      if (normPath(abs, platform) !== normPath(lexical, platform) && !manifest.has(normPath(lexical, platform))) {
+        return { reverted: false, action: 'none', detail: 'the path resolves through a link; not restored' };
+      }
       /** @type {fs.Stats|null} */
       let lst = null;
       try { lst = fs.lstatSync(abs); } catch {}

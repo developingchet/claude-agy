@@ -324,6 +324,33 @@ test('reported paths and tool calls are normalized; the workspace copy restores 
   });
 });
 
+test('a link inside the workspace that points outside it counts as outside', async () => {
+  await withTempDir(async (dir) => {
+    const ws = path.join(dir, 'ws');
+    const outside = path.join(dir, 'outside');
+    fs.mkdirSync(ws);
+    fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(outside, 'target.txt'), 'outside');
+    const link = path.join(ws, 'link');
+    fs.symlinkSync(outside, link, process.platform === 'win32' ? 'junction' : 'dir');
+    const guard = createWorkspaceGuard({ roots: [ws] });
+    try {
+      assert.equal(guard.isInside(path.join(ws, 'inside.txt')), true);
+      assert.equal(guard.isInside(path.join(link, 'target.txt')), false);
+      assert.equal(guard.isInside(path.join(link, 'not-yet', 'new.txt')), false);
+      const res = guard.restore(path.join(link, 'target.txt'));
+      assert.equal(res.reverted, false);
+      assert.equal(fs.readFileSync(path.join(outside, 'target.txt'), 'utf8'), 'outside');
+
+      const call = describeToolCall({ name: 'write_file', kind: 'edit', args: { Path: path.join(link, 'target.txt') } });
+      const real = fs.realpathSync.native(path.join(outside, 'target.txt'));
+      assert.ok(call.paths.some((p) => path.resolve(p) === path.resolve(real)), JSON.stringify(call.paths));
+    } finally {
+      guard.cleanup();
+    }
+  });
+});
+
 test('client enforcement fails closed when the terminal sandbox is unavailable unless --allow-unsandboxed is given', async () => {
   await withTempDir(async (dir) => {
     const ws = path.join(dir, 'ws');

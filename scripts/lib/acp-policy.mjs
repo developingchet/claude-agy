@@ -17,7 +17,7 @@
 import { decideCommand, decidePath, decideUrl } from './client-rules.mjs';
 import { newRequestId, waitForAnswer } from './permission-answers.mjs';
 import { DEFAULT_ANSWER_TIMEOUT_SECONDS } from './plugin-config.mjs';
-import { normalizeReportedPath } from './workspace-guard.mjs';
+import { normalizeReportedPath, resolveRealPath } from './workspace-guard.mjs';
 
 /**
  * @typedef {import('./client-rules.mjs').ClientRules} ClientRules
@@ -79,9 +79,14 @@ export function describeToolCall(rawCall) {
   const kind = String(call.kind ?? '').toLowerCase();
   /** @type {string[]} */
   const paths = [];
+  // Both the reported path and its real location are judged, so a link inside
+  // the workspace cannot carry a write past a rule on its target.
   const addPath = (/** @type {unknown} */ raw) => {
     const p = normalizeReportedPath(raw);
-    if (p && !paths.includes(p)) paths.push(p);
+    if (!p) return;
+    for (const candidate of [p, resolveRealPath(p)]) {
+      if (!paths.includes(candidate)) paths.push(candidate);
+    }
   };
   for (const key of PATH_KEYS) addPath(input[key]);
   if (Array.isArray(call.locations)) for (const loc of call.locations) addPath(obj(loc).path);
