@@ -49,7 +49,7 @@ function cleanList(list, limit) {
 }
 
 /**
- * Numeric token counts a provider reported, keyed as it named them.
+ * Numeric token counts agy reported, keyed as it named them.
  * @param {unknown} usage
  * @returns {Record<string, number> | null}
  */
@@ -451,20 +451,16 @@ export function isConversationId(value) {
 
 /**
  * The prompt line that continues a finished run's conversation: it asks for
- * the same subagent with an `AGY resume:` header (and `AGY provider:` for
- * another CLI), ending where the person types the follow-up.
- * @param {{conversationId?: unknown, subagentType?: unknown, role?: unknown, provider?: unknown}} run
+ * the same subagent with an `AGY resume:` header, ending where the person
+ * types the follow-up.
+ * @param {{conversationId?: unknown, subagentType?: unknown, role?: unknown}} run
  * @returns {string | null}
  */
 export function resumeInstruction(run) {
   if (!run || !isConversationId(run.conversationId)) return null;
   const role = typeof run.role === 'string' && /^[a-z]+$/.test(run.role) ? run.role : 'worker';
   const type = typeof run.subagentType === 'string' && /^agy:[a-z]+$/.test(run.subagentType) ? run.subagentType : `agy:${role}`;
-  const provider = typeof run.provider === 'string' && /^[a-z]+$/.test(run.provider) && run.provider !== 'agy' ? run.provider : null;
-  const headers = provider
-    ? `the lines "AGY resume: ${run.conversationId}" and "AGY provider: ${provider}"`
-    : `the line "AGY resume: ${run.conversationId}"`;
-  return `Continue AGY conversation ${run.conversationId} with the ${type} subagent: start its task with ${headers}, then this follow-up: `;
+  return `Continue AGY conversation ${run.conversationId} with the ${type} subagent: start its task with the line "AGY resume: ${run.conversationId}", then this follow-up: `;
 }
 
 /**
@@ -543,7 +539,6 @@ export function formatStatsReport(parsed) {
   const rows = [
     ['Status', parsed.by_status],
     ['Exit codes', parsed.by_exit_code],
-    ['Providers', parsed.by_provider],
     ['Models', parsed.by_model],
     ['Modes', parsed.by_mode],
     ['Transports', parsed.by_transport],
@@ -570,7 +565,6 @@ export function formatStatsReport(parsed) {
     for (const f of failures) {
       const meta = [];
       if (Number.isInteger(f.exit_code)) meta.push(`exit ${f.exit_code}`);
-      if (f.provider) meta.push(cleanText(f.provider, 40));
       if (f.model) meta.push(cleanText(f.model, 60));
       const duration = formatDuration(f.duration_ms);
       if (duration) meta.push(duration);

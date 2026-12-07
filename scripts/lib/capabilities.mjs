@@ -1,7 +1,6 @@
-// Zero-quota capability detection for every CLI the wrapper drives. Each probe
-// runs only `--version` and help commands (`agy --help`, `agy acp --help`, the
-// provider adapter's help command) with shell: false and a timeout, and turns
-// the output into one normalized record: the version, every long flag the help
+// Zero-quota capability detection for the Antigravity CLI. The probe runs
+// only `agy --version`, `agy --help` and `agy acp --help` with shell: false
+// and a timeout, and turns the output into one normalized record: the version, every long flag the help
 // lists, which safety-relevant flags exist, which of the flags the wrapper
 // refuses on its own command line exist, and what each run mode still lacks.
 // Nothing here signs in, lists models or starts a turn, and no credential or
@@ -17,10 +16,14 @@ import { containmentPlatform } from './containment/index.mjs';
 import { probeBwrap, resolveBwrapBinary } from './containment/resolve.mjs';
 import { buildCleanEnv, getWslInfo } from './host-env.mjs';
 import { DOCKER_CONTAINMENT_REFUSAL } from './plugin-config.mjs';
-import { PROBE_TIMEOUT_MS, buildProviderEnv, providerCommandEnv, readProviderVersion, runProviderCommandSync } from './providers/common.mjs';
-import { PROVIDER_IDS, getProvider } from './providers/index.mjs';
+import { AGY_FORBIDDEN_FLAGS } from './run-args.mjs';
 
-/** @typedef {import('./providers/interface.mjs').ResolvedBinary} ResolvedBinary */
+/**
+ * @typedef {object} ResolvedBinary
+ * @property {string} command      Executable to spawn with shell: false.
+ * @property {string[]} prefixArgs Arguments placed before the CLI's own (the script path for `node <script>`).
+ * @property {string} displayPath  Path shown in envelopes and diagnostics.
+ */
 
 /**
  * @typedef {object} ModeCapability
@@ -77,14 +80,13 @@ export function extractLongFlags(text) {
 }
 
 /**
- * The long forbidden flags of a provider that a help text lists.
+ * The flags the wrapper refuses from callers that a help text lists.
  *
- * @param {string} providerId
  * @param {string} text
  * @returns {string[]}
  */
-function forbiddenFlagsIn(providerId, text) {
-  return getProvider(providerId).forbiddenFlags
+function forbiddenFlagsIn(text) {
+  return AGY_FORBIDDEN_FLAGS
     .filter((flag) => flag.startsWith('--') && hasHelpFlagToken(text, flag))
     .sort();
 }
@@ -233,14 +235,14 @@ export function probeAgyCapabilities(opts = {}) {
     required_flags: [...REQUIRED_HELP_FLAGS],
     missing_required: missingOf(capabilities, REQUIRED_HELP_FLAGS),
     capabilities,
-    forbidden_flags_present: helpOk ? forbiddenFlagsIn('agy', helpText) : [],
+    forbidden_flags_present: helpOk ? forbiddenFlagsIn(helpText) : [],
     modes,
     subcommands: {
       acp: {
         available: acpAvailable,
         help_ok: acpRes.status === 0,
         flags: acpAvailable ? extractLongFlags(acpText) : [],
-        forbidden_flags_present: acpAvailable ? forbiddenFlagsIn('agy', acpText) : [],
+        forbidden_flags_present: acpAvailable ? forbiddenFlagsIn(acpText) : [],
       },
     },
     error: probeError(helpRes, helpText, helpArgs),
@@ -248,75 +250,14 @@ export function probeAgyCapabilities(opts = {}) {
 }
 
 /**
- * Probes a provider CLI other than AGY with its version and its adapter's
- * help command, and checks every flag the adapter requires in any mode.
+ * The capability records the canary compares with its baseline, keyed by
+ * CLI id.
  *
- * @param {string} providerId
- * @param {{ env?: Record<string, string | undefined>, resolved?: ResolvedBinary, timeoutMs?: number }} [opts]
- * @returns {CapabilityRecord}
- */
-export function probeProviderCapabilities(providerId, opts = {}) {
-  if (providerId === 'agy') return probeAgyCapabilities(opts);
-  const adapter = getProvider(providerId);
-  const env = opts.env ?? process.env;
-  const timeoutMs = opts.timeoutMs ?? PROBE_TIMEOUT_MS;
-  const helpArgs = [...adapter.helpArgs];
-  const { resolved, error } = opts.resolved
-    ? { resolved: opts.resolved, error: null }
-    : tryResolve(() => adapter.resolveBinary({ env }));
-  if (!resolved) return notInstalled(adapter.id, adapter.displayName, helpArgs, error ?? `${adapter.id} was not found`);
-
-  const cleanEnv = providerCommandEnv(adapter, buildProviderEnv(adapter.scrubEnvKeys, env));
-  const { version } = readProviderVersion(resolved, cleanEnv, timeoutMs);
-  const helpRes = runProviderCommandSync(resolved, helpArgs, cleanEnv, timeoutMs);
-  const helpText = outputOf(helpRes);
-  const helpOk = helpRes.status === 0;
-  const byMode = adapter.requiredHelpFlagsByMode ?? {};
-  const checked = [...new Set([...adapter.requiredHelpFlags, ...Object.values(byMode).flat()])].sort();
-
-  /** @type {Record<string, boolean>} */
-  const capabilities = {};
-  for (const flag of checked) capabilities[flag] = helpOk && hasHelpFlagToken(helpText, flag);
-
-  /** @type {Record<string, ModeCapability>} */
-  const modes = {};
-  for (const mode of /** @type {const} */ (['read-only', 'workspace-write'])) {
-    const supported = adapter.modes[mode].supported;
-    const tokens = supported ? [...adapter.requiredHelpFlags, ...(byMode[mode] ?? [])] : [];
-    modes[mode] = { supported, requires: tokens, missing: missingOf(capabilities, tokens) };
-  }
-
-  return {
-    id: adapter.id,
-    display_name: adapter.displayName,
-    installed: true,
-    binary: resolved.displayPath,
-    version,
-    help_ok: helpOk,
-    help_args: helpArgs,
-    flags: helpOk ? extractLongFlags(helpText) : [],
-    required_flags: [...adapter.requiredHelpFlags],
-    missing_required: missingOf(capabilities, adapter.requiredHelpFlags),
-    capabilities,
-    forbidden_flags_present: helpOk ? forbiddenFlagsIn(adapter.id, helpText) : [],
-    modes,
-    subcommands: {},
-    error: probeError(helpRes, helpText, helpArgs),
-  };
-}
-
-/**
- * Probes every CLI the wrapper knows, or the listed ones.
- *
- * @param {{ env?: Record<string, string | undefined>, only?: readonly string[] | null }} [opts]
+ * @param {{ env?: Record<string, string | undefined> }} [opts]
  * @returns {Record<string, CapabilityRecord>}
  */
 export function probeAllCapabilities(opts = {}) {
-  const ids = opts.only && opts.only.length > 0 ? opts.only : PROVIDER_IDS;
-  /** @type {Record<string, CapabilityRecord>} */
-  const records = {};
-  for (const id of ids) records[id] = probeProviderCapabilities(id, { env: opts.env });
-  return records;
+  return { agy: probeAgyCapabilities({ env: opts.env }) };
 }
 
 /**

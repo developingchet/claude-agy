@@ -4,7 +4,6 @@ import { EXIT, fail } from './cli.mjs';
 import { getEffectiveHomeDir, validateFilePath } from './host-env.mjs';
 import { validateSchemaSupport } from './schema-validate.mjs';
 import { getEnvCaseInsensitive, isTestIsolation, normPath, readJsonSafe } from './util.mjs';
-import { DEFAULT_PROVIDER, PROVIDER_IDS } from './providers/forbidden-flags.mjs';
 
 export const EFFORT_LEVELS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 export const TRANSPORT_LEVELS = new Set(['stream-json', 'acp']);
@@ -13,14 +12,12 @@ export const ENFORCEMENT_LEVELS = new Set(['agy', 'client']);
 export const AUTO_ROUTE_LEVELS = new Set(['flag', 'settings']);
 export const CONTAINMENT_LEVELS = new Set(['off', 'bwrap']);
 export const DOCKER_CONTAINMENT_REFUSAL = 'Docker containment is not supported: the CLI would need its sign-in baked into the image, and stopping the docker client does not stop the container. Use bwrap on a Linux or WSL2 host.';
-export const PROVIDER_LEVELS = new Set(PROVIDER_IDS);
 export const DEFAULT_ANSWER_TIMEOUT_SECONDS = 120;
 export const MAX_ANSWER_TIMEOUT_SECONDS = 3600;
 /**
  * Plugin options after layering, in the form `userConfig` stores them.
  *
  * @typedef {object} PluginConfigValues
- * @property {string} default_provider
  * @property {string} default_model
  * @property {string} default_effort
  * @property {string} default_transport
@@ -42,7 +39,6 @@ export const MAX_ANSWER_TIMEOUT_SECONDS = 3600;
 
 /** @type {Readonly<PluginConfigValues>} */
 const PLUGIN_CONFIG_DEFAULTS = Object.freeze({
-  default_provider: DEFAULT_PROVIDER,
   default_model: '',
   default_effort: '',
   default_transport: 'stream-json',
@@ -62,7 +58,6 @@ const PLUGIN_CONFIG_DEFAULTS = Object.freeze({
   min_quota: '',
 });
 const PLUGIN_CONFIG_ENV_MAP = Object.freeze([
-  ['default_provider', 'CLAUDE_PLUGIN_OPTION_DEFAULT_PROVIDER'],
   ['default_model', 'CLAUDE_PLUGIN_OPTION_DEFAULT_MODEL'],
   ['default_effort', 'CLAUDE_PLUGIN_OPTION_DEFAULT_EFFORT'],
   ['default_transport', 'CLAUDE_PLUGIN_OPTION_DEFAULT_TRANSPORT'],
@@ -95,15 +90,22 @@ const FORBIDDEN_PLUGIN_CONFIG_KEYS = new Set([
   'auto_approve',
 ]);
 
+// The plugin runs only AGY. A default_provider option in settings or the
+// environment that names another CLI is reported and ignored; "agy" and an
+// empty value are ignored silently. Every run keeps the configured
+// enforcement, permission sync, containment and budgets, so ignoring the
+// option widens nothing.
+const UNSUPPORTED_PLUGIN_CONFIG_OPTIONS = Object.freeze([['default_provider', 'CLAUDE_PLUGIN_OPTION_DEFAULT_PROVIDER']]);
+
 // A cloned repository's .claude/settings*.json may not loosen enforcement.
-// These options decide which CLI runs the task, which permission rules reach
-// it, which transport and which side enforce them, how Auto mode is
-// requested and whether the CLI runs inside OS containment, so only user
+// These options decide which permission rules reach the run, which transport
+// and which side enforce them, how Auto mode is requested and whether the
+// CLI runs inside OS containment, so only user
 // settings and CLAUDE_PLUGIN_OPTION_* set them. default_agent would make an
 // agent the repository defines the default for every run, and default_model
 // and default_effort would let it pick the most expensive model and effort.
 const PROJECT_IGNORED_PLUGIN_CONFIG_KEYS = new Set([
-  'default_provider', 'sync_claude_permissions', 'default_transport', 'enforcement', 'auto_route', 'containment',
+  'sync_claude_permissions', 'default_transport', 'enforcement', 'auto_route', 'containment',
   'default_agent', 'default_model', 'default_effort',
 ]);
 
@@ -437,6 +439,13 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
         fail(`Forbidden plugin config option "${rawKey}" in ${sourceLabel}`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
       }
     }
+    for (const [key, envKey] of UNSUPPORTED_PLUGIN_CONFIG_OPTIONS) {
+      if (!Object.prototype.hasOwnProperty.call(rawOptions, key) || rawOptions[key] === undefined) continue;
+      const value = String(rawOptions[key]).trim().toLowerCase();
+      if (value === '' || value === 'agy') continue;
+      const source = envLayer ? envKey : sourceLabel;
+      warnings.push(`Ignored plugin config "${key}" (${source}): the plugin delegates only to AGY; remove the option`);
+    }
     for (const [key, envKey] of PLUGIN_CONFIG_ENV_MAP) {
       if (!Object.prototype.hasOwnProperty.call(rawOptions, key) || rawOptions[key] === undefined) continue;
       const val = rawOptions[key];
@@ -480,11 +489,6 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
       }
       if (BUDGET_PLUGIN_CONFIG_KEYS.has(key)) {
         applyBudgetOption(key, val, label, sourceLabel);
-      } else if (key === 'default_provider') {
-        resolved.default_provider = validateEnumOption(val, label, PROVIDER_LEVELS, {
-          lowerCase: true,
-          hint: `Hint: Expected one of ${PROVIDER_IDS.join(', ')}.`,
-        });
       } else if (key === 'default_model') {
         resolved.default_model = validateNonFlagString(val, label, { allowEmpty: true });
       } else if (key === 'default_effort') {
@@ -610,7 +614,7 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
 
   const envOptions = {};
   const envVarMap = new Map();
-  for (const [key, envKey] of PLUGIN_CONFIG_ENV_MAP) {
+  for (const [key, envKey] of [...PLUGIN_CONFIG_ENV_MAP, ...UNSUPPORTED_PLUGIN_CONFIG_OPTIONS]) {
     const val = getEnvCaseInsensitive(env, envKey);
     if (val !== undefined) {
       envOptions[key] = val;

@@ -1,5 +1,5 @@
 // `review`: the same bounded diff goes to several read-only reviewers (one
-// `run --read-only` per provider:model), each answering with structured
+// `run --read-only` per model), each answering with structured
 // findings checked against a JSON schema. Findings on the same file and
 // nearby lines are grouped, and the report says where reviewers agree, where
 // only one of them saw a problem, and where they disagree on severity.
@@ -189,12 +189,12 @@ export async function runReview(opts, passthrough, { env = process.env } = {}) {
   if (opts.diff === null) fail('Missing --diff <base>');
   if (!isSafeRef(opts.diff)) fail(`Invalid --diff base ref: ${opts.diff}`);
   const seen = inspectRunPassthrough(passthrough);
-  if (seen.model || seen.provider) fail('Pass models and providers with --reviewers provider:model, not after "--"');
+  if (seen.model) fail('Pass models with --reviewers, not after "--"');
   assertNoRunBudgetConflict(passthrough);
   const budget = createSharedBudget(opts);
   const cwd = validateDirectoryPath(opts.cwd ?? process.cwd(), '--cwd');
   const targets = (opts.reviewers.length ? opts.reviewers : ['default']).map((/** @type {string} */ r) => (
-    r === 'default' ? { provider: null, model: null } : parseTarget(r)
+    r === 'default' ? { model: null } : parseTarget(r)
   ));
   if (targets.length > REVIEW_LIMITS.maxReviewers) fail(`At most ${REVIEW_LIMITS.maxReviewers} reviewers`);
   const maxChars = opts.maxDiffChars ?? REVIEW_LIMITS.defaultMaxDiffChars;
@@ -212,8 +212,8 @@ export async function runReview(opts, passthrough, { env = process.env } = {}) {
   atomicWriteFile(schemaFile, JSON.stringify(FINDINGS_SCHEMA));
 
   const labels = targets.map((t, i) => {
-    const base = t.model ? `${t.provider ? `${t.provider}:` : ''}${t.model}` : `${t.provider ? `${t.provider}:` : ''}default`;
-    return targets.findIndex((u, j) => j < i && u.provider === t.provider && u.model === t.model) === -1 ? base : `${base}#${i + 1}`;
+    const base = t.model ?? 'default';
+    return targets.findIndex((u, j) => j < i && u.model === t.model) === -1 ? base : `${base}#${i + 1}`;
   });
   const limit = opts.concurrency ?? 3;
   /** @type {any[]} */
@@ -230,7 +230,7 @@ export async function runReview(opts, passthrough, { env = process.env } = {}) {
         if (!share) {
           budget.skip(labels[i]);
           reviewers[i] = {
-            id: labels[i], provider: targets[i].provider, model: targets[i].model, ok: false, status: 'NOT_STARTED',
+            id: labels[i], model: targets[i].model, ok: false, status: 'NOT_STARTED',
             exit_code: null, conversation_id: null, finding_count: 0, findings: [],
             error: 'the review budget was spent before this reviewer started',
           };
@@ -252,7 +252,6 @@ export async function runReview(opts, passthrough, { env = process.env } = {}) {
         const findings = run.ok ? normalizeFindings(run.structured_output) : null;
         reviewers[i] = {
           id: labels[i],
-          provider: targets[i].provider,
           model: run.model ?? targets[i].model,
           ok: run.ok && findings !== null,
           status: run.ok && findings === null ? 'NO_FINDINGS_OUTPUT' : run.status,

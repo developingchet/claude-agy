@@ -156,7 +156,7 @@ test('a cost tier written in the table is ignored, and a family without a price 
   try {
     const shipped = JSON.parse(fs.readFileSync(ROUTER_CONFIG_FILE, 'utf8'));
     const families = shipped.families.map((f) => (f.id === 'carbon' ? { ...f, cost_tier: 0 } : f));
-    families.push({ id: 'unpriced', provider: 'agy', quota_group: 'gemini', slug: 'unpriced-{effort}', efforts: ['low'] });
+    families.push({ id: 'unpriced', quota_group: 'gemini', slug: 'unpriced-{effort}', efforts: ['low'] });
     const file = path.join(dir, 'models.json');
     fs.writeFileSync(file, JSON.stringify({ ...shipped, families }));
     const tier = Object.fromEntries(loadRouterConfig(file).families.map((f) => [f.id, f.cost_tier]));

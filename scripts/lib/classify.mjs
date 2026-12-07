@@ -1,7 +1,27 @@
 import { DOCTOR_HINT, EXIT, QUOTA_HINT } from './cli.mjs';
-import { dynamicLoaderError } from './providers/common.mjs';
 import { validateJsonSchema } from './schema-validate.mjs';
 import { AUTH_RE, AUTH_URL_RE } from './util.mjs';
+
+// What the dynamic loader prints when a program cannot load a shared library
+// it links against: glibc's and musl's ld.so on Linux, dyld on macOS.
+export const DYNAMIC_LOADER_ERROR_RE = /(?:error while loading shared libraries|cannot open shared object file|Error loading shared library|\bdyld(?:\[\d+\])?:[^\n]*(?:Library not loaded|image not found|Symbol not found)|Library not loaded: )/i;
+
+/**
+ * The message for agy when it did not start because the dynamic loader could
+ * not find its libraries, or null when `text` shows no loader error. Runs
+ * under --contain bwrap drop the loader variables on purpose and there is no
+ * option to pass them through, so the hint points at the installation.
+ *
+ * @param {string} text  agy's stderr.
+ * @returns {string | null}
+ */
+export function dynamicLoaderError(text) {
+  const source = String(text || '');
+  if (!DYNAMIC_LOADER_ERROR_RE.test(source)) return null;
+  const line = source.split(/\r?\n/).find((l) => DYNAMIC_LOADER_ERROR_RE.test(l))?.trim() ?? '';
+  const shown = line.length > 300 ? `${line.slice(0, 297)}...` : line;
+  return `agy could not start because the dynamic loader did not find one of its shared libraries (${shown}). Runs under --contain bwrap start agy with an allowlisted environment that has no LD_* or DYLD_* variables, so the CLI must start without LD_LIBRARY_PATH, DYLD_LIBRARY_PATH or LD_PRELOAD. Hint: Fix the CLI's installation so it finds its libraries on its own (an rpath, the system library directories or ldconfig), then check it with doctor.`;
+}
 
 export const QUOTA_RE = /(?:RESOURCE_EXHAUSTED|\b(?:http\s*429|status["']?[\s:=]+429|code["']?[\s:=]+429|429\s+too\s+many)\b|prepaid balance|spend cap|quota exceeded|(?:weekly|5-hour|daily|hourly)\s+limit\s+(?:reached|exhausted|exceeded)|you(?:'ve| have)\s+(?:hit|reached)\s+your|credits?\s+(?:exhausted|depleted|used up))/i;
 
@@ -40,7 +60,7 @@ export function classifyOutcome(ctx) {
   if (canceled) return { status: 'CANCELED', exitCode: EXIT.CANCELED, error: 'Delegation canceled by signal' };
   // agy never started: the loader could not find its libraries.
   const loaderError = failedOrIncomplete && !hasOutput && toolActionsSeen === 0
-    ? dynamicLoaderError('agy', stderrText, 'Runs under --contain bwrap start agy with an allowlisted environment that has no LD_* or DYLD_* variables')
+    ? dynamicLoaderError(stderrText)
     : null;
   if (loaderError) return { status: 'AGY_MISSING', exitCode: EXIT.AGY_MISSING, error: loaderError };
   if (quotaLikeResponse) {

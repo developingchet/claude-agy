@@ -37,8 +37,8 @@ const NO_WORKSPACE_INSIDE = Object.freeze(['/run', '/root']);
 const SYSTEM_FILES = Object.freeze(['/etc/resolv.conf', '/etc/hosts']);
 
 // Variables a contained CLI keeps; everything else (GITHUB_TOKEN, AWS_*,
-// NPM_TOKEN, SSH_AUTH_SOCK, NODE_OPTIONS, ...) is dropped. The CLI's own
-// variables and those its adapter generated are added per run.
+// NPM_TOKEN, SSH_AUTH_SOCK, NODE_OPTIONS, ...) is dropped. Variables the
+// wrapper generated for a spawn are added to it.
 const ENV_ALLOWLIST = new Set([
   'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TERM', 'COLORTERM', 'NO_COLOR', 'FORCE_COLOR',
   'LANG', 'LANGUAGE', 'TZ', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME',
@@ -87,7 +87,7 @@ const ENV_ALLOWLIST = new Set([
  * @property {string[]} args
  * @property {string} cwd
  * @property {Record<string, string | undefined>} [env]  Environment the spawn would get.
- * @property {string[]} [keepEnv]      Variables the adapter generated for this run.
+ * @property {string[]} [keepEnv]      Variables the wrapper generated for this spawn.
  * @property {string[]} [readOnlyPaths] Generated files the CLI reads (settings, policy files).
  * @property {string[]} [runtimePaths]  Programs the CLI starts itself (an ACP session's MCP server).
  */
@@ -189,7 +189,7 @@ function accountHome() {
 /**
  * @typedef {object} PrepareContext
  * @property {string} mode
- * @property {string} provider
+ * @property {string} profile  `agy` for a delegated run, `verify` for a task's verify commands.
  * @property {Record<string, string | undefined>} env   Environment the CLI runs with.
  * @property {string} homeDir   HOME as the CLI sees it.
  * @property {string} platform
@@ -234,7 +234,7 @@ function validateHomeSubdir(p, label, ctx) {
  * @returns {ContainmentPlan | null}
  */
 export function prepareContainment(ctx) {
-  const { mode, provider, env, homeDir, platform } = ctx;
+  const { mode, profile, env, homeDir, platform } = ctx;
   if (mode === 'off') return null;
   if (mode === 'docker') fail(DOCKER_CONTAINMENT_REFUSAL, EXIT.USAGE_ERROR, 'USAGE_ERROR');
   if (mode !== 'bwrap') fail(`Invalid containment "${mode}". Hint: Expected "off" or "bwrap".`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
@@ -256,11 +256,11 @@ export function prepareContainment(ctx) {
   const realHome = resolveReal(accountRaw, fsProbe);
   if (realHome === '/') refuseContainment('--contain bwrap cannot hide a home directory that resolves to the filesystem root.');
   const homeNames = [...new Set([home, resolveReal(home, fsProbe), accountRaw, realHome])];
-  const credentialRel = [...CREDENTIAL_PATHS, ...otherCliStatePaths(provider, home)];
+  const credentialRel = [...CREDENTIAL_PATHS, ...otherCliStatePaths(profile)];
   const credentialPaths = [...new Set(homeNames.flatMap((h) => credentialRel.map((rel) => path.posix.join(h, rel))))];
   const vctx = { realHome, homeNames, credentialPaths, fsProbe };
 
-  const layout = cliStateLayout(provider, { homeDir: home, env });
+  const layout = cliStateLayout(profile, { homeDir: home });
   const stateMounts = layout.stateDirs.map((dest) => ({ source: validateHomeSubdir(dest, 'State directory', vctx), dest }));
   const configMounts = layout.configDirs.map((dest) => ({ source: validateHomeSubdir(dest, 'Configuration directory', vctx), dest }));
   /** @type {Mount[]} */
@@ -387,7 +387,7 @@ function runtimeRoot(real, plan) {
 
 /**
  * The environment a contained CLI gets: the allowlist, the CLI's own
- * variables, the ones its adapter generated, and TMPDIR pointing at the
+ * variables, the ones the wrapper generated, and TMPDIR pointing at the
  * private /tmp. Test isolation keeps the test harness's own variables.
  *
  * @param {Record<string, string | undefined>} env
@@ -418,7 +418,7 @@ export function containedEnv(env, extraKeys) {
 
 /**
  * Read-only mounts for a program that lies inside a read-write state
- * directory (Codex's standalone install under ~/.codex/packages/): the
+ * directory (an install kept in the state directory): the
  * top-level entry of the state directory that holds it, so neither the
  * binary nor the links and libraries around it can be replaced for a later
  * run on the host. Checked by the name the program was started under and by

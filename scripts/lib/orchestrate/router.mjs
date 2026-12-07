@@ -1,4 +1,4 @@
-// Route a task to a provider, model, effort and mode. The task type comes
+// Route a task to a model, effort and mode. The task type comes
 // from keywords in the task text and from flags (read-only, verification
 // commands); the model comes from the editable cost table in models.json,
 // preferring the cheapest suitable family whose quota group still has room
@@ -51,10 +51,10 @@ const TIE_ORDER = ['test-fix', 'review', 'refactor', 'docs', 'research', 'implem
 
 /**
  * @typedef {{input: number, output: number, thinking?: number, cache_read?: number}} FamilyPrice USD per million tokens
- * @typedef {{id: string, provider: string, quota_group: string, cost_tier: number, slug: string, efforts: string[], price_usd_per_mtok?: FamilyPrice}} Family
+ * @typedef {{id: string, quota_group: string, cost_tier: number, slug: string, efforts: string[], price_usd_per_mtok?: FamilyPrice}} Family
  * `cost_tier` is derived from the price when the load runs; it is never read from the file.
  * @typedef {{mode: 'read-only'|'write', effort: string, allow_url?: boolean, prefer: string[]}} TaskTypeRule
- * @typedef {{version: number, default_provider: string, families: Family[], task_types: Record<string, TaskTypeRule>, quota: {low_fraction: number, exhausted_fraction: number, cache_seconds: number, budget_cache_seconds: number}}} RouterConfig
+ * @typedef {{version: number, families: Family[], task_types: Record<string, TaskTypeRule>, quota: {low_fraction: number, exhausted_fraction: number, cache_seconds: number, budget_cache_seconds: number}}} RouterConfig
  * @typedef {{source: 'live'|'cache'|'skipped'|'unavailable', groups: Record<string, {name: string, remaining: number}>, error?: string|null}} QuotaInfo
  */
 
@@ -124,7 +124,6 @@ export function loadRouterConfig(file = ROUTER_CONFIG_FILE) {
     cache_seconds: typeof q.cache_seconds === 'number' ? q.cache_seconds : 600,
     budget_cache_seconds: typeof q.budget_cache_seconds === 'number' && q.budget_cache_seconds >= 0 ? q.budget_cache_seconds : 3600,
   };
-  cfg.default_provider = typeof cfg.default_provider === 'string' ? cfg.default_provider : 'agy';
   return cfg;
 }
 
@@ -245,9 +244,7 @@ export function decideRoute({ text, readOnly = false, hasVerify = false, taskTyp
   if (lower) reasons.push(`${choice.family.quota_group} quota is low, so effort is lowered one step`);
   const effort = pickEffort(choice.family, rule.effort, lower);
   const model = choice.family.slug.replace('{effort}', effort);
-  const provider = choice.family.provider || config.default_provider;
   const runArgs = [
-    ...(provider !== config.default_provider ? ['--provider', provider] : []),
     '--model', model,
     ...(rule.mode === 'read-only' ? ['--read-only'] : []),
     ...(rule.mode === 'read-only' && rule.allow_url ? ['--allow-url'] : []),
@@ -255,7 +252,6 @@ export function decideRoute({ text, readOnly = false, hasVerify = false, taskTyp
   return {
     ok: true,
     task_type: cls.type,
-    provider,
     family: choice.family.id,
     model,
     effort,
@@ -321,7 +317,7 @@ export async function cmdRoute(rest) {
   if (opts.json || !process.stdout.isTTY) {
     emitJson(envelope, pretty);
   } else if (result.ok && result.run_args) {
-    process.stdout.write(`${result.task_type}: ${result.provider} ${result.model} (${result.mode}, effort ${result.effort})\n  run flags: ${result.run_args.join(' ')}\n${result.reasons.map((r) => `  - ${r}`).join('\n')}\n`);
+    process.stdout.write(`${result.task_type}: ${result.model} (${result.mode}, effort ${result.effort})\n  run flags: ${result.run_args.join(' ')}\n${result.reasons.map((r) => `  - ${r}`).join('\n')}\n`);
   } else {
     process.stdout.write(`${result.error}\n`);
   }

@@ -127,6 +127,7 @@ test('the tasks file is validated before any worktree is made', () => {
     bad([{ id: 'a', prompt: 'x', prompt_file: 'p.md' }], /exactly one of prompt and prompt_file/);
     bad([{ id: 'a', prompt: 'x', verify: ['npm test && rm -rf /'] }], /Refused --verify/);
     bad([{ id: 'a', prompt: 'x', retries: 9 }], /retries/);
+    bad([{ id: 'a', prompt: 'x', provider: 'codex' }], /task a: "provider" is not supported: this plugin delegates only to AGY/);
     bad([{ id: 'a', prompt_file: '.ssh/id_ed25519' }], /Refused task a: prompt_file .*credential store or private file/);
     bad(Array.from({ length: 17 }, (_, i) => ({ id: `t${i}`, prompt: 'x' })), /more than 16/);
     const ok = loadFanoutTasks(writeTasks(dir, { tasks: [{ id: 'a', prompt_file: 'p.md', files: ['x.js'] }] }));

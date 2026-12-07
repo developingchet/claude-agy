@@ -8,9 +8,9 @@
 //
 // Every price names where it comes from in price_source: the vendor's model
 // name and API model id, the price tier, the vendor's pricing page and the
-// date it was read. The rates are API list prices. A run signed in to AGY,
-// ChatGPT or Copilot draws on a subscription or quota, so the estimate is a
-// yardstick for a budget, not the amount the account is charged.
+// date it was read. The rates are API list prices. A run signed in to AGY
+// draws on a subscription or quota, so the estimate is a yardstick for a
+// budget, not the amount the account is charged.
 
 import { fail } from '../cli.mjs';
 import { ROUTER_CONFIG_FILE, loadRouterConfig } from '../orchestrate/router.mjs';
@@ -34,7 +34,7 @@ import { getEnvCaseInsensitive, isTestIsolation } from '../util.mjs';
  * }} PriceInfo
  */
 
-export const PRICE_BASIS_NOTE = 'Estimate at the vendor\'s API list prices. AGY, ChatGPT and Copilot sign-ins bill by subscription or quota, so this is not the amount charged.';
+export const PRICE_BASIS_NOTE = 'Estimate at the vendor\'s API list prices. An AGY sign-in bills by subscription or quota, so this is not the amount charged.';
 
 const SOURCE_TEXT_KEYS = /** @type {const} */ (['model', 'api_model', 'tier']);
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -106,17 +106,15 @@ function escapeRe(text) {
 
 /**
  * The family a model name belongs to: its slug with one of the family's
- * efforts, or the family id itself. Only families of the given provider match.
+ * efforts, or the family id itself.
  * @param {RouterConfig} config
  * @param {string | null} model
- * @param {string} provider
  * @returns {Family | null}
  */
-export function familyForModel(config, model, provider) {
+export function familyForModel(config, model) {
   if (typeof model !== 'string' || !model.trim()) return null;
   const name = model.trim().toLowerCase();
   for (const family of config.families) {
-    if ((family.provider || config.default_provider) !== provider) continue;
     if (name === family.id.toLowerCase()) return family;
     const [before, after = ''] = family.slug.toLowerCase().split('{effort}');
     const efforts = family.efforts.map((e) => escapeRe(e)).join('|');

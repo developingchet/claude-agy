@@ -2,7 +2,7 @@ import path from 'node:path';
 import { resolveAgyBinary, runQuickSync } from './binary.mjs';
 import { parseQuotaGroups, writeQuotaCache } from './budget/quota.mjs';
 import { QUOTA_RE } from './classify.mjs';
-import { ANSI_ESCAPE_RE, EXIT, emitJson, fail, stripFormatFlags } from './cli.mjs';
+import { ANSI_ESCAPE_RE, EXIT, assertNoProviderFlag, emitJson, fail, stripFormatFlags } from './cli.mjs';
 import { buildCleanEnv, getEffectiveHomeDir, resolveCacheDirForIo } from './host-env.mjs';
 import { computeModelsFingerprint, loadModelsCache, saveModelsCache } from './models.mjs';
 import { AGY_STATE_DIR_RE, AUTH_RE, HOST_SANDBOX_RE } from './util.mjs';
@@ -22,16 +22,8 @@ export function parseModelsOutput(rawText) {
 }
 
 export async function cmdModels(rest = []) {
-  const { args: allArgs, pretty } = stripFormatFlags(rest, Boolean(process.stdout.isTTY));
-  // Loaded on demand: the provider registry imports this module.
-  const { extractProviderFlag, providerModelCatalog } = await import('./providers/commands.mjs');
-  const { provider, rest: args } = extractProviderFlag(allArgs);
-  if (provider !== null && provider !== 'agy') {
-    if (args.length > 0) fail(`Unexpected arguments for models: ${args.join(' ')}`);
-    const catalog = providerModelCatalog(provider);
-    emitJson(catalog, pretty);
-    return /** @type {number} */ (catalog.exit_code);
-  }
+  const { args, pretty } = stripFormatFlags(rest, Boolean(process.stdout.isTTY));
+  assertNoProviderFlag(args);
   let refresh = false;
   for (const tok of args) {
     if (tok === '--refresh') refresh = true;

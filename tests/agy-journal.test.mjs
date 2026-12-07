@@ -373,3 +373,70 @@ test('55. run journal writers keep history on read errors and only remove a lock
     fs.rmSync(lockPath, { force: true });
   });
 });
+
+test('runs no longer record a provider, and entries an older build wrote with one still read', async () => {
+  await withTempDir(async (dir) => {
+    const cacheDir = path.join(dir, 'cache');
+    const work = path.join(dir, 'work');
+    fs.mkdirSync(work);
+    const promptPath = writePromptFile(dir, 'Journaled run.');
+    const first = await runWrapperAsync(
+      ['run', '--prompt-file', promptPath, '--cwd', work, '--no-git-diff'],
+      { env: { CLAUDE_AGY_CACHE_DIR: cacheDir, FAKE_AGY_CONVERSATION_ID: 'conv-agy-1' } },
+    );
+    assert.equal(first.code, EXIT.SUCCESS, first.stdout + first.stderr);
+    assert.equal('provider' in first.json, false);
+    const written = fs.readFileSync(path.join(cacheDir, 'runs.jsonl'), 'utf8').split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+    assert.ok(written.length > 0);
+    for (const entry of written) assert.equal('provider' in entry, false, JSON.stringify(entry));
+
+    // An entry from a build that also drove other CLIs, newer than the AGY run.
+    appendRunEntry(cacheDir, {
+      run_id: 'older-build', cwd: work, conversation_id: 'thread-other-cli', provider: 'codex',
+      status: 'SUCCESS', exit_code: 0, started_at: new Date().toISOString(), duration_ms: 1000,
+    });
+
+    const record = path.join(dir, 'resume-record.json');
+    const resumed = await runWrapperAsync(
+      ['run', '--resume-last', '--prompt-file', promptPath, '--cwd', work, '--no-git-diff'],
+      { env: { CLAUDE_AGY_CACHE_DIR: cacheDir, FAKE_AGY_RECORD_FILE: record, FAKE_AGY_CONVERSATION_ID: 'conv-agy-1' } },
+    );
+    assert.equal(resumed.code, EXIT.SUCCESS, resumed.stdout + resumed.stderr);
+    const rec = JSON.parse(fs.readFileSync(record, 'utf8'));
+    assert.equal(rec.argv[rec.argv.indexOf('--conversation') + 1], 'conv-agy-1', 'another CLI\'s session is never resumed in AGY');
+
+    const runs = await runWrapperAsync(['runs', '--limit', '10'], { env: { CLAUDE_AGY_CACHE_DIR: cacheDir } });
+    assert.equal(runs.code, EXIT.SUCCESS);
+    assert.ok(runs.json.runs.some((r) => r.run_id === 'older-build'));
+
+    const stats = await runWrapperAsync(['stats', '--json'], { env: { CLAUDE_AGY_CACHE_DIR: cacheDir } });
+    assert.equal(stats.code, EXIT.SUCCESS, stats.stdout + stats.stderr);
+    assert.equal(stats.json.total, 3);
+    assert.equal('by_provider' in stats.json, false);
+  });
+});
+
+test('--resume-last refuses a journaled conversation id that would read as a flag', async () => {
+  await withTempDir(async (dir) => {
+    const cacheDir = path.join(dir, 'cache');
+    const promptPath = writePromptFile(dir, 'Journaled run.');
+    const first = await runWrapperAsync(
+      ['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff'],
+      { env: { CLAUDE_AGY_CACHE_DIR: cacheDir, FAKE_AGY_CONVERSATION_ID: 'conv-flag-1' } },
+    );
+    assert.equal(first.code, EXIT.SUCCESS, first.stdout + first.stderr);
+    const runsFile = path.join(cacheDir, 'runs.jsonl');
+    const entries = fs.readFileSync(runsFile, 'utf8').split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+    entries[entries.length - 1].conversation_id = '--dangerously-skip-permissions';
+    fs.writeFileSync(runsFile, `${entries.map((e) => JSON.stringify(e)).join('\n')}\n`);
+    const marker = path.join(dir, 'spawned.log');
+    const res = await runWrapperAsync(
+      ['run', '--resume-last', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff'],
+      { env: { CLAUDE_AGY_CACHE_DIR: cacheDir, FAKE_AGY_SPAWN_MARKER: marker } },
+    );
+    assert.equal(res.code, EXIT.USAGE_ERROR, res.stdout + res.stderr);
+    assert.match(res.json.error, /not a valid conversation id/);
+    assert.doesNotMatch(res.json.error, /dangerously/);
+    assert.equal(fs.existsSync(marker), false, 'agy was not started');
+  });
+});

@@ -181,7 +181,7 @@ export async function killProcessTree(child, platform = process.platform) {
 }
 
 // bwrap is the recorded child of a contained run (`run --contain bwrap`).
-export const KILL_PID_ALLOWED_NAME_RE = /^(?:(?:agy|codex|gemini|copilot|opencode)(?:\.exe)?|node(?:\.exe)?|nodejs|bwrap)$/i;
+export const KILL_PID_ALLOWED_NAME_RE = /^(?:agy(?:\.exe)?|node(?:\.exe)?|nodejs|bwrap)$/i;
 
 export function getProcessImageName(pid, platform = process.platform) {
   if (!Number.isSafeInteger(pid) || pid <= 1) return null;

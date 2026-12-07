@@ -13,7 +13,7 @@
 - [ ] `node scripts/check-syntax.mjs`
 - [ ] `node scripts/validate-manifest.mjs` (or `claude plugin validate --strict .`)
 - [ ] `node scripts/check-docs.mjs`
-- [ ] `node --test --test-concurrency=1 tests/agy-*.test.mjs tests/migrate-*.test.mjs tests/policy*.test.mjs tests/providers-*.test.mjs tests/orchestrate-*.test.mjs tests/context-*.test.mjs tests/mod.test.mjs`
+- [ ] `node --test --test-concurrency=1 tests/agy-*.test.mjs tests/migrate-*.test.mjs tests/policy*.test.mjs tests/orchestrate-*.test.mjs tests/context-*.test.mjs tests/mod.test.mjs`
 
 ```text
 Paste concise test summary here

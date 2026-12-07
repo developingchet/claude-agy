@@ -11,6 +11,9 @@ export const EXIT = Object.freeze({
 
 export const DOCTOR_HINT = 'Run /agy-doctor in Claude Code, or node <plugin-root>/scripts/agy.mjs doctor.';
 export const QUOTA_HINT = 'Run /agy-quota in Claude Code, or node <plugin-root>/scripts/agy.mjs quota.';
+// The wrapper delegates only to the Antigravity CLI; every subcommand refuses
+// --provider rather than ignoring it.
+export const PROVIDER_FLAG_ERROR = '--provider is not supported: this plugin delegates only to AGY. Hint: Drop --provider.';
 export const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
 // Every C0 control but tab, DEL, the C1 controls, and the Unicode line and
 // paragraph separators.
@@ -69,6 +72,14 @@ export function getPluginMetadata() {
     version: typeof data.version === 'string' && data.version.trim() ? data.version.trim() : '0.0.0',
   };
   return cachedPluginMeta;
+}
+
+/**
+ * Refuses `--provider` and `--provider=<id>` in a subcommand's arguments.
+ * @param {readonly string[]} args
+ */
+export function assertNoProviderFlag(args) {
+  if (args.some((tok) => tok === '--provider' || tok.startsWith('--provider='))) fail(PROVIDER_FLAG_ERROR);
 }
 
 export function stripFormatFlags(rest, defaultPretty = false) {

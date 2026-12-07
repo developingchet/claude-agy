@@ -1,5 +1,5 @@
 // Summary of the run journal for `agy.mjs stats`: counts by status, exit
-// code, provider, model, mode and transport, durations, token usage and
+// code, model, mode and transport, durations, token usage and
 // policy counts where the journal recorded them, and the latest failures.
 // Pure functions over journal entries; reading the journal is journal.mjs's.
 
@@ -155,7 +155,6 @@ function failureRecord(entry, startMs) {
     conversation_id: label(entry.conversation_id, null),
     status: label(entry.status, 'UNKNOWN').toUpperCase(),
     exit_code: Number.isInteger(entry.exit_code) ? entry.exit_code : null,
-    provider: label(entry.provider, 'agy'),
     model: label(entry.model, null),
     started_at: startMs === null ? null : new Date(startMs).toISOString(),
     duration_ms: nonNegative(entry.duration_ms),
@@ -173,7 +172,6 @@ function failureRecord(entry, startMs) {
 export function computeRunStats(entries, { sinceMs = null, now = Date.now(), failureLimit = 10 } = {}) {
   const byStatus = new Map();
   const byExit = new Map();
-  const byProvider = new Map();
   const byModel = new Map();
   const byMode = new Map();
   const byTransport = new Map();
@@ -205,7 +203,6 @@ export function computeRunStats(entries, { sinceMs = null, now = Date.now(), fai
     if (status === SUCCESS_STATUS) succeeded += 1;
     else if (status === 'RUNNING') running += 1;
     if (Number.isInteger(entry.exit_code)) bump(byExit, String(entry.exit_code));
-    bump(byProvider, label(entry.provider, 'agy'));
     bump(byModel, label(entry.model, '(default)'));
     bump(byMode, label(entry.mode, '(unknown)'));
     bump(byTransport, label(entry.transport, '(unknown)'));
@@ -258,7 +255,6 @@ export function computeRunStats(entries, { sinceMs = null, now = Date.now(), fai
     last_started_at: newestMs === null ? null : new Date(newestMs).toISOString(),
     by_status: sortedCounts(byStatus),
     by_exit_code: sortedCounts(byExit),
-    by_provider: sortedCounts(byProvider),
     by_model: sortedCounts(byModel),
     by_mode: sortedCounts(byMode),
     by_transport: sortedCounts(byTransport),

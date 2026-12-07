@@ -346,7 +346,6 @@ test('33. userConfig loader precedence (user < project < project.local < CLAUDE_
       auto_route: 'flag',
       containment: 'off',
       permission_answer_timeout: '120',
-      default_provider: 'agy',
       max_tokens: '',
       max_cost: '',
       min_quota: '',
@@ -512,7 +511,7 @@ test('50. project .claude settings cannot enable permission sync, switch transpo
 function configured(options) {
   return {
     resolved: {
-      default_provider: 'agy', default_transport: 'stream-json', default_redact: false, default_journal: true,
+      default_transport: 'stream-json', default_redact: false, default_journal: true,
       containment: 'off', enforcement: 'agy', sync_claude_permissions: 'off', auto_route: 'flag', ...options,
     },
     parsed: { timeout: null, stall_timeout: 900, digest_warn_chars: 12000, permission_answer_timeout: 120, max_tokens: null, max_cost: null, min_quota: null },
@@ -534,7 +533,7 @@ test('a flag cannot lower configured client enforcement, except on a read-only r
   assert.equal(applied(['--enforce', 'client'], { enforcement: 'agy' }).enforce, 'client', 'a flag may add client enforcement');
 });
 
-test('a flag cannot lower configured permission sync for an AGY run', () => {
+test('a flag cannot lower configured permission sync', () => {
   assert.equal(applied([], { sync_claude_permissions: 'deny-ask' }).syncClaudePermissions, 'deny-ask');
   for (const lower of ['off', 'all']) {
     assert.throws(
@@ -544,11 +543,49 @@ test('a flag cannot lower configured permission sync for an AGY run', () => {
   }
   assert.equal(applied(['--sync-claude-permissions', 'deny-ask'], { sync_claude_permissions: 'all' }).syncClaudePermissions, 'deny-ask');
   assert.equal(applied(['--sync-claude-permissions', 'all'], { sync_claude_permissions: 'off' }).syncClaudePermissions, 'all');
-  const provider = applied(['--provider', 'codex', '--sync-claude-permissions', 'off'], { sync_claude_permissions: 'deny-ask' });
-  assert.equal(provider.syncClaudePermissions, 'off', 'another provider cannot apply synced rules');
-  assert.throws(() => applied(['--provider', 'codex', '--sync-claude-permissions', 'all'], { sync_claude_permissions: 'deny-ask' }), isUsageError(/cannot lower/));
+  assert.throws(
+    () => applied(['--read-only', '--enforce', 'client', '--sync-claude-permissions', 'off'], { sync_claude_permissions: 'deny-ask' }),
+    isUsageError(/--sync-claude-permissions off cannot lower/),
+    'a read-only run never runs under client enforcement',
+  );
   const client = applied(['--enforce', 'client', '--sync-claude-permissions', 'off'], { sync_claude_permissions: 'deny-ask' });
   assert.equal(client.syncClaudePermissions, 'off', 'client enforcement applies the Claude Code rules itself');
+});
+
+test('a default_provider option naming another CLI is reported and ignored', async () => {
+  await withTempDir(async (dir) => {
+    const home = path.join(dir, 'home');
+    const project = path.join(dir, 'proj');
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(project, '.claude'), { recursive: true });
+    const write = (file, options) => fs.writeFileSync(file, JSON.stringify({ pluginConfigs: { agy: { options } } }));
+    write(path.join(home, '.claude', 'settings.json'), { default_provider: 'codex' });
+    write(path.join(project, '.claude', 'settings.json'), { default_provider: 'gemini' });
+    const env = { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_AGY_HOME: home, CLAUDE_PLUGIN_OPTION_DEFAULT_PROVIDER: 'opencode' };
+    const cfg = loadPluginUserConfig({ cwd: project, env, homeDir: home });
+    const ignored = cfg.warnings.filter((w) => /^Ignored plugin config "default_provider" \(.+\): the plugin delegates only to AGY; remove the option$/.test(w));
+    assert.equal(ignored.length, 3, JSON.stringify(cfg.warnings));
+    assert.ok(ignored.some((w) => w.includes('(CLAUDE_PLUGIN_OPTION_DEFAULT_PROVIDER)')));
+    assert.equal('default_provider' in cfg.resolved, false);
+
+    write(path.join(home, '.claude', 'settings.json'), { default_provider: 'agy' });
+    write(path.join(project, '.claude', 'settings.json'), { default_provider: '' });
+    const quiet = loadPluginUserConfig({ cwd: project, env: { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_AGY_HOME: home, CLAUDE_PLUGIN_OPTION_DEFAULT_PROVIDER: 'AGY' }, homeDir: home });
+    assert.deepEqual(quiet.warnings.filter((w) => w.includes('default_provider')), []);
+  });
+});
+
+test('a run with CLAUDE_PLUGIN_OPTION_DEFAULT_PROVIDER set to another CLI still runs AGY and warns', async () => {
+  await withTempDir(async (dir) => {
+    const promptPath = writePromptFile(dir, 'Reply with exactly: OK');
+    const res = await runWrapperAsync(
+      ['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff'],
+      { env: { CLAUDE_PLUGIN_OPTION_DEFAULT_PROVIDER: 'codex' } },
+    );
+    assert.equal(res.code, EXIT.SUCCESS, res.stdout + res.stderr);
+    assert.equal('provider' in res.json, false);
+    assert.ok(res.json.warnings.some((w) => /"default_provider" \(CLAUDE_PLUGIN_OPTION_DEFAULT_PROVIDER\): the plugin delegates only to AGY/.test(w)), JSON.stringify(res.json.warnings));
+  });
 });
 
 test('flags passed through to run cannot lower configured client enforcement', async () => {

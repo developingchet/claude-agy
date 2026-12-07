@@ -4,6 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { EXIT, main } from '../scripts/agy.mjs';
+import { classifyOutcome, dynamicLoaderError } from '../scripts/lib/classify.mjs';
 import { escapeControlChars } from '../scripts/lib/cli.mjs';
 import {
   FAKE_GCP_KEY,
@@ -191,4 +192,21 @@ test('escapeControlChars writes line breaks, escape sequences and line separator
   const text = ['a\nb\rc\x1b[31md\te', lineSeparator, 'f', nextLine].join('');
   assert.equal(escapeControlChars(text), 'a\\nb\\rc\\u001b[31md\te\\u2028f\\u0085');
   assert.equal(escapeControlChars('plain text'), 'plain text');
+});
+
+test('an agy the dynamic loader cannot start is reported as a missing CLI with the dropped variables', () => {
+  const agy = classifyOutcome({
+    initMissing: true, childExitCode: 127, result: null, stderr: 'agy: error while loading shared libraries: libsecret-1.so.0: cannot open shared object file\n',
+  });
+  assert.equal(agy.exitCode, EXIT.AGY_MISSING);
+  assert.equal(agy.status, 'AGY_MISSING');
+  assert.match(agy.error, /\(agy: error while loading shared libraries: libsecret-1\.so\.0/);
+  assert.match(agy.error, /--contain bwrap start agy with an allowlisted environment that has no LD_\* or DYLD_\*/);
+  assert.match(agy.error, /must start without LD_LIBRARY_PATH/);
+  assert.match(agy.error, /Hint: Fix the CLI's installation/);
+
+  const dyld = 'dyld[4242]: Library not loaded: @rpath/libgit2.dylib\n  Referenced from: /opt/bin/agy';
+  assert.match(dynamicLoaderError(dyld) ?? '', /Library not loaded: @rpath\/libgit2\.dylib/);
+  assert.equal(dynamicLoaderError('error: unexpected argument --foo'), null);
+  assert.equal(dynamicLoaderError(''), null);
 });

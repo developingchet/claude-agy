@@ -57,7 +57,7 @@ jobs:
         run: node scripts/check-docs.mjs
 
       - name: Run offline test suite
-        run: node --test --test-concurrency=1 tests/agy-*.test.mjs tests/migrate-*.test.mjs tests/policy*.test.mjs tests/providers-*.test.mjs tests/orchestrate-*.test.mjs tests/context-*.test.mjs tests/mod.test.mjs
+        run: node --test --test-concurrency=1 tests/agy-*.test.mjs tests/migrate-*.test.mjs tests/policy*.test.mjs tests/orchestrate-*.test.mjs tests/context-*.test.mjs tests/mod.test.mjs
 
   typecheck:
     name: Typecheck & Engine Contract

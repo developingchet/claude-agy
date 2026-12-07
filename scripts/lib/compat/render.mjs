@@ -1,15 +1,16 @@
-// Renders docs/compatibility.md from the capability baseline, the provider
-// adapters' mode declarations and the hand-maintained notes. The output
-// depends on nothing else (no clock, no host), so `scripts/check-docs.mjs` can
-// regenerate it and compare.
+// Renders docs/compatibility.md from the capability baseline and the
+// hand-maintained notes. The output depends on nothing else (no clock, no
+// host), so `scripts/check-docs.mjs` can regenerate it and compare.
 
-import { CONTAINMENT_NOTE, KNOWN_ISSUES, SANDBOX_NOTES } from './notes.mjs';
+import { CONTAINMENT_NOTE, KNOWN_ISSUES, SANDBOX_NOTE } from './notes.mjs';
 
 /** @typedef {import('./drift.mjs').Baseline} Baseline */
 /** @typedef {import('./drift.mjs').BaselineEntry} BaselineEntry */
-/** @typedef {import('../providers/interface.mjs').ProviderAdapter} ProviderAdapter */
 
 export const COMPAT_DOC = 'docs/compatibility.md';
+
+// The CLI the page describes; the wrapper offers it every mode below.
+const AGY = Object.freeze({ id: 'agy', displayName: 'Antigravity' });
 
 /**
  * @param {string} text
@@ -26,94 +27,77 @@ function codeList(tokens) {
 }
 
 /**
- * @param {ProviderAdapter} adapter
  * @param {BaselineEntry | undefined} entry
  * @param {'read-only' | 'workspace-write'} mode
  */
-function modeCell(adapter, entry, mode) {
-  if (!adapter.modes[mode].supported) return 'no';
+function modeCell(entry, mode) {
   const missing = entry?.modes[mode]?.missing ?? [];
   if (missing.length > 0) return `refused: build lacks ${codeList(missing)}`;
-  if (adapter.id === 'agy' && mode === 'workspace-write') return 'yes (Auto)';
-  return 'yes';
+  return mode === 'workspace-write' ? 'yes (Auto)' : 'yes';
 }
 
 /**
- * @param {ProviderAdapter} adapter
  * @param {BaselineEntry | undefined} entry
  */
-function acpCell(adapter, entry) {
-  if (!adapter.transports.includes('acp')) return 'no';
+function acpCell(entry) {
   const missing = entry?.modes.acp?.missing ?? [];
   return missing.length > 0 ? `no: build lacks ${codeList(missing)}` : 'yes (Auto only)';
 }
 
 /**
- * @param {ProviderAdapter} adapter
  * @param {BaselineEntry | undefined} entry
  */
-function clientCell(adapter, entry) {
-  if (!adapter.features.clientEnforcement) return 'no';
+function clientCell(entry) {
   const missing = entry?.modes['client-enforcement']?.missing ?? [];
   if (missing.includes('acp')) return 'no: build lacks `acp`';
   if (missing.length > 0) return `only with \`--allow-unsandboxed\` (build lacks ${codeList(missing)})`;
   return 'yes';
 }
 
-/**
- * @param {string} id
- */
-function issuesCell(id) {
-  const count = (KNOWN_ISSUES[id] ?? []).length;
-  return count > 0 ? `[${count}](#${id})` : 'none';
+function issuesCell() {
+  return KNOWN_ISSUES.length > 0 ? `[${KNOWN_ISSUES.length}](#known-issues)` : 'none';
 }
 
 /**
- * @param {ProviderAdapter} adapter
  * @param {BaselineEntry | undefined} entry
  */
-function supportRow(adapter, entry) {
+function supportRow(entry) {
   const version = entry?.version ?? 'not recorded';
   const recorded = entry ? `${entry.recorded_at}, ${entry.platform}` : 'not recorded';
   return `| ${[
-    `${adapter.displayName} (\`${adapter.id}\`)`,
+    `${AGY.displayName} (\`${AGY.id}\`)`,
     version,
     recorded,
-    modeCell(adapter, entry, 'read-only'),
-    modeCell(adapter, entry, 'workspace-write'),
-    acpCell(adapter, entry),
-    clientCell(adapter, entry),
-    SANDBOX_NOTES[adapter.id] ?? 'not documented',
+    modeCell(entry, 'read-only'),
+    modeCell(entry, 'workspace-write'),
+    acpCell(entry),
+    clientCell(entry),
+    SANDBOX_NOTE,
     CONTAINMENT_NOTE,
-    issuesCell(adapter.id),
+    issuesCell(),
   ].map(cell).join(' | ')} |`;
 }
 
 /**
- * @param {ProviderAdapter} adapter
  * @param {BaselineEntry | undefined} entry
  */
-function capabilityRow(adapter, entry) {
-  if (!entry) return `| ${cell(`\`${adapter.id}\``)} | not recorded | not recorded | not recorded |`;
+function capabilityRow(entry) {
+  if (!entry) return `| ${cell(`\`${AGY.id}\``)} | not recorded | not recorded | not recorded |`;
   const caps = Object.entries(entry.capabilities);
   const present = caps.filter(([, v]) => v).map(([k]) => k);
   const absent = caps.filter(([, v]) => !v).map(([k]) => k);
   return `| ${[
-    `\`${adapter.id}\` (\`${entry.help_args.join(' ')}\`)`,
+    `\`${AGY.id}\` (\`${entry.help_args.join(' ')}\`)`,
     codeList(present),
     codeList(absent),
     codeList(entry.forbidden_flags_present),
   ].map(cell).join(' | ')} |`;
 }
 
-/**
- * @param {ProviderAdapter} adapter
- */
-function issuesSection(adapter) {
-  const issues = KNOWN_ISSUES[adapter.id] ?? [];
-  const lines = [`### ${adapter.id}`, ''];
-  if (issues.length === 0) return [...lines, 'None recorded.', ''];
-  for (const issue of issues) {
+function issuesLines() {
+  if (KNOWN_ISSUES.length === 0) return ['None recorded.', ''];
+  const lines = [];
+  for (const issue of KNOWN_ISSUES) {
     const seen = issue.versions ? ` Seen on ${issue.versions}.` : '';
     lines.push(`- **${issue.title}.**${seen} ${issue.detail}`);
   }
@@ -124,36 +108,36 @@ function issuesSection(adapter) {
  * The full Markdown of docs/compatibility.md.
  *
  * @param {Baseline} baseline
- * @param {readonly ProviderAdapter[]} providers
  * @returns {string}
  */
-export function renderCompatibility(baseline, providers) {
+export function renderCompatibility(baseline) {
+  const entry = baseline.clis[AGY.id];
   const lines = [
     '# Compatibility',
     '',
     '<!-- Generated by `node scripts/gen-compat.mjs` from `scripts/lib/compat/baseline.json` and `scripts/lib/compat/notes.mjs`. Edit those files, not this one: `node scripts/check-docs.mjs` fails when this page differs from the generator\'s output. -->',
     '',
-    'Each CLI version below is the build the capability baseline was recorded against, with `node scripts/canary.mjs --update-baseline`. The canary runs only version and help commands, so recording it spends no quota. Other builds may work: `node scripts/canary.mjs` reports what changed since the baseline, and `node scripts/agy.mjs doctor` (with `--provider <id>` for the other CLIs) shows the capabilities of the installed build.',
+    'The AGY version below is the build the capability baseline was recorded against, with `node scripts/canary.mjs --update-baseline`. The canary runs only version and help commands, so recording it spends no quota. Other builds may work: `node scripts/canary.mjs` reports what changed since the baseline, and `node scripts/agy.mjs doctor` shows the capabilities of the installed build.',
     '',
-    'A mode marked "refused" is one the wrapper offers for that CLI but turns down on the recorded build, because the build lacks a flag the mode is enforced with. "Sandbox" is what the CLI itself enforces; "OS containment" is the optional `run --contain bwrap`, which runs the whole CLI process under bubblewrap on Linux and WSL2 hosts and is refused elsewhere. Docker containment is not offered. `doctor` reports whether this host can start bubblewrap.',
+    'A mode marked "refused" is one the wrapper offers but turns down on the recorded build, because the build lacks a flag the mode is enforced with. "Sandbox" is what AGY itself enforces; "OS containment" is the optional `run --contain bwrap`, which runs the whole CLI process under bubblewrap on Linux and WSL2 hosts and is refused elsewhere. Docker containment is not offered. `doctor` reports whether this host can start bubblewrap.',
     '',
     '## Support matrix',
     '',
     '| CLI | Version tested | Recorded | Read-only | Write | ACP | Client enforcement | Sandbox | OS containment | Known issues |',
     '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
-    ...providers.map((adapter) => supportRow(adapter, baseline.clis[adapter.id])),
+    supportRow(entry),
     '',
     '## Capabilities',
     '',
-    'Safety-relevant flags the wrapper checks in each CLI\'s help, and the flags in that help which the wrapper refuses from callers because they bypass approvals, sandboxing or policy. `acp ...` entries come from `agy acp --help`.',
+    'Safety-relevant flags the wrapper checks in AGY\'s help, and the flags in that help which the wrapper refuses from callers because they bypass approvals, sandboxing or policy. `acp ...` entries come from `agy acp --help`.',
     '',
     '| CLI (help command) | Present | Missing | Refused flags listed |',
     '| --- | --- | --- | --- |',
-    ...providers.map((adapter) => capabilityRow(adapter, baseline.clis[adapter.id])),
+    capabilityRow(entry),
     '',
     '## Known issues',
     '',
-    ...providers.flatMap((adapter) => issuesSection(adapter)),
+    ...issuesLines(),
   ];
   return `${lines.join('\n').replace(/\n+$/, '')}\n`;
 }

@@ -53,7 +53,7 @@ const FANOUT_FLAGS = {
 
 /**
  * @typedef {import('./git-ops.mjs').RepoGuard} RepoGuard
- * @typedef {{id: string, prompt: string|null, promptFile: string|null, files: string[], verify: string[], provider: string|null, model: string|null, effort: string|null, retries: number|null}} FanoutTask
+ * @typedef {{id: string, prompt: string|null, promptFile: string|null, files: string[], verify: string[], model: string|null, effort: string|null, retries: number|null}} FanoutTask
  */
 
 /**
@@ -108,6 +108,7 @@ export function loadFanoutTasks(file) {
     const prompt = optString(t.prompt, `task ${id}: prompt`);
     const promptFile = optString(t.prompt_file, `task ${id}: prompt_file`);
     if ((prompt === null) === (promptFile === null)) fail(`task ${id}: give exactly one of prompt and prompt_file`);
+    if (t.provider !== undefined) fail(`task ${id}: "provider" is not supported: this plugin delegates only to AGY. Hint: Remove the field.`);
     const verify = stringList(t.verify, `task ${id}: verify`);
     for (const v of verify) parseVerifyCommand(v);
     if (t.retries !== undefined && t.retries !== null && (!Number.isInteger(t.retries) || t.retries < 0 || t.retries > 5)) {
@@ -121,7 +122,6 @@ export function loadFanoutTasks(file) {
         : null,
       files: stringList(t.files, `task ${id}: files`),
       verify,
-      provider: optString(t.provider, `task ${id}: provider`),
       model: optString(t.model, `task ${id}: model`),
       effort: optString(t.effort, `task ${id}: effort`),
       retries: Number.isInteger(t.retries) ? t.retries : null,
@@ -243,7 +243,6 @@ export async function runFanout(opts, passthrough, { env = process.env } = {}) {
       '--retries', String(task.retries ?? opts.retries ?? 1),
       ...(opts.route ? ['--route', opts.route] : []),
       ...(opts.contextMcp ? ['--context-mcp'] : []),
-      ...(task.provider ? ['--provider', task.provider] : []),
       ...(task.model ? ['--model', task.model] : []),
       ...(task.effort ? ['--effort', task.effort] : []),
       ...budget.taskArgs(share),

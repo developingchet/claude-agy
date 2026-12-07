@@ -21,7 +21,7 @@ import {
 } from '../scripts/lib/containment/index.mjs';
 import { QUARANTINE_MARKER, quarantineCreatedConfig } from '../scripts/lib/containment/quarantine.mjs';
 import { probeBwrap, resolveBwrapBinary } from '../scripts/lib/containment/resolve.mjs';
-import { cliStateLayout, otherCliStatePaths } from '../scripts/lib/containment/state-dirs.mjs';
+import { CREDENTIAL_PATHS, cliStateLayout, otherCliStatePaths } from '../scripts/lib/containment/state-dirs.mjs';
 import { snapshotGitWorkspace } from '../scripts/lib/git-snapshot.mjs';
 import { verifyContainment } from '../scripts/lib/orchestrate/task.mjs';
 import { runVerifyCommand } from '../scripts/lib/orchestrate/verify.mjs';
@@ -82,8 +82,8 @@ function isUsageError(err) {
 const okProbe = () => ({ ok: true, version: '0.11.1', reason: null });
 const LINUX = { platform: 'linux', wsl: { isWsl: false, wslVersion: null }, resolveBinary: () => '/usr/bin/bwrap', probe: okProbe };
 
-function prepare(provider, env = {}, fsProbe = fakeFs([], {}, ['/home/dev', '/tmp', '/run', '/home']), extra = {}) {
-  return prepareContainment({ mode: 'bwrap', provider, env, homeDir: '/home/dev', realHome: '/home/dev', fsProbe, ...LINUX, ...extra });
+function prepare(profile, env = {}, fsProbe = fakeFs([], {}, ['/home/dev', '/tmp', '/run', '/home']), extra = {}) {
+  return prepareContainment({ mode: 'bwrap', profile, env, homeDir: '/home/dev', realHome: '/home/dev', fsProbe, ...LINUX, ...extra });
 }
 
 function withTempDirSync(fn) {
@@ -147,10 +147,10 @@ test('containInvocation starts a symlinked binary by its real path and mounts on
 });
 
 test('containInvocation mounts a program outside the home directory by its directory, and one in /tmp as a file', () => {
-  const fsProbe = fakeFs(['/opt/agy/bin/agy', '/tmp/tool.mjs', '/usr/lib/node_modules/codex/bin/codex.js']);
+  const fsProbe = fakeFs(['/opt/agy/bin/agy', '/tmp/tool.mjs', '/usr/lib/node_modules/some-cli/bin/cli.js']);
   const res = containInvocation(PLAN, {
     command: '/opt/agy/bin/agy', prefixArgs: [], args: [], cwd: '/home/dev/w', writableDirs: ['/home/dev/w'],
-    runtimePaths: ['/tmp/tool.mjs', '/usr/lib/node_modules/codex/bin/codex.js', '--workspace', 'relative/file'],
+    runtimePaths: ['/tmp/tool.mjs', '/usr/lib/node_modules/some-cli/bin/cli.js', '--workspace', 'relative/file'],
   }, fsProbe);
   const joined = res.args.join(' ');
   assert.ok(joined.includes('--ro-bind /opt/agy/bin /opt/agy/bin'));
@@ -175,7 +175,7 @@ test('buildBwrapArgs drops duplicate mounts', () => {
 // ---------------------------------------------------------------------------
 
 test('prepareContainment refuses Windows, macOS and WSL1 with exit 17', () => {
-  const base = { mode: 'bwrap', provider: 'agy', env: {}, homeDir: '/home/dev', realHome: '/home/dev', resolveBinary: () => '/usr/bin/bwrap', probe: okProbe };
+  const base = { mode: 'bwrap', profile: 'agy', env: {}, homeDir: '/home/dev', realHome: '/home/dev', resolveBinary: () => '/usr/bin/bwrap', probe: okProbe };
   assert.throws(() => prepareContainment({ ...base, platform: 'win32', homeDir: 'C:\\Users\\dev' }), isContainmentRefusal);
   assert.throws(() => prepareContainment({ ...base, platform: 'darwin' }), isContainmentRefusal);
   assert.throws(
@@ -198,53 +198,60 @@ test('prepareContainment refuses a host without bwrap or without user namespaces
 });
 
 test('prepareContainment returns no plan for off, rejects docker, and fixes the layout for bwrap', () => {
-  assert.equal(prepareContainment({ mode: 'off', provider: 'agy', env: {}, homeDir: '/home/dev', platform: 'win32' }), null);
+  assert.equal(prepareContainment({ mode: 'off', profile: 'agy', env: {}, homeDir: '/home/dev', platform: 'win32' }), null);
   assert.throws(
-    () => prepareContainment({ mode: 'docker', provider: 'agy', env: {}, homeDir: '/home/dev', platform: 'linux' }),
+    () => prepareContainment({ mode: 'docker', profile: 'agy', env: {}, homeDir: '/home/dev', platform: 'linux' }),
     (err) => isUsageError(err) && /Docker containment is not supported/.test(err.message),
   );
-  const plan = prepare('codex', { CODEX_HOME: '/home/dev/codex-state' }, {
+  const plan = prepare('agy', {}, {
     realpath: (p) => (p === '/etc/resolv.conf' ? '/mnt/wsl/resolv.conf' : p),
     isFile: (p) => p === '/mnt/wsl/resolv.conf' || p === '/etc/hosts',
-    isDirectory: (p) => ['/tmp', '/run', '/mnt', '/home', '/home/dev', '/home/dev/codex-state'].includes(p),
-    exists: (p) => ['/home/dev', '/home/dev/codex-state', '/home/dev/codex-state/config.toml', '/etc/resolv.conf', '/mnt/wsl/resolv.conf'].includes(p),
+    isDirectory: (p) => ['/tmp', '/run', '/mnt', '/home', '/home/dev', '/home/dev/.gemini'].includes(p),
+    exists: (p) => ['/home/dev', '/home/dev/.gemini', '/home/dev/.gemini/settings.json', '/etc/resolv.conf', '/mnt/wsl/resolv.conf'].includes(p),
     isLink: (p) => p === '/etc/resolv.conf',
   }, { wsl: { isWsl: true, wslVersion: 2 } });
   assert.ok(plan);
   assert.deepEqual([...plan.hiddenRoots], ['/tmp', '/run', '/mnt', '/home', '/home/dev']);
   assert.deepEqual([...plan.systemFiles], ['/mnt/wsl/resolv.conf']);
-  assert.deepEqual(plan.stateMounts.map((m) => m.dest), ['/home/dev/codex-state']);
-  assert.deepEqual(plan.protectedMounts.map((m) => m.dest), ['/home/dev/codex-state/config.toml']);
-  assert.ok(plan.protectedEmptyDirs.includes('/home/dev/codex-state/prompts'));
-  assert.ok(plan.watchedFiles.includes('/home/dev/codex-state/hooks.json'));
-  assert.deepEqual([...plan.envKeys], ['CODEX_HOME']);
+  assert.deepEqual(plan.stateMounts.map((m) => m.dest), ['/home/dev/.gemini']);
+  assert.deepEqual(plan.protectedMounts.map((m) => m.dest), ['/home/dev/.gemini/settings.json']);
+  assert.ok(plan.protectedEmptyDirs.includes('/home/dev/.gemini/commands'));
+  assert.ok(plan.watchedFiles.includes('/home/dev/.gemini/antigravity-cli/settings.json'));
+  assert.deepEqual([...plan.envKeys], []);
   assert.deepEqual(containmentProvenance(plan), {
-    mode: 'bwrap', binary: '/usr/bin/bwrap', version: '0.11.1', network: 'shared', state_dirs: ['/home/dev/codex-state'],
+    mode: 'bwrap', binary: '/usr/bin/bwrap', version: '0.11.1', network: 'shared', state_dirs: ['/home/dev/.gemini'],
   });
   assert.deepEqual(containmentProvenance(null), { mode: 'off' });
 });
 
-// C1: state directories come from the caller's environment.
-test('a state directory must be a strict subdirectory of the real home and no credential location', () => {
-  const homeFs = fakeFs([], { '/home/dev/link-out': '/srv/shared/codex' }, ['/home/dev', '/home/dev/link-out']);
-  for (const [provider, env, pattern] of [
-    ['codex', { CODEX_HOME: '/' }, /not below the home directory/],
-    ['codex', { CODEX_HOME: '/home/dev' }, /not below the home directory/],
-    ['codex', { CODEX_HOME: '/home/dev/.ssh' }, /credential location \/home\/dev\/\.ssh/],
-    ['copilot', { COPILOT_HOME: '/home/dev/.aws/copilot' }, /credential location/],
-    ['codex', { CODEX_HOME: '/home/dev/.config' }, /credential location \/home\/dev\/\.config\/gh/],
-    ['codex', { CODEX_HOME: '/home/dev/.gemini' }, /credential location \/home\/dev\/\.gemini/],
-    ['codex', { CODEX_HOME: '/home/dev/link-out' }, /outside the home directory/],
-    ['opencode', { XDG_CONFIG_HOME: '/home/dev/.ssh' }, /credential location/],
-    ['opencode', { XDG_DATA_HOME: '/run/user/1000' }, /not below the home directory/],
+// C1: the state directory is AGY's ~/.gemini; a link there cannot carry the mount elsewhere.
+test('a state directory must resolve strictly inside the real home and to no credential location', () => {
+  for (const [target, pattern] of [
+    ['/srv/shared/gemini', /resolves to \/srv\/shared\/gemini, outside the home directory/],
+    ['/home/dev', /resolves to \/home\/dev, outside the home directory/],
+    ['/home/dev/.ssh/gemini', /overlaps the credential location \/home\/dev\/\.ssh/],
+    ['/home/dev/.config', /overlaps the credential location \/home\/dev\/\.config\/gh/],
+    ['/home/dev/.codex', /overlaps the credential location \/home\/dev\/\.codex/],
   ]) {
-    assert.throws(() => prepare(provider, env, homeFs), (err) => isContainmentRefusal(err) && pattern.test(err.message), `${provider} ${JSON.stringify(env)}`);
+    const homeFs = fakeFs([], { '/home/dev/.gemini': target }, ['/home/dev', '/home/dev/.gemini']);
+    assert.throws(() => prepare('agy', {}, homeFs), (err) => isContainmentRefusal(err) && pattern.test(err.message), target);
   }
   // HOME pointing somewhere other than the account's home cannot carry state in.
+  const homeFs = fakeFs([], {}, ['/home/dev']);
   assert.throws(
-    () => prepareContainment({ mode: 'bwrap', provider: 'agy', env: {}, homeDir: '/tmp/fakehome', realHome: '/home/dev', fsProbe: homeFs, ...LINUX }),
+    () => prepareContainment({ mode: 'bwrap', profile: 'agy', env: {}, homeDir: '/tmp/fakehome', realHome: '/home/dev', fsProbe: homeFs, ...LINUX }),
     (err) => isContainmentRefusal(err) && /outside the home directory/.test(err.message),
   );
+});
+
+test('verify commands mount no CLI state and treat AGY\'s state directory as a credential', () => {
+  const plan = prepare('verify');
+  assert.deepEqual(plan.stateMounts, []);
+  assert.ok(plan.credentialPaths.includes('/home/dev/.gemini'));
+  assert.equal(prepare('agy').credentialPaths.includes('/home/dev/.gemini'), false);
+  for (const rel of ['.codex', '.copilot', '.local/share/opencode']) {
+    assert.ok(plan.credentialPaths.includes(`/home/dev/${rel}`), rel);
+  }
 });
 
 test('protected configuration reached through a link in the writable state directory is refused with a remedy, wherever the link points', () => {
@@ -271,7 +278,7 @@ test('protected configuration reached through a link in the writable state direc
 // C9: the home directory is hidden under every name and the account's home decides.
 test('the home directory is hidden by its real path and the account home as well as by HOME', () => {
   const fsProbe = fakeFs([], { '/home/dev': '/data/users/dev' }, ['/home', '/home/dev', '/data/users/dev']);
-  const plan = prepareContainment({ mode: 'bwrap', provider: 'agy', env: {}, homeDir: '/home/dev', realHome: '/home/dev', fsProbe, ...LINUX });
+  const plan = prepareContainment({ mode: 'bwrap', profile: 'agy', env: {}, homeDir: '/home/dev', realHome: '/home/dev', fsProbe, ...LINUX });
   assert.ok(plan.hiddenRoots.includes('/home/dev'));
   assert.ok(plan.hiddenRoots.includes('/data/users/dev'));
   assert.equal(plan.realHome, '/data/users/dev');
@@ -436,15 +443,15 @@ test('a hooks directory inside the workspace is read-only, and one that does not
 });
 
 test('a CLI started through a link at the top of its writable state directory is refused with its real path as the remedy', () => {
-  const plan = { ...PLAN, stateMounts: [{ source: '/home/dev/.codex', dest: '/home/dev/.codex' }], protectedMounts: [], protectedEmptyDirs: [] };
-  const real = '/home/dev/.codex/packages/standalone/releases/1/bin/codex';
+  const plan = { ...PLAN, stateMounts: [{ source: '/home/dev/.gemini', dest: '/home/dev/.gemini' }], protectedMounts: [], protectedEmptyDirs: [] };
+  const real = '/home/dev/.gemini/packages/agy/releases/1/bin/agy';
   const fsProbe = fakeFs([real], {
-    '/home/dev/.codex/bin': '/home/dev/.codex/packages/standalone/current/bin',
-    '/home/dev/.codex/bin/codex': real,
-  }, ['/home/dev/.codex/packages']);
+    '/home/dev/.gemini/bin': '/home/dev/.gemini/packages/agy/current/bin',
+    '/home/dev/.gemini/bin/agy': real,
+  }, ['/home/dev/.gemini/packages']);
   assert.throws(
-    () => containInvocation(plan, { command: '/home/dev/.codex/bin/codex', prefixArgs: [], args: [], cwd: '/home/dev/w', writableDirs: ['/home/dev/w'] }, fsProbe),
-    (err) => isContainmentRefusal(err) && err.message.includes('started through the link /home/dev/.codex/bin')
+    () => containInvocation(plan, { command: '/home/dev/.gemini/bin/agy', prefixArgs: [], args: [], cwd: '/home/dev/w', writableDirs: ['/home/dev/w'] }, fsProbe),
+    (err) => isContainmentRefusal(err) && err.message.includes('started through the link /home/dev/.gemini/bin')
       && err.message.includes(`Start the CLI by its real path ${real}`),
   );
   assert.doesNotThrow(() => containInvocation(plan, { command: real, prefixArgs: [], args: [], cwd: '/home/dev/w', writableDirs: ['/home/dev/w'] }, fsProbe));
@@ -490,45 +497,45 @@ test('git controls that git reports by the real path of a linked workspace are p
 test('a CLI installed inside its read-write state directory has that installation mounted read-only over it', () => {
   const plan = {
     ...PLAN,
-    stateMounts: [{ source: '/home/dev/.codex', dest: '/home/dev/.codex' }],
+    stateMounts: [{ source: '/home/dev/.gemini', dest: '/home/dev/.gemini' }],
     protectedMounts: [],
     protectedEmptyDirs: [],
   };
-  const real = '/home/dev/.codex/packages/standalone/releases/0.174.0/bin/codex';
-  const fsProbe = fakeFs([real], { '/home/dev/.codex/packages/standalone/current/bin/codex': real }, ['/home/dev/.codex/packages']);
+  const real = '/home/dev/.gemini/packages/agy/releases/1.5.25/bin/agy';
+  const fsProbe = fakeFs([real], { '/home/dev/.gemini/packages/agy/current/bin/agy': real }, ['/home/dev/.gemini/packages']);
   const res = containInvocation(plan, {
-    command: '/home/dev/.codex/packages/standalone/current/bin/codex', prefixArgs: [], args: ['exec'], cwd: '/home/dev/w', writableDirs: ['/home/dev/w'],
+    command: '/home/dev/.gemini/packages/agy/current/bin/agy', prefixArgs: [], args: [], cwd: '/home/dev/w', writableDirs: ['/home/dev/w'],
   }, fsProbe);
   const joined = res.args.join(' ');
-  const stateBind = joined.indexOf('--bind-try /home/dev/.codex /home/dev/.codex');
-  const install = joined.indexOf('--ro-bind /home/dev/.codex/packages /home/dev/.codex/packages');
+  const stateBind = joined.indexOf('--bind-try /home/dev/.gemini /home/dev/.gemini');
+  const install = joined.indexOf('--ro-bind /home/dev/.gemini/packages /home/dev/.gemini/packages');
   assert.ok(stateBind !== -1 && install > stateBind, joined);
   assert.ok(install > joined.indexOf('--bind /home/dev/w /home/dev/w'), 'the installation is an overlay after the writable directories');
 
-  const protectedPlan = { ...plan, protectedMounts: [{ source: '/home/dev/.codex/packages', dest: '/home/dev/.codex/packages' }] };
+  const protectedPlan = { ...plan, protectedMounts: [{ source: '/home/dev/.gemini/packages', dest: '/home/dev/.gemini/packages' }] };
   const again = containInvocation(protectedPlan, {
     command: real, prefixArgs: [], args: [], cwd: '/home/dev/w', writableDirs: ['/home/dev/w'],
   }, fsProbe).args.join(' ');
-  assert.equal(again.split('/home/dev/.codex/packages /home/dev/.codex/packages').length - 1, 1, 'a protected directory is not mounted twice');
+  assert.equal(again.split('/home/dev/.gemini/packages /home/dev/.gemini/packages').length - 1, 1, 'a protected directory is not mounted twice');
 
   const outside = containInvocation(plan, {
     command: '/home/dev/.nvm/versions/node/v24.0.0/bin/node', prefixArgs: [], args: [], cwd: '/home/dev/w', writableDirs: ['/home/dev/w'],
   }, fakeFs(['/home/dev/.nvm/versions/node/v24.0.0/bin/node'])).args.join(' ');
   assert.ok(outside.includes('--ro-bind /home/dev/.nvm/versions/node/v24.0.0/bin/node /home/dev/.nvm/versions/node/v24.0.0/bin/node'), 'a Node.js under the hidden home is mounted read-only as a file');
-  assert.ok(!outside.includes('/home/dev/.codex/packages'));
+  assert.ok(!outside.includes('/home/dev/.gemini/packages'));
 });
 
 // C7: the sandbox gets an allowlisted environment.
-test('containedEnv drops tokens and keeps the allowlist, the CLI\'s variables and the adapter\'s', () => {
+test('containedEnv drops tokens and keeps the allowlist and the variables the caller names', () => {
   const env = {
     PATH: '/usr/bin', HOME: '/home/dev', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', HTTPS_PROXY: 'http://proxy:3128', TERM: 'xterm',
     GITHUB_TOKEN: 'ghp_x', GH_TOKEN: 'x', AWS_SECRET_ACCESS_KEY: 'x', AWS_PROFILE: 'p', NPM_TOKEN: 'x', SSH_AUTH_SOCK: '/tmp/ssh',
-    NODE_OPTIONS: '--require /tmp/x.js', TMPDIR: '/home/dev/tmp', CODEX_HOME: '/home/dev/.codex', GEMINI_CLI_SYSTEM_SETTINGS_PATH: '/tmp/s.json',
+    NODE_OPTIONS: '--require /tmp/x.js', TMPDIR: '/home/dev/tmp', CLI_STATE_HOME: '/home/dev/.cli', CLI_SETTINGS_PATH: '/tmp/s.json',
     FAKE_AGY_RESPONSE: 'x', AGY_TEST_PLATFORM: 'linux',
   };
-  assert.deepEqual(containedEnv(env, ['CODEX_HOME', 'GEMINI_CLI_SYSTEM_SETTINGS_PATH']), {
+  assert.deepEqual(containedEnv(env, ['CLI_STATE_HOME', 'CLI_SETTINGS_PATH']), {
     PATH: '/usr/bin', HOME: '/home/dev', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', HTTPS_PROXY: 'http://proxy:3128', TERM: 'xterm',
-    CODEX_HOME: '/home/dev/.codex', GEMINI_CLI_SYSTEM_SETTINGS_PATH: '/tmp/s.json', TMPDIR: '/tmp',
+    CLI_STATE_HOME: '/home/dev/.cli', CLI_SETTINGS_PATH: '/tmp/s.json', TMPDIR: '/tmp',
   });
   const testing = containedEnv({ ...env, CLAUDE_AGY_TEST_ISOLATED: '1' }, []);
   assert.equal(testing.FAKE_AGY_RESPONSE, 'x');
@@ -583,20 +590,17 @@ test('probeBwrap reads the version and reports a namespace failure', () => {
   assert.equal(calls[1].at(-1), '/usr/bin/true');
 });
 
-test('cliStateLayout names each CLI\'s own state, configuration and variables', () => {
+test('cliStateLayout names AGY\'s state directory and nothing for other profiles', () => {
   const home = '/home/dev';
-  const agy = cliStateLayout('agy', { homeDir: home, env: {} });
+  const agy = cliStateLayout('agy', { homeDir: home });
   assert.deepEqual(agy.stateDirs, ['/home/dev/.gemini']);
+  assert.deepEqual(agy.configDirs, []);
+  assert.deepEqual(agy.envKeys, []);
   assert.ok(agy.protected.some((p) => p.path === '/home/dev/.gemini/antigravity-cli/settings.json' && p.kind === 'file'));
   assert.ok(agy.protected.some((p) => p.path === '/home/dev/.gemini/config' && p.kind === 'dir'));
-  assert.deepEqual(cliStateLayout('codex', { homeDir: home, env: {} }).stateDirs, ['/home/dev/.codex']);
-  assert.deepEqual(cliStateLayout('copilot', { homeDir: home, env: { COPILOT_HOME: '/srv/copilot' } }).stateDirs, ['/srv/copilot']);
-  assert.deepEqual(cliStateLayout('copilot', { homeDir: home, env: { COPILOT_HOME: 'relative' } }).stateDirs, ['/home/dev/.copilot']);
-  const oc = cliStateLayout('opencode', { homeDir: home, env: { XDG_DATA_HOME: '/data' } });
-  assert.deepEqual(oc.stateDirs, ['/data/opencode', '/home/dev/.local/state/opencode', '/home/dev/.cache/opencode']);
-  assert.deepEqual(oc.configDirs, ['/home/dev/.config/opencode']);
-  assert.ok(oc.protected.some((p) => p.path === '/home/dev/.cache/opencode/node_modules'));
-  assert.deepEqual(cliStateLayout('unknown', { homeDir: home, env: {} }), { stateDirs: [], configDirs: [], protected: [], envKeys: [] });
+  for (const profile of ['verify', 'unknown']) {
+    assert.deepEqual(cliStateLayout(profile, { homeDir: home }), { stateDirs: [], configDirs: [], protected: [], envKeys: [] }, profile);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -852,18 +856,6 @@ test('run with configured containment refuses on a Linux host without bwrap', as
   });
 });
 
-test('provider runs refuse containment the host cannot provide', async () => {
-  await withTempDir(async (dir) => {
-    const promptPath = writePromptFile(dir, 'Reply with exactly: OK');
-    const res = await runWrapperAsync(
-      ['run', '--provider', 'codex', '--read-only', '--contain', 'bwrap', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff'],
-      { env: { CODEX_BIN: path.join(path.dirname(FAKE_AGY), 'fakes', 'fake-codex.mjs'), AGY_TEST_PLATFORM: 'win32', CLAUDE_AGY_CACHE_DIR: path.join(dir, 'cache') } },
-    );
-    assert.equal(res.code, EXIT.AUTO_UNAVAILABLE, res.stdout + res.stderr);
-    assert.equal(res.json.status, 'CONTAINMENT_UNAVAILABLE');
-  });
-});
-
 test('an uncontained run records containment off in its provenance', async () => {
   await withTempDir(async (dir) => {
     const promptPath = writePromptFile(dir, 'Reply with OK');
@@ -954,8 +946,11 @@ const out = {};
 for (const target of targets) {
   try {
     if (target === process.execPath) {
-      // The running binary answers ETXTBSY before EROFS, so its mount is read instead.
-      const mount = fs.readFileSync('/proc/self/mountinfo', 'utf8').split('\\n').map((l) => l.split(' ')).filter((f) => f[4] === target).pop();
+      // The running binary answers ETXTBSY before EROFS, so the innermost
+      // mount that covers it (the file itself or a directory above) is read instead.
+      const covers = (f) => f.length > 5 && (f[4] === target || target.startsWith(f[4] === '/' ? '/' : f[4] + '/'));
+      const mount = fs.readFileSync('/proc/self/mountinfo', 'utf8').split('\\n').map((l) => l.split(' ')).filter(covers)
+        .reduce((best, f) => (!best || f[4].length >= best[4].length ? f : best), null);
       out[target] = mount && mount[5].split(',').includes('ro') ? 'read-only mount' : 'writable';
       continue;
     } else { fs.mkdirSync(target.slice(0, target.lastIndexOf('/')), { recursive: true }); fs.writeFileSync(target, 'planted'); }
@@ -968,7 +963,9 @@ fs.writeFileSync(result, JSON.stringify(out));
 `;
 
 test('under bubblewrap, missing hooks directories, the CLI installation and its Node.js stay read-only, and created configuration is moved aside', { skip: liveBwrap() ? false : 'bubblewrap with user namespaces is not available' }, () => {
-  const state = fs.mkdtempSync(path.join(os.homedir(), '.claude-agy-contain-'));
+  const home = fs.mkdtempSync(path.join(os.homedir(), '.claude-agy-contain-'));
+  const state = path.join(home, '.gemini');
+  fs.mkdirSync(state);
   const dir = makeTempDir();
   try {
     const ws = path.join(dir, 'ws');
@@ -980,8 +977,8 @@ test('under bubblewrap, missing hooks directories, the CLI installation and its 
     fs.mkdirSync(path.dirname(program));
     fs.writeFileSync(program, WRITE_PROBE);
 
-    const plan = prepareContainment({ mode: 'bwrap', provider: 'codex', env: { CODEX_HOME: state }, homeDir: os.homedir(), platform: 'linux' });
-    assert.ok(plan.watchedFiles.includes(path.join(state, 'config.toml')));
+    const plan = prepareContainment({ mode: 'bwrap', profile: 'agy', env: {}, homeDir: home, realHome: home, platform: 'linux' });
+    assert.ok(plan.watchedFiles.includes(path.join(state, 'settings.json')));
     const { guard } = captureRunRepoGuard(ws);
     const wrap = createSpawnWrapper(plan, [ws], { gitProtectPaths: gitProtectPaths(guard), gitHookDirs: gitHookDirs(guard) });
     const targets = {
@@ -990,7 +987,7 @@ test('under bubblewrap, missing hooks directories, the CLI installation and its 
       install: program,
       installSibling: path.join(state, 'tools', 'lib.mjs'),
       node: process.execPath,
-      config: path.join(state, 'config.toml'),
+      config: path.join(state, 'settings.json'),
       session: path.join(state, 'sessions', 'one.jsonl'),
       workspace: path.join(ws, 'inside.txt'),
     };
@@ -1019,7 +1016,7 @@ test('under bubblewrap, missing hooks directories, the CLI installation and its 
     assert.equal(fs.statSync(quarantine.quarantined[0].moved_to).mode & 0o777, 0o600);
     assert.equal(fs.readFileSync(targets.session, 'utf8'), 'planted', 'the rest of the state directory stays writable');
   } finally {
-    fs.rmSync(state, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
     removeTempDir(dir);
   }
 });
@@ -1038,7 +1035,7 @@ test('under bubblewrap, a workspace opened through a link keeps its git controls
     const program = path.join(dir, 'bin', 'probe.mjs');
     fs.writeFileSync(program, WRITE_PROBE);
 
-    const plan = prepareContainment({ mode: 'bwrap', provider: 'verify', env: {}, homeDir: os.homedir(), platform: 'linux' });
+    const plan = prepareContainment({ mode: 'bwrap', profile: 'verify', env: {}, homeDir: os.homedir(), platform: 'linux' });
     const { guard } = captureRunRepoGuard(ws);
     assert.equal(guard.root, real, 'git reports the work tree by its real path');
     const wrap = createSpawnWrapper(plan, [ws], { gitProtectPaths: gitProtectPaths(guard), gitHookDirs: gitHookDirs(guard) });
@@ -1082,12 +1079,12 @@ test('the sandbox unshares every namespace but the network, dies with its parent
 
 test('buildBwrapArgs mounts configuration read-only before and again after the writable directories', () => {
   const args = buildBwrapArgs({
-    hiddenRoots: [], systemFiles: [], stateMounts: [], configMounts: [{ source: '/home/dev/.config/oc', dest: '/home/dev/.config/opencode' }],
+    hiddenRoots: [], systemFiles: [], stateMounts: [], configMounts: [{ source: '/home/dev/.config/cli-real', dest: '/home/dev/.config/cli' }],
     runtimePaths: [], readOnlyPaths: [], writableDirs: ['/home/dev'], protectedMounts: [], protectedEmptyDirs: [], gitProtectPaths: [], cwd: '/home/dev',
-  }, ['/usr/bin/opencode']);
-  const config = ['--ro-bind-try', '/home/dev/.config/oc', '/home/dev/.config/opencode'];
+  }, ['/usr/bin/cli']);
+  const config = ['--ro-bind-try', '/home/dev/.config/cli-real', '/home/dev/.config/cli'];
   assert.deepEqual(args.slice(BWRAP_NAMESPACE_FLAGS.length + 7), [
-    ...config, '--bind', '/home/dev', '/home/dev', ...config, '--chdir', '/home/dev', '--', '/usr/bin/opencode',
+    ...config, '--bind', '/home/dev', '/home/dev', ...config, '--chdir', '/home/dev', '--', '/usr/bin/cli',
   ]);
 });
 
@@ -1134,7 +1131,7 @@ test('every existing hidden root is hidden and system files are mounted back whe
 
 test('prepareContainment names an unknown mode and a home directory that resolves to the root', () => {
   assert.throws(
-    () => prepareContainment({ mode: 'chroot', provider: 'agy', env: {}, homeDir: '/home/dev', platform: 'linux' }),
+    () => prepareContainment({ mode: 'chroot', profile: 'agy', env: {}, homeDir: '/home/dev', platform: 'linux' }),
     (err) => isUsageError(err) && err.status === 'USAGE_ERROR' && /Invalid containment "chroot"/.test(err.message),
   );
   assert.throws(
@@ -1192,24 +1189,20 @@ test('probeBwrap reports the first line of a failed version check, from stdout w
   assert.equal(long.reason, `bwrap --version failed: ${'x'.repeat(300)}`);
 });
 
-test('cliStateLayout protects each CLI\'s configuration files and directories', () => {
-  const home = '/home/dev';
-  const paths = (id) => cliStateLayout(id, { homeDir: home, env: {} }).protected.map((p) => `${p.kind}:${p.path}`);
-  assert.deepEqual(paths('codex'), [
-    'file:/home/dev/.codex/config.toml', 'file:/home/dev/.codex/AGENTS.md', 'file:/home/dev/.codex/AGENTS.override.md', 'file:/home/dev/.codex/hooks.json',
-    'dir:/home/dev/.codex/rules', 'dir:/home/dev/.codex/prompts', 'dir:/home/dev/.codex/skills', 'dir:/home/dev/.codex/agents', 'dir:/home/dev/.codex/plugins',
-    'dir:/home/dev/.codex/packages',
+test('cliStateLayout protects AGY\'s configuration files and directories', () => {
+  const paths = cliStateLayout('agy', { homeDir: '/home/dev' }).protected.map((p) => `${p.kind}:${p.path}`);
+  assert.deepEqual(paths, [
+    'file:/home/dev/.gemini/settings.json', 'file:/home/dev/.gemini/trustedFolders.json', 'file:/home/dev/.gemini/GEMINI.md',
+    'file:/home/dev/.gemini/AGENTS.md', 'file:/home/dev/.gemini/.env', 'file:/home/dev/.gemini/antigravity-cli/settings.json',
+    'file:/home/dev/.gemini/antigravity-cli/mcp_config.json',
+    'dir:/home/dev/.gemini/config', 'dir:/home/dev/.gemini/commands', 'dir:/home/dev/.gemini/extensions', 'dir:/home/dev/.gemini/policies',
+    'dir:/home/dev/.gemini/skills', 'dir:/home/dev/.gemini/agents', 'dir:/home/dev/.gemini/hooks',
   ]);
-  assert.deepEqual(paths('copilot'), [
-    'file:/home/dev/.copilot/config.json', 'file:/home/dev/.copilot/mcp-config.json', 'file:/home/dev/.copilot/copilot-instructions.md',
-    'dir:/home/dev/.copilot/agents', 'dir:/home/dev/.copilot/skills', 'dir:/home/dev/.copilot/hooks', 'dir:/home/dev/.copilot/extensions',
-    'dir:/home/dev/.copilot/installed-plugins', 'dir:/home/dev/.copilot/pkg',
-  ]);
-  assert.deepEqual(cliStateLayout('copilot', { homeDir: home, env: {} }).envKeys, ['COPILOT_HOME', 'GH_HOST']);
-  assert.deepEqual(cliStateLayout('opencode', { homeDir: home, env: {} }).stateDirs, [
-    '/home/dev/.local/share/opencode', '/home/dev/.local/state/opencode', '/home/dev/.cache/opencode',
-  ]);
-  assert.deepEqual(otherCliStatePaths('agy', home), ['.codex', '.copilot', '.local/share/opencode', '.local/state/opencode', '.cache/opencode']);
+  assert.deepEqual(otherCliStatePaths('agy'), []);
+  assert.deepEqual(otherCliStatePaths('verify'), ['.gemini']);
+  for (const rel of ['.codex', '.copilot', '.local/share/opencode', '.local/state/opencode', '.cache/opencode']) {
+    assert.ok(CREDENTIAL_PATHS.includes(rel), `other coding-agent CLIs' sign-in stays a credential location: ${rel}`);
+  }
 });
 
 test('under bubblewrap, contained verify commands cannot change the git configuration or add hooks', { skip: liveBwrap() ? false : 'bubblewrap with user namespaces is not available' }, () => {

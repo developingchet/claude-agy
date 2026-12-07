@@ -1,7 +1,7 @@
 // Token accounting for per-run budgets. CLIs name their usage counters
 // differently (AGY stream-json reports input_tokens, output_tokens,
-// thinking_tokens and cache_read_tokens per agent step; ACP and the provider
-// CLIs use camelCase or nested forms), so every report is normalised first.
+// thinking_tokens and cache_read_tokens per agent step; ACP uses camelCase
+// or nested forms), so every report is normalised first.
 //
 // The budgeted figure is input + output + thinking tokens. Cache reads are
 // reported separately and are not counted: AGY's input_tokens already
@@ -143,14 +143,12 @@ export function estimateCostUsd(usage, rates) {
  */
 
 /**
- * Tracks the usage of one run against its limits. Three kinds of report are
+ * Tracks the usage of one run against its limits. Two kinds of report are
  * accepted:
  *   - observeStep(key, usage): one step's own usage (AGY stream-json); a
  *     repeated report for the same step replaces the earlier one;
- *   - observeDelta(usage): usage to add (provider CLIs that report each
- *     model request);
  *   - observeTotal(usage): a running total for the whole turn (ACP updates
- *     and final results); the larger of it and the sum of the others wins.
+ *     and final results); the larger of it and the sum of the steps wins.
  * Each returns the limit that is exceeded, or null.
  *
  * @param {{limits: BudgetLimits, rates?: PriceRates | null}} input
@@ -158,7 +156,6 @@ export function estimateCostUsd(usage, rates) {
 export function createBudgetMeter({ limits, rates = null }) {
   /** @type {Map<string, TokenUsage>} */
   const steps = new Map();
-  let deltas = zeroUsage();
   let total = zeroUsage();
   let live = false;
   /** @type {'tokens' | 'cost' | 'min_quota' | null} */
@@ -167,7 +164,7 @@ export function createBudgetMeter({ limits, rates = null }) {
   const listeners = [];
 
   const used = () => {
-    let sum = deltas;
+    let sum = zeroUsage();
     for (const u of steps.values()) sum = addUsage(sum, u);
     return maxUsage(sum, total);
   };
@@ -228,15 +225,6 @@ export function createBudgetMeter({ limits, rates = null }) {
         const u = normalizeUsage(raw);
         if (!u) return false;
         steps.set(String(key), u);
-        return true;
-      }, false);
-    },
-    /** @param {unknown} raw */
-    observeDelta(raw) {
-      return observe(() => {
-        const u = normalizeUsage(raw);
-        if (!u) return false;
-        deltas = addUsage(deltas, u);
         return true;
       }, false);
     },

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Capability canary: probes every installed CLI with version and help commands
+// Capability canary: probes the installed agy with version and help commands
 // only, compares the result with the committed baseline and reports drift as
 // JSON. --turns adds one live read-only AGY turn on the cheapest model, which
 // spends quota; nothing else here does. --print-schedule prints the command
@@ -14,18 +14,16 @@ import { runCanaryTurn } from './lib/compat/live-turn.mjs';
 import { buildScheduleCommand, parseScheduleTime } from './lib/compat/schedule.mjs';
 import { resolveCacheDirForIo, validateFilePath } from './lib/host-env.mjs';
 import { atomicWriteFile } from './lib/journal.mjs';
-import { PROVIDER_IDS } from './lib/providers/index.mjs';
 import { realPathSafe } from './lib/util.mjs';
 
 export const USAGE = `Usage: node scripts/canary.mjs [options]
 
-Probes agy, codex, gemini, copilot and opencode with --version and help
-commands only, and compares their capabilities with the committed baseline.
+Probes agy with --version and help commands only, and compares its
+capabilities with the committed baseline.
 
 Options:
-  --only <ids>         Comma-separated CLIs to probe (default: all)
   --baseline <file>    Baseline to compare with or update (default: scripts/lib/compat/baseline.json)
-  --update-baseline    Record the installed CLIs' capabilities as the new baseline
+  --update-baseline    Record the installed agy's capabilities as the new baseline
   --strict             Exit non-zero on any drift, not only on drift that breaks a requirement
   --turns              Also run one read-only AGY turn on gemini-4-hydrogen-low (spends quota)
   --output <file>      Also write the JSON report to this file
@@ -33,14 +31,13 @@ Options:
   --at <HH:MM>         Time of day for --print-schedule (default 09:00)
   --pretty, --compact  JSON formatting
 
-Exit codes: 0 no breaking drift; 1 usage error; 16 a CLI no longer meets a
+Exit codes: 0 no breaking drift; 1 usage error; 16 agy no longer meets a
 requirement the baseline met; 2 drift under --strict, or a failed --turns turn
 (its own exit code when the wrapper reported one).
 `;
 
 /**
  * @typedef {object} CanaryOptions
- * @property {string[] | null} only
  * @property {string} baseline
  * @property {boolean} updateBaseline
  * @property {boolean} strict
@@ -60,7 +57,7 @@ export function parseCanaryArgs(argv) {
   const { args, pretty } = stripFormatFlags(argv, Boolean(process.stdout.isTTY));
   /** @type {CanaryOptions} */
   const opts = {
-    only: null, baseline: BASELINE_FILE, updateBaseline: false, strict: false, turns: false,
+    baseline: BASELINE_FILE, updateBaseline: false, strict: false, turns: false,
     output: null, printSchedule: false, at: null, pretty, help: false,
   };
   /** @param {number} i @param {string} flag */
@@ -72,14 +69,6 @@ export function parseCanaryArgs(argv) {
   for (let i = 0; i < args.length; i += 1) {
     const tok = args[i];
     switch (tok) {
-      case '--only': {
-        const ids = value(i, tok).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
-        const unknown = ids.filter((id) => !PROVIDER_IDS.includes(id));
-        if (ids.length === 0 || unknown.length > 0) fail(`--only expects ids from ${PROVIDER_IDS.join(', ')}; got "${args[i + 1]}"`);
-        opts.only = [...new Set(ids)];
-        i += 1;
-        break;
-      }
       case '--baseline': opts.baseline = validateFilePath(value(i, tok), '--baseline'); i += 1; break;
       case '--output': opts.output = validateFilePath(value(i, tok), '--output'); i += 1; break;
       case '--at': opts.at = parseScheduleTime(value(i, tok)); i += 1; break;
@@ -127,7 +116,7 @@ function printSchedule(opts, env) {
 function updateBaseline(opts, env, now) {
   const loaded = loadBaseline(opts.baseline);
   if (!loaded.ok) fail(loaded.error);
-  const records = probeAllCapabilities({ env, only: opts.only });
+  const records = probeAllCapabilities({ env });
   const { baseline, updated, kept } = mergeBaseline(loaded.baseline, records, {
     recordedAt: now.toISOString().slice(0, 10),
     platform: process.platform,
@@ -154,7 +143,7 @@ function updateBaseline(opts, env, now) {
 function checkDrift(opts, env, now) {
   const loaded = loadBaseline(opts.baseline);
   if (!loaded.ok) fail(loaded.error);
-  const records = probeAllCapabilities({ env, only: opts.only });
+  const records = probeAllCapabilities({ env });
   const comparison = compareAll(loaded.baseline, records);
   const turn = opts.turns ? runCanaryTurn({ env }) : null;
   /** @type {number} */

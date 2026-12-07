@@ -51,26 +51,25 @@ function percent(n) {
 
 /**
  * The quota groups a run may draw on: the group of the model's family, or,
- * when no model is selected, every group of the provider's families, since
- * the CLI's default model is not known before the turn starts.
+ * when no model is selected, every group in the cost table, since the CLI's
+ * default model is not known before the turn starts.
  * @param {import('./pricing.mjs').RouterConfig} config
  * @param {import('./pricing.mjs').Family | null} family
  * @param {string | null} model
- * @param {string} providerId
  * @returns {{groups: string[], reason: string | null}}
  */
-function quotaGroupsForRun(config, family, model, providerId) {
+function quotaGroupsForRun(config, family, model) {
   if (model) {
     return family?.quota_group
       ? { groups: [family.quota_group], reason: null }
       : { groups: [], reason: `model "${model}" is not in the cost table, so its quota group is unknown` };
   }
   const groups = [...new Set(config.families
-    .filter((f) => (f.provider || config.default_provider) === providerId && typeof f.quota_group === 'string' && f.quota_group)
+    .filter((f) => typeof f.quota_group === 'string' && f.quota_group)
     .map((f) => f.quota_group))];
   return groups.length > 0
     ? { groups, reason: null }
-    : { groups, reason: `no model was selected and provider ${providerId} has no quota group in the cost table` };
+    : { groups, reason: 'no model was selected and the cost table has no quota group' };
 }
 
 /**
@@ -78,11 +77,11 @@ function quotaGroupsForRun(config, family, model, providerId) {
  * draw on. Unknown quota refuses the run: the minimum was configured or
  * passed to protect that quota, and an unchecked run could spend it.
  * @param {BudgetPlan} plan
- * @param {{config: import('./pricing.mjs').RouterConfig, family: import('./pricing.mjs').Family | null, model: string | null, providerId: string, maxAgeSeconds: number, env: NodeJS.ProcessEnv}} ctx
+ * @param {{config: import('./pricing.mjs').RouterConfig, family: import('./pricing.mjs').Family | null, model: string | null, maxAgeSeconds: number, env: NodeJS.ProcessEnv}} ctx
  */
-function checkMinQuota(plan, { config, family, model, providerId, maxAgeSeconds, env }) {
+function checkMinQuota(plan, { config, family, model, maxAgeSeconds, env }) {
   const minimum = /** @type {number} */ (plan.limits.min_quota_percent);
-  const { groups, reason: groupReason } = quotaGroupsForRun(config, family, model, providerId);
+  const { groups, reason: groupReason } = quotaGroupsForRun(config, family, model);
   const cache = groups.length > 0 ? readQuotaCache(env) : null;
   /** @type {string | null} */
   let reason = groupReason;
@@ -105,7 +104,7 @@ function checkMinQuota(plan, { config, family, model, providerId, maxAgeSeconds,
     .reduce((a, b) => (b.remaining < a.remaining ? b : a));
   plan.quota = { group: lowest.group, remaining_percent: lowest.remaining, source: 'cache', age_seconds: cache.ageSeconds, ...checked };
   if (lowest.remaining < minimum) {
-    const scope = groups.length > 1 ? ` No model was selected, so every quota group of provider ${providerId} was checked.` : '';
+    const scope = groups.length > 1 ? ` No model was selected, so every quota group in the cost table was checked.` : '';
     refuseForQuota(plan, `The ${lowest.group} quota has ${lowest.remaining}% left, below the --min-quota minimum of ${minimum}%. The run was not started.${scope} Hint: Wait for the quota window to reset, pick a model from another quota group, or lower --min-quota.`);
   }
 }
@@ -114,10 +113,10 @@ function checkMinQuota(plan, { config, family, model, providerId, maxAgeSeconds,
  * Builds the budget plan of a run, or null when no budget is set. Throws a
  * usage error when a cost budget has no price to estimate from, and a
  * BUDGET_EXCEEDED error when the cached quota is below the minimum.
- * @param {{opts: Record<string, any>, providerId: string, env?: NodeJS.ProcessEnv, warnings: string[]}} input
+ * @param {{opts: Record<string, any>, env?: NodeJS.ProcessEnv, warnings: string[]}} input
  * @returns {BudgetPlan | null}
  */
-export function resolveBudgetPlan({ opts, providerId, env = process.env, warnings }) {
+export function resolveBudgetPlan({ opts, env = process.env, warnings }) {
   /** @type {BudgetLimits} */
   const limits = {
     tokens: Number.isFinite(opts.maxTokens) ? opts.maxTokens : null,
@@ -128,7 +127,7 @@ export function resolveBudgetPlan({ opts, providerId, env = process.env, warning
   const model = typeof opts.model === 'string' && opts.model.trim() ? opts.model.trim() : null;
   const needsTable = limits.cost_usd !== null || limits.min_quota_percent !== null;
   const config = needsTable ? loadCostTable(env) : null;
-  const family = config ? familyForModel(config, model, providerId) : null;
+  const family = config ? familyForModel(config, model) : null;
   /** @type {PriceInfo | null} */
   let price = null;
   /** @type {import('./usage.mjs').PriceRates | null} */
@@ -153,7 +152,6 @@ export function resolveBudgetPlan({ opts, providerId, env = process.env, warning
       config,
       family,
       model,
-      providerId,
       maxAgeSeconds: config.quota.budget_cache_seconds,
       env,
     });

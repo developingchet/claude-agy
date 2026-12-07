@@ -59,7 +59,7 @@ function progressLines(stderr, event) {
     .filter((ev) => ev.event === event);
 }
 
-test('usage reports from AGY, ACP and provider CLIs normalise to input, output and thinking tokens', () => {
+test('usage reports from stream-json and ACP normalise to input, output and thinking tokens', () => {
   assert.deepEqual(
     normalizeUsage({ input_tokens: 2296, output_tokens: 25, thinking_tokens: 21, cache_read_tokens: 30894, total_tokens: 2321 }),
     { input: 2296, output: 25, thinking: 21, cache_read: 30894, tokens: 2342 },
@@ -96,11 +96,6 @@ test('the meter counts each step once, keeps the larger of steps and totals, and
   const finalOnly = createBudgetMeter({ limits: { ...NO_LIMITS, tokens: 10 } });
   assert.equal(finalOnly.observeTotal({ input_tokens: 20 }, { final: true }), 'tokens');
   assert.equal(finalOnly.snapshot().live, false, 'a final result is not live usage');
-
-  const deltas = createBudgetMeter({ limits: { ...NO_LIMITS, tokens: 500 } });
-  deltas.observeDelta({ inputTokens: 300, outputTokens: 40 });
-  assert.equal(deltas.observeDelta({ inputTokens: 100, outputTokens: 20 }), null);
-  assert.equal(deltas.observeDelta({ inputTokens: 50 }), 'tokens');
 });
 
 test('cost is estimated per million tokens and a cost limit stops the meter', () => {
@@ -115,14 +110,13 @@ test('cost is estimated per million tokens and a cost limit stops the meter', ()
 
 test('models map to cost-table families by slug and effort; missing rates fall back to output and input', () => {
   const config = loadRouterConfig();
-  assert.equal(familyForModel(config, 'gemini-4-hydrogen-low', 'agy')?.id, 'hydrogen');
-  assert.equal(familyForModel(config, 'GEMINI-4-NEON-XHIGH', 'agy')?.id, 'neon');
-  assert.equal(familyForModel(config, 'carbon', 'agy')?.id, 'carbon');
-  assert.equal(familyForModel(config, 'gemini-4-carbon-xhigh', 'agy'), null, 'an effort the family lacks does not match');
-  assert.equal(familyForModel(config, 'gemini-4-hydrogen-low', 'codex'), null, 'families belong to one provider');
-  assert.equal(familyForModel(config, null, 'agy'), null);
+  assert.equal(familyForModel(config, 'gemini-4-hydrogen-low')?.id, 'hydrogen');
+  assert.equal(familyForModel(config, 'GEMINI-4-NEON-XHIGH')?.id, 'neon');
+  assert.equal(familyForModel(config, 'carbon')?.id, 'carbon');
+  assert.equal(familyForModel(config, 'gemini-4-carbon-xhigh'), null, 'an effort the family lacks does not match');
+  assert.equal(familyForModel(config, null), null);
   assert.deepEqual(
-    ratesForFamily({ id: 'x', provider: 'agy', quota_group: 'g', cost_tier: 1, slug: 'x', efforts: ['low'], price_usd_per_mtok: { input: 2, output: 8 } }),
+    ratesForFamily({ id: 'x', quota_group: 'g', cost_tier: 1, slug: 'x', efforts: ['low'], price_usd_per_mtok: { input: 2, output: 8 } }),
     { input: 2, output: 8, thinking: 8, cache_read: 2 },
   );
   assert.equal(ratesForFamily(null), null);
@@ -205,7 +199,7 @@ test('list prices turn reported usage into a cost for Gemini and Claude families
     steps.forEach((step, i) => meter.observeStep(i + 1, step));
     assert.equal(meter.snapshot().used.cost_usd, cost, id);
   }
-  const sonnet = resolveBudgetPlan({ opts: { maxTokens: null, maxCost: 1, minQuota: null, model: 'claude-sonnet-5-5-high' }, providerId: 'agy', env: {}, warnings: [] });
+  const sonnet = resolveBudgetPlan({ opts: { maxTokens: null, maxCost: 1, minQuota: null, model: 'claude-sonnet-5-5-high' }, env: {}, warnings: [] });
   assert.equal(sonnet.price.api_model, 'claude-sonnet-5-5');
   assert.equal(sonnet.price.price_url, 'https://platform.claude.com/docs/en/about-claude/pricing');
   assert.deepEqual(sonnet.price.usd_per_mtok, { input: 2, output: 10, thinking: 10, cache_read: 0.1 });
@@ -246,7 +240,7 @@ test('a quota minimum is checked against the cached quota of the model\'s group'
     const opts = (extra) => ({ model: 'gemini-4-hydrogen-low', maxTokens: null, maxCost: null, minQuota: 25, requireQuota: false, ...extra });
 
     for (const requireQuota of [false, true]) {
-      assert.throws(() => resolveBudgetPlan({ opts: opts({ requireQuota }), providerId: 'agy', env, warnings: [] }), (err) => {
+      assert.throws(() => resolveBudgetPlan({ opts: opts({ requireQuota }), env, warnings: [] }), (err) => {
         assert.ok(err instanceof CliError);
         assert.equal(err.exitCode, EXIT.BUDGET_EXCEEDED);
         assert.equal(err.details.budget.exceeded, 'min_quota');
@@ -259,28 +253,28 @@ test('a quota minimum is checked against the cached quota of the model\'s group'
     }
 
     writeQuotaCache(cacheDir, { gemini: { name: 'Gemini Models', remaining: 0.1 }, claude: { name: 'Claude', remaining: 0.9 } });
-    assert.throws(() => resolveBudgetPlan({ opts: opts(), providerId: 'agy', env, warnings: [] }), (err) => {
+    assert.throws(() => resolveBudgetPlan({ opts: opts(), env, warnings: [] }), (err) => {
       assert.equal(err.exitCode, EXIT.BUDGET_EXCEEDED);
       assert.match(err.message, /gemini quota has 10% left, below the --min-quota minimum of 25%/);
       assert.equal(err.details.budget.quota.remaining_percent, 10);
       return true;
     });
-    const claude = resolveBudgetPlan({ opts: opts({ model: 'claude-opus-5-5-high' }), providerId: 'agy', env, warnings: [] });
+    const claude = resolveBudgetPlan({ opts: opts({ model: 'claude-opus-5-5-high' }), env, warnings: [] });
     assert.deepEqual({ ...claude.quota, age_seconds: 0 }, { group: 'claude', remaining_percent: 90, source: 'cache', age_seconds: 0 });
 
     writeQuotaCache(cacheDir, { gemini: { name: 'Gemini Models', remaining: 0.1 } }, Date.now() - 2 * 3600 * 1000);
-    assert.throws(() => resolveBudgetPlan({ opts: opts(), providerId: 'agy', env, warnings: [] }), /cached quota is 120 minutes old/);
+    assert.throws(() => resolveBudgetPlan({ opts: opts(), env, warnings: [] }), /cached quota is 120 minutes old/);
   });
 });
 
-test('without a model a quota minimum covers every quota group the provider\'s default model could use', async () => {
+test('without a model a quota minimum covers every quota group the default model could use', async () => {
   await withTempDir(async (dir) => {
     const cacheDir = path.join(dir, 'cache');
     const env = { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_AGY_CACHE_DIR: cacheDir };
     const opts = { model: null, maxTokens: null, maxCost: null, minQuota: 25, requireQuota: false };
 
     writeQuotaCache(cacheDir, { gemini: { name: 'Gemini Models', remaining: 0.6 } });
-    assert.throws(() => resolveBudgetPlan({ opts, providerId: 'agy', env, warnings: [] }), (err) => {
+    assert.throws(() => resolveBudgetPlan({ opts, env, warnings: [] }), (err) => {
       assert.equal(err.exitCode, EXIT.BUDGET_EXCEEDED);
       assert.match(err.message, /no figure for the claude group/);
       assert.match(err.message, /pass --model with a model of a known quota group/);
@@ -289,17 +283,15 @@ test('without a model a quota minimum covers every quota group the provider\'s d
     });
 
     writeQuotaCache(cacheDir, { gemini: { name: 'Gemini Models', remaining: 0.6 }, claude: { name: 'Claude', remaining: 0.1 } });
-    assert.throws(() => resolveBudgetPlan({ opts, providerId: 'agy', env, warnings: [] }), (err) => {
+    assert.throws(() => resolveBudgetPlan({ opts, env, warnings: [] }), (err) => {
       assert.match(err.message, /The claude quota has 10% left, below the --min-quota minimum of 25%/);
-      assert.match(err.message, /every quota group of provider agy was checked/);
+      assert.match(err.message, /every quota group in the cost table was checked/);
       return true;
     });
 
     writeQuotaCache(cacheDir, { gemini: { name: 'Gemini Models', remaining: 0.6 }, claude: { name: 'Claude', remaining: 0.4 } });
-    const plan = resolveBudgetPlan({ opts, providerId: 'agy', env, warnings: [] });
+    const plan = resolveBudgetPlan({ opts, env, warnings: [] });
     assert.deepEqual({ ...plan.quota, age_seconds: 0 }, { group: 'claude', remaining_percent: 40, source: 'cache', age_seconds: 0, groups_checked: ['gemini', 'claude'] });
-
-    assert.throws(() => resolveBudgetPlan({ opts, providerId: 'codex', env, warnings: [] }), /provider codex has no quota group in the cost table/);
   });
 });
 
@@ -307,11 +299,11 @@ test('a cost budget needs a priced model and is not guessed', async () => {
   await withTempDir(async (dir) => {
     const env = { CLAUDE_AGY_TEST_ISOLATED: '1', AGY_TEST_MODELS_FILE: pricedModelsFile(dir) };
     const base = { maxTokens: null, maxCost: 0.5, minQuota: null, requireQuota: false };
-    assert.throws(() => resolveBudgetPlan({ opts: { ...base, model: null }, providerId: 'agy', env, warnings: [] }), /the default model .* has none/);
-    assert.throws(() => resolveBudgetPlan({ opts: { ...base, model: 'gemini-4-neon-high' }, providerId: 'agy', env, warnings: [] }), /family "neon" has no price_usd_per_mtok/);
-    assert.throws(() => resolveBudgetPlan({ opts: { ...base, model: 'mystery-model' }, providerId: 'agy', env, warnings: [] }), /matches no family/);
+    assert.throws(() => resolveBudgetPlan({ opts: { ...base, model: null }, env, warnings: [] }), /the default model .* has none/);
+    assert.throws(() => resolveBudgetPlan({ opts: { ...base, model: 'gemini-4-neon-high' }, env, warnings: [] }), /family "neon" has no price_usd_per_mtok/);
+    assert.throws(() => resolveBudgetPlan({ opts: { ...base, model: 'mystery-model' }, env, warnings: [] }), /matches no family/);
     const warnings = [];
-    const plan = resolveBudgetPlan({ opts: { ...base, model: 'gemini-4-hydrogen-low' }, providerId: 'agy', env, warnings });
+    const plan = resolveBudgetPlan({ opts: { ...base, model: 'gemini-4-hydrogen-low' }, env, warnings });
     assert.equal(plan.quota, null, 'a cost budget alone checks no quota');
     assert.deepEqual(warnings, []);
     assert.deepEqual(plan.price, {
@@ -325,12 +317,12 @@ test('a cost budget needs a priced model and is not guessed', async () => {
       price_checked: '2026-12-07',
       note: PRICE_BASIS_NOTE,
     });
-    assert.equal(resolveBudgetPlan({ opts: { ...base, maxCost: null }, providerId: 'agy', env, warnings: [] }), null);
+    assert.equal(resolveBudgetPlan({ opts: { ...base, maxCost: null }, env, warnings: [] }), null);
   });
 });
 
 test('a passed budget overrides the outcome except a cancel, a refused Auto mode or a policy stop', () => {
-  const plan = resolveBudgetPlan({ opts: { maxTokens: 10, maxCost: null, minQuota: null }, providerId: 'agy', warnings: [] });
+  const plan = resolveBudgetPlan({ opts: { maxTokens: 10, maxCost: null, minQuota: null }, warnings: [] });
   plan.meter.observeStep(1, { input_tokens: 11 });
   const success = { status: 'SUCCESS', exitCode: EXIT.SUCCESS, error: null };
   const out = applyBudgetOutcome(success, plan, { budgetStopped: true, conversationId: 'c-1' });
@@ -578,7 +570,6 @@ test('the meter marks usage live only when it arrives during the turn', () => {
   const meter = createBudgetMeter({ limits: { ...NO_LIMITS, tokens: 100 } });
   let changes = 0;
   meter.onChange(() => { changes += 1; });
-  assert.equal(meter.observeDelta({ used: 10, size: 100 }), null);
   assert.equal(meter.observeStep('s1', { used: 10, size: 100 }), null);
   assert.equal(changes, 0, 'a report without token counters changes nothing');
   assert.equal(meter.snapshot().live, false);
@@ -589,21 +580,17 @@ test('the meter marks usage live only when it arrives during the turn', () => {
   assert.equal(changes, 2);
 });
 
-test('cost-table families match model names literally and default to the table\'s provider', () => {
+test('cost-table families match model names literally', () => {
   const config = {
-    default_provider: 'agy',
     families: [
       { id: 'dotted', slug: 'model-1.5-{effort}', efforts: ['low', 'high'] },
       { id: 'fixed', slug: 'fixed-model', efforts: ['low'] },
-      { id: 'other', provider: 'codex', slug: 'other-{effort}', efforts: ['low'] },
     ],
   };
-  assert.equal(familyForModel(config, 'model-1.5-high', 'agy')?.id, 'dotted');
-  assert.equal(familyForModel(config, 'model-1x5-high', 'agy'), null, 'a dot in a slug is not a wildcard');
-  assert.equal(familyForModel(config, 'fixed-model', 'agy')?.id, 'fixed');
-  assert.equal(familyForModel(config, 'fixed-modellow', 'agy'), null);
-  assert.equal(familyForModel(config, 'other-low', 'agy'), null);
-  assert.equal(familyForModel(config, 'other-low', 'codex')?.id, 'other');
+  assert.equal(familyForModel(config, 'model-1.5-high')?.id, 'dotted');
+  assert.equal(familyForModel(config, 'model-1x5-high'), null, 'a dot in a slug is not a wildcard');
+  assert.equal(familyForModel(config, 'fixed-model')?.id, 'fixed');
+  assert.equal(familyForModel(config, 'fixed-modellow'), null);
 });
 
 test('quota groups keep the smallest remaining fraction of each group', () => {
@@ -648,7 +635,6 @@ test('a quota exactly at the minimum, or a cache exactly at its age limit, still
     writeQuotaCache(cacheDir, { gemini: { name: 'Gemini Models', remaining: 0.25 } }, Date.now() - maxAge * 1000);
     const plan = resolveBudgetPlan({
       opts: { model: 'gemini-4-hydrogen-low', maxTokens: null, maxCost: null, minQuota: 25, requireQuota: true },
-      providerId: 'agy',
       env,
       warnings: [],
     });

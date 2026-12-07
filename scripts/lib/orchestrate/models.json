@@ -1,10 +1,8 @@
 {
   "version": 1,
-  "default_provider": "agy",
   "families": [
     {
       "id": "hydrogen",
-      "provider": "agy",
       "quota_group": "gemini",
       "slug": "gemini-4-hydrogen-{effort}",
       "efforts": ["low", "medium", "high", "xhigh"],
@@ -19,7 +17,6 @@
     },
     {
       "id": "carbon",
-      "provider": "agy",
       "quota_group": "gemini",
       "slug": "gemini-4-carbon-{effort}",
       "efforts": ["low", "medium", "high"],
@@ -34,7 +31,6 @@
     },
     {
       "id": "neon",
-      "provider": "agy",
       "quota_group": "gemini",
       "slug": "gemini-4-neon-{effort}",
       "efforts": ["low", "medium", "high", "xhigh"],
@@ -49,7 +45,6 @@
     },
     {
       "id": "sonnet",
-      "provider": "agy",
       "quota_group": "claude",
       "slug": "claude-sonnet-5-5-{effort}",
       "efforts": ["low", "medium", "high"],
@@ -64,7 +59,6 @@
     },
     {
       "id": "opus",
-      "provider": "agy",
       "quota_group": "claude",
       "slug": "claude-opus-5-5-{effort}",
       "efforts": ["low", "medium", "high"],

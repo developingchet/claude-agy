@@ -171,8 +171,8 @@ export function baselineEntry(record, meta) {
 
 /**
  * A new baseline with the installed CLIs' records replacing their entries.
- * Entries of CLIs that are not installed here are kept, so a host without a
- * provider does not erase what another host recorded.
+ * The entry of a CLI that is not installed here is kept, so a host without
+ * agy does not erase what another host recorded.
  *
  * @param {Baseline} previous
  * @param {Record<string, CapabilityRecord>} records
@@ -193,8 +193,8 @@ export function mergeBaseline(previous, records, meta) {
   return { baseline: { schema: BASELINE_SCHEMA, clis: ordered }, updated, kept };
 }
 
-// agy first, then the providers in registry order, then anything else.
-const ID_ORDER = ['agy', 'codex', 'gemini', 'copilot', 'opencode'];
+// agy first, then anything else in name order.
+const ID_ORDER = ['agy'];
 
 /**
  * @param {string} a

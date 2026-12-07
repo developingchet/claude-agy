@@ -62,7 +62,6 @@ export const TASK_FLAGS = Object.freeze({
   '--allow-dirty': { type: 'bool', key: 'allowDirty' },
   '--context-mcp': { type: 'bool', key: 'contextMcp' },
   '--route': { type: 'string', key: 'route' },
-  '--provider': { type: 'string', key: 'provider' },
   '--model': { type: 'string', key: 'model' },
   '--effort': { type: 'string', key: 'effort' },
   '--review-diff-chars': { type: 'int', key: 'reviewDiffChars', min: 1000, max: 1000000 },
@@ -159,7 +158,7 @@ export function verifyContainment(cwd, seen, env) {
   const cleanEnv = buildCleanEnv(env);
   const plan = prepareContainment({
     mode,
-    provider: 'verify',
+    profile: 'verify',
     env: cleanEnv,
     homeDir: typeof cleanEnv.HOME === 'string' && cleanEnv.HOME.trim() ? cleanEnv.HOME.trim() : os.homedir(),
     platform: containmentPlatform(env),
@@ -207,7 +206,6 @@ export async function runTask(opts, passthrough, { env = process.env } = {}) {
     else if (route.mode === 'read-only') warnings.push(`route classified the task as ${route.task_type}; task runs it with write access anyway`);
   }
   const target = {
-    provider: opts.provider ?? (seen.provider ? null : route?.ok && route.provider !== 'agy' ? route.provider : null),
     model: opts.model ?? (seen.model ? null : route?.ok ? route.model : null),
     effort: opts.effort ?? null,
   };

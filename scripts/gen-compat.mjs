@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Generates docs/compatibility.md from scripts/lib/compat/baseline.json, the
-// provider adapters and scripts/lib/compat/notes.mjs. With --check it writes
+// Generates docs/compatibility.md from scripts/lib/compat/baseline.json and
+// scripts/lib/compat/notes.mjs. With --check it writes
 // nothing and exits 1 when the committed page differs from the output.
 //
 // Usage: node scripts/gen-compat.mjs [--check]
@@ -11,7 +11,6 @@ import { fileURLToPath } from 'node:url';
 import { BASELINE_FILE, loadBaseline } from './lib/compat/drift.mjs';
 import { COMPAT_DOC, renderCompatibility } from './lib/compat/render.mjs';
 import { atomicWriteFile } from './lib/journal.mjs';
-import { listProviders } from './lib/providers/index.mjs';
 import { realPathSafe } from './lib/util.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -25,7 +24,7 @@ export function generateCompatibility() {
   const loaded = loadBaseline(BASELINE_FILE);
   if (!loaded.ok) return { ok: false, error: loaded.error };
   if (!loaded.exists) return { ok: false, error: `Baseline ${BASELINE_FILE} does not exist; run node scripts/canary.mjs --update-baseline` };
-  return { ok: true, markdown: renderCompatibility(loaded.baseline, listProviders()) };
+  return { ok: true, markdown: renderCompatibility(loaded.baseline) };
 }
 
 /**

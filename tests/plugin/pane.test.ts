@@ -12,7 +12,6 @@ const RESUMABLE = {
   agentId: 'agent-resume-1',
   status: 'error',
   exitCode: 15,
-  provider: 'agy',
   conversationId: 'conv-resume-1',
   model: 'gemini-test',
   durationMs: 9100,

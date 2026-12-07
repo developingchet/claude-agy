@@ -3,7 +3,7 @@
 // after a bare `--` is passed to `run` unchanged, apart from the output
 // format flags, which apply to the orchestration envelope.
 
-import { fail } from '../cli.mjs';
+import { PROVIDER_FLAG_ERROR, fail } from '../cli.mjs';
 
 /**
  * @typedef {'string'|'bool'|'int'|'list'|'multi'} FlagType
@@ -21,7 +21,7 @@ const RESERVED_RUN_FLAGS = new Set([
 const RUN_VALUE_FLAGS = new Set([
   '--add-dir', '--model', '--effort', '--agent', '--sync-claude-permissions', '--json-schema',
   '--progress', '--cancel-file', '--digest-warn-chars', '--transport', '--timeout', '--stall-timeout',
-  '--enforce', '--auto-route', '--answer-dir', '--answer-timeout', '--provider', '--contain',
+  '--enforce', '--auto-route', '--answer-dir', '--answer-timeout', '--contain',
   '--max-tokens', '--max-cost', '--min-quota',
 ]);
 
@@ -57,6 +57,7 @@ export function parseFlags(argv, spec, command) {
     if (!tok.startsWith('--')) fail(`Unexpected argument for ${command}: ${tok}. Hint: Run "agy.mjs ${command} --help".`);
     const eq = tok.indexOf('=');
     const flag = eq === -1 ? tok : tok.slice(0, eq);
+    if (flag === '--provider') fail(PROVIDER_FLAG_ERROR);
     const s = spec[flag];
     if (!s) fail(`Unknown flag for ${command}: ${flag}. Hint: pass run flags after "--".`);
     if (s.type === 'bool') {
@@ -92,26 +93,26 @@ export function parseFlags(argv, spec, command) {
 }
 
 /**
- * Check flags meant for `run` and report which of model, effort, provider
- * and transport they set.
+ * Check flags meant for `run` and report which of model, effort, transport
+ * and containment they set.
  * @param {string[]} passthrough
- * @returns {{model: string|null, effort: string|null, provider: string|null, transport: string|null, contain: string|null}}
+ * @returns {{model: string|null, effort: string|null, transport: string|null, contain: string|null}}
  */
 export function inspectRunPassthrough(passthrough) {
-  /** @type {{model: string|null, effort: string|null, provider: string|null, transport: string|null, contain: string|null}} */
-  const seen = { model: null, effort: null, provider: null, transport: null, contain: null };
+  /** @type {{model: string|null, effort: string|null, transport: string|null, contain: string|null}} */
+  const seen = { model: null, effort: null, transport: null, contain: null };
   for (let i = 0; i < passthrough.length; i += 1) {
     const tok = passthrough[i];
     if (!tok.startsWith('-')) continue;
     const eq = tok.indexOf('=');
     const flag = eq === -1 ? tok : tok.slice(0, eq);
+    if (flag === '--provider') fail(PROVIDER_FLAG_ERROR);
     if (RESERVED_RUN_FLAGS.has(flag)) fail(`Flag ${flag} cannot be passed through to run: the orchestration command sets it.`);
     if (!RUN_VALUE_FLAGS.has(flag)) continue;
     const value = eq === -1 ? passthrough[i + 1] ?? null : tok.slice(eq + 1);
     if (eq === -1) i += 1;
     if (flag === '--model') seen.model = value;
     else if (flag === '--effort') seen.effort = value;
-    else if (flag === '--provider') seen.provider = value;
     else if (flag === '--transport') seen.transport = value;
     else if (flag === '--contain') seen.contain = value;
   }
@@ -119,29 +120,25 @@ export function inspectRunPassthrough(passthrough) {
 }
 
 /**
- * Parse a `provider:model` reviewer or task target. A bare value is a model.
+ * Parse a reviewer or task target: an AGY model name.
  * @param {string} raw
- * @returns {{provider: string|null, model: string|null}}
+ * @returns {{model: string}}
  */
 export function parseTarget(raw) {
   const text = String(raw || '').trim();
-  if (!text) fail('Empty provider:model target');
-  const idx = text.indexOf(':');
-  const provider = idx === -1 ? null : text.slice(0, idx).trim() || null;
-  const model = idx === -1 ? text : text.slice(idx + 1).trim() || null;
-  if (provider !== null && !/^[a-z0-9][a-z0-9_-]{0,31}$/i.test(provider)) fail(`Invalid provider name: ${provider}`);
-  if (model !== null && (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/.test(model))) fail(`Invalid model name: ${model}`);
-  return { provider, model };
+  if (!text) fail('Empty model name');
+  if (text.includes(':')) fail(`Invalid model name: ${text}. Hint: Name an AGY model; this plugin delegates only to AGY.`);
+  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/.test(text)) fail(`Invalid model name: ${text}`);
+  return { model: text };
 }
 
 /**
- * `run` flags for an optional provider, model and effort.
- * @param {{provider?: string|null, model?: string|null, effort?: string|null}} target
+ * `run` flags for an optional model and effort.
+ * @param {{model?: string|null, effort?: string|null}} target
  * @returns {string[]}
  */
-export function targetArgs({ provider = null, model = null, effort = null }) {
+export function targetArgs({ model = null, effort = null }) {
   return [
-    ...(provider ? ['--provider', provider] : []),
     ...(model ? ['--model', model] : []),
     ...(effort ? ['--effort', effort] : []),
   ];

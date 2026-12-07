@@ -24,7 +24,6 @@ export function createRunJournal(journalCacheDir, runId, absCwd, opts) {
     try {
       appendRunEntry(journalCacheDir, {
         run_id: runId,
-        provider: opts.provider ?? 'agy',
         conversation_id: cid,
         cwd: absCwd,
         mode: runModeLabel(opts),
@@ -53,7 +52,6 @@ export function createRunJournal(journalCacheDir, runId, absCwd, opts) {
       } else if (finalConvId || dispatched) {
         appendRunEntry(journalCacheDir, {
           run_id: runId,
-          provider: opts.provider ?? 'agy',
           conversation_id: finalConvId,
           cwd: absCwd,
           mode: modeLabel,
@@ -177,19 +175,16 @@ export function finalizeResponseText(responseText, opts, warnings) {
 
 function buildProvenance(ctx) {
   const { opts, run, agyVersion, modeLabel, finalModel, resumedFrom, diffSummary, syncedPerms, absCwd, durationMs } = ctx;
-  const provider = opts.provider ?? 'agy';
   return {
-    provider,
-    ...(provider !== 'agy' ? { provider_version: ctx.providerVersion ?? null } : {}),
-    agy_version: provider === 'agy' ? (agyVersion ?? run.agyVersion ?? null) : null,
+    agy_version: agyVersion ?? run.agyVersion ?? null,
     platform: process.platform,
     is_wsl: isWsl(),
     transport: opts.transport,
     mode: modeLabel,
     model: finalModel,
     ...(opts.agent ? { agent: opts.agent } : {}),
-    ...(provider === 'agy' && opts.transport !== 'acp' && !opts.readOnly ? { init_mode: run.initMode ?? null } : {}),
-    ...(provider === 'agy' && opts.transport !== 'acp' && !opts.readOnly
+    ...(opts.transport !== 'acp' && !opts.readOnly ? { init_mode: run.initMode ?? null } : {}),
+    ...(opts.transport !== 'acp' && !opts.readOnly
       ? {
         auto_route: opts.autoRoute === 'settings' ? 'settings' : 'flag',
         // The stream's init reports permission_mode "request-review" whichever
@@ -197,8 +192,7 @@ function buildProvenance(ctx) {
         ...(opts.autoRoute === 'settings' ? { auto_mode_proof: 'unverified' } : {}),
       }
       : {}),
-    enforcement: provider !== 'agy' ? 'provider' : (opts.enforce === 'client' ? 'client' : 'agy'),
-    ...(ctx.providerModeEnforcement ? { mode_enforcement: ctx.providerModeEnforcement } : {}),
+    enforcement: opts.enforce === 'client' ? 'client' : 'agy',
     containment: ctx.containment ?? { mode: 'off' },
     ...(run.clientPolicy
       ? { client_policy: { ...run.clientPolicy.provenance, terminal_sandbox: run.terminalSandbox ?? 'unverified' } }
@@ -227,7 +221,6 @@ export function buildRunEnvelope(ctx) {
     ok: outcome.exitCode === EXIT.SUCCESS,
     status: outcome.status,
     exit_code: outcome.exitCode,
-    provider: opts.provider ?? 'agy',
     mode: modeLabel,
     conversation_id: finalConvId,
     model: finalModel,

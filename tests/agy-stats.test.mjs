@@ -41,12 +41,14 @@ test('stats: median and nearest-rank p95', () => {
 });
 
 test('stats: counts outcomes, durations, tokens and policy data inside the window', () => {
+  // Entries written by older builds may carry a provider field; it is read
+  // like any other entry and not counted.
   const entries = [
     { run_id: 'old', status: 'SUCCESS', exit_code: 0, duration_ms: 99999, started_at: iso(10 * 24 * HOUR) },
-    { run_id: 'a', provider: 'agy', model: 'flash', mode: 'auto', transport: 'stream-json', status: 'SUCCESS', exit_code: 0, duration_ms: 1000, started_at: iso(5 * HOUR), usage: { input_tokens: 10, output_tokens: 5 } },
-    { run_id: 'b', provider: 'agy', model: 'flash', mode: 'client', transport: 'acp', status: 'PERMISSION_DENIED', exit_code: 15, duration_ms: 4000, started_at: iso(4 * HOUR), error: 'refused', policy_denial_count: 2, policy_violation_count: 1, denied_action_count: 0 },
+    { run_id: 'a', model: 'flash', mode: 'auto', transport: 'stream-json', status: 'SUCCESS', exit_code: 0, duration_ms: 1000, started_at: iso(5 * HOUR), usage: { input_tokens: 10, output_tokens: 5 } },
+    { run_id: 'b', model: 'flash', mode: 'client', transport: 'acp', status: 'PERMISSION_DENIED', exit_code: 15, duration_ms: 4000, started_at: iso(4 * HOUR), error: 'refused', policy_denial_count: 2, policy_violation_count: 1, denied_action_count: 0 },
     { run_id: 'c', provider: 'codex', mode: 'read-only', transport: 'stream-json', status: 'TIMEOUT', exit_code: 12, duration_ms: 2000, started_at: iso(3 * HOUR), usage: { total_tokens: 70 } },
-    { run_id: 'd', provider: 'agy', model: 'flash', mode: 'auto', transport: 'stream-json', status: 'RUNNING', started_at: iso(HOUR) },
+    { run_id: 'd', model: 'flash', mode: 'auto', transport: 'stream-json', status: 'RUNNING', started_at: iso(HOUR) },
     { run_id: 'no-time', status: 'SUCCESS' },
   ];
   const stats = computeRunStats(entries, { sinceMs: NOW - 7 * 24 * HOUR, now: NOW, failureLimit: 10 });
@@ -56,13 +58,14 @@ test('stats: counts outcomes, durations, tokens and policy data inside the windo
   assert.equal(stats.running, 1);
   assert.deepEqual(stats.by_status, { PERMISSION_DENIED: 1, RUNNING: 1, SUCCESS: 1, TIMEOUT: 1 });
   assert.deepEqual(stats.by_exit_code, { 0: 1, 12: 1, 15: 1 });
-  assert.deepEqual(stats.by_provider, { agy: 3, codex: 1 });
+  assert.equal('by_provider' in stats, false);
   assert.deepEqual(stats.by_model, { flash: 3, '(default)': 1 });
   assert.deepEqual(stats.by_transport, { 'stream-json': 3, acp: 1 });
   assert.deepEqual(stats.duration_ms, { count: 3, median: 2000, p95: 4000, max: 4000 });
   assert.deepEqual(stats.tokens, { runs_with_usage: 2, input_tokens: 10, output_tokens: 5, total_tokens: 85 });
   assert.deepEqual(stats.policy, { runs_with_policy_data: 1, permission_denials: 2, policy_violations: 1, denied_actions: 0 });
   assert.deepEqual(stats.recent_failures.map((f) => f.run_id), ['c', 'b']);
+  assert.equal('provider' in stats.recent_failures[0], false);
   assert.equal(stats.recent_failures[1].error, 'refused');
   assert.equal(stats.first_started_at, iso(5 * HOUR));
 

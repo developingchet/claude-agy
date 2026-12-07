@@ -25,19 +25,6 @@
     "wsl"
   ],
   "userConfig": {
-    "default_provider": {
-      "type": "string",
-      "title": "Default provider CLI",
-      "description": "Coding CLI that runs delegated tasks when neither --provider nor an \"AGY provider:\" line names one: agy (default), codex, gemini, copilot or opencode. Each provider runs in its own read-only or sandboxed write mode, and a mode the CLI cannot enforce is refused. The model, effort, agent and transport defaults below apply to agy only. Project settings cannot change it.",
-      "options": [
-        "agy",
-        "codex",
-        "gemini",
-        "copilot",
-        "opencode"
-      ],
-      "default": "agy"
-    },
     "default_model": {
       "type": "string",
       "title": "Default AGY model",
@@ -105,7 +92,7 @@
     "sync_claude_permissions": {
       "type": "string",
       "title": "Sync Claude Code permissions live",
-      "description": "Sync Claude Code permission rules into AGY's session-only --settings: off (default), deny-ask (tightening-only), or all (adds scoped allow rules; never widens --read-only). --sync-claude-permissions and CLAUDE_PLUGIN_OPTION_SYNC_CLAUDE_PERMISSIONS cannot lower it for AGY runs (all counts as lower than deny-ask); --sync-claude-permissions off is accepted only with another --provider, which cannot apply synced rules.",
+      "description": "Sync Claude Code permission rules into AGY's session-only --settings: off (default), deny-ask (tightening-only), or all (adds scoped allow rules; never widens --read-only). --sync-claude-permissions and CLAUDE_PLUGIN_OPTION_SYNC_CLAUDE_PERMISSIONS cannot lower it (all counts as lower than deny-ask); --sync-claude-permissions off is accepted only on a write run under client enforcement, which applies the Claude Code rules itself.",
       "options": [
         "off",
         "deny-ask",
@@ -152,7 +139,7 @@
     "max_tokens": {
       "type": "number",
       "title": "Token budget per run",
-      "description": "Stop a run once its input, output and thinking tokens pass this many (0 disables, max 1000000000). Usage arrives after each step, so a run can end above the limit by one step. --max-tokens can lower it but not raise it; project settings can only lower it. Runs whose CLI reports usage only at the end (codex, gemini, and AGY over ACP, which client enforcement uses) are refused while it is set.",
+      "description": "Stop a run once its input, output and thinking tokens pass this many (0 disables, max 1000000000). Usage arrives after each step, so a run can end above the limit by one step. --max-tokens can lower it but not raise it; project settings can only lower it. AGY runs over ACP, which client enforcement uses, report usage only at the end and are refused while it is set.",
       "default": 0
     },
     "max_cost": {
@@ -164,7 +151,7 @@
     "min_quota": {
       "type": "number",
       "title": "Minimum remaining quota (percent)",
-      "description": "Refuse to start an AGY run when the cached quota of the model's group (from /agy-quota or route, at most an hour old) is below this percentage (0 disables, max 100). Without a model, every quota group of the provider is checked. Unknown quota (no cache, a stale cache, or a model or provider without a quota group) refuses the run; refresh it with /agy-quota. --min-quota and project settings can only raise it.",
+      "description": "Refuse to start an AGY run when the cached quota of the model's group (from /agy-quota or route, at most an hour old) is below this percentage (0 disables, max 100). Without a model, every quota group in the cost table is checked. Unknown quota (no cache, a stale cache, or a model without a quota group) refuses the run; refresh it with /agy-quota. --min-quota and project settings can only raise it.",
       "default": 0
     }
   }

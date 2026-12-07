@@ -16,16 +16,9 @@ import { isTestIsolation } from './util.mjs';
 // Fills every run option the command line left unset from the layered plugin
 // configuration.
 export function applyPluginDefaults(opts, pluginCfg, preWarnings) {
-  if (!opts.explicit.provider && pluginCfg.resolved.default_provider) {
-    opts.provider = pluginCfg.resolved.default_provider;
-  }
   applyContainmentDefault(opts, pluginCfg);
   applyBudgetDefaults(opts, pluginCfg, preWarnings);
   applyPolicyFloors(opts, pluginCfg);
-  if (opts.provider !== 'agy') {
-    applyNonAgyDefaults(opts, pluginCfg);
-    return;
-  }
   if (!opts.explicit.model && pluginCfg.resolved.default_model) {
     opts.model = pluginCfg.resolved.default_model;
   }
@@ -75,7 +68,7 @@ export function applyPluginDefaults(opts, pluginCfg, preWarnings) {
 }
 
 // Containment configured in user settings or CLAUDE_PLUGIN_OPTION_CONTAINMENT
-// applies to every provider. A caller's --contain bwrap adds it; --contain
+// applies to every run. A caller's --contain bwrap adds it; --contain
 // off cannot remove it, so a configured boundary is never dropped by the
 // agent that starts the run.
 function applyContainmentDefault(opts, pluginCfg) {
@@ -97,10 +90,8 @@ function applyContainmentDefault(opts, pluginCfg) {
 // orchestration command can drop a policy the user set. A lower flag is
 // kept only where it loosens nothing: --enforce agy on a read-only run,
 // which is enforced through AGY --settings and never runs under client
-// enforcement; --sync-claude-permissions off for another provider, which
-// cannot apply synced rules (applyProviderPolicy refuses them); and
-// --sync-claude-permissions off under client enforcement, which applies the
-// Claude Code rules itself.
+// enforcement; and --sync-claude-permissions off under client enforcement,
+// which applies the Claude Code rules itself.
 function applyPolicyFloors(opts, pluginCfg) {
   const usage = (/** @type {string} */ msg) => fail(msg, EXIT.USAGE_ERROR, 'USAGE_ERROR');
   const enforcement = pluginCfg.resolved.enforcement ?? 'agy';
@@ -113,15 +104,15 @@ function applyPolicyFloors(opts, pluginCfg) {
   if (!opts.explicit.syncClaudePermissions) {
     opts.syncClaudePermissions = sync;
   } else if (syncLooserThan(opts.syncClaudePermissions, sync)) {
-    const offAllowed = opts.syncClaudePermissions === 'off' && (opts.provider !== 'agy' || (opts.enforce === 'client' && !opts.readOnly));
+    const offAllowed = opts.syncClaudePermissions === 'off' && opts.enforce === 'client' && !opts.readOnly;
     if (!offAllowed) {
-      usage(`--sync-claude-permissions ${opts.syncClaudePermissions} cannot lower sync_claude_permissions "${sync}" set in the plugin configuration. Hint: Drop the flag, or change sync_claude_permissions in user settings or CLAUDE_PLUGIN_OPTION_SYNC_CLAUDE_PERMISSIONS; another provider's run takes --sync-claude-permissions off.`);
+      usage(`--sync-claude-permissions ${opts.syncClaudePermissions} cannot lower sync_claude_permissions "${sync}" set in the plugin configuration. Hint: Drop the flag, or change sync_claude_permissions in user settings or CLAUDE_PLUGIN_OPTION_SYNC_CLAUDE_PERMISSIONS.`);
     }
   }
 }
 
 // Configured budgets are ceilings (max_tokens, max_cost) and a floor
-// (min_quota) for every provider. A flag can tighten them but not loosen
+// (min_quota) for every run. A flag can tighten them but not loosen
 // them, so the agent that starts a run cannot raise a budget the user set.
 function applyBudgetDefaults(opts, pluginCfg, preWarnings) {
   /** @type {Array<[string, string, string, 'min' | 'max']>} */
@@ -141,68 +132,6 @@ function applyBudgetDefaults(opts, pluginCfg, preWarnings) {
   }
   if (opts.requireQuota && opts.minQuota === null) {
     fail('--require-quota needs a quota minimum: pass --min-quota <percent> or set min_quota in the plugin configuration.', EXIT.USAGE_ERROR, 'USAGE_ERROR');
-  }
-}
-
-// default_model, default_effort, default_agent and default_transport name AGY
-// models, agents and transports, so they configure AGY runs only. The policy
-// floors still apply, so that a configured permission sync or client
-// enforcement is refused by applyProviderPolicy instead of silently dropped.
-function applyNonAgyDefaults(opts, pluginCfg) {
-  if (!opts.explicit.timeout && pluginCfg.parsed.timeout) opts.timeout = pluginCfg.parsed.timeout;
-  if (!opts.explicit.stallTimeout) opts.stallTimeout = pluginCfg.parsed.stall_timeout;
-  if (!opts.explicit.digestWarnChars) opts.digestWarnChars = pluginCfg.parsed.digest_warn_chars;
-  if (!opts.explicit.redact) opts.redact = pluginCfg.resolved.default_redact;
-  if (!opts.explicit.noJournal) opts.noJournal = !pluginCfg.resolved.default_journal;
-}
-
-// Refuses every option a non-AGY provider cannot honour. Options that would
-// tighten a run (permission sync, client enforcement) are refused rather than
-// dropped, whether they came from a flag or from configuration, because
-// running without them would widen what the delegated agent may do.
-export function applyProviderPolicy(opts, adapter, preWarnings) {
-  if (adapter.id === 'agy') return;
-  const name = adapter.displayName;
-  const usage = (/** @type {string} */ msg) => fail(msg, EXIT.USAGE_ERROR, 'USAGE_ERROR');
-  if (!adapter.transports.includes(opts.transport)) {
-    usage(`Provider ${adapter.id} supports only the ${adapter.transports.join(', ')} transport; --transport ${opts.transport} is not available for it.`);
-  }
-  if (opts.syncClaudePermissions !== 'off') {
-    usage(`Provider ${adapter.id} cannot apply synced Claude Code permission rules, and running without them would widen the run. Hint: Set sync_claude_permissions to off for ${name} runs, or use --provider agy.`);
-  }
-  if (opts.enforce === 'client') {
-    if (!opts.readOnly) {
-      usage(`Provider ${adapter.id} cannot run under client enforcement (it needs AGY's ACP permission requests). Hint: Set enforcement to agy for ${name} runs, or use --provider agy.`);
-    }
-    opts.enforce = 'agy';
-  }
-  if ((opts.maxTokens !== null || opts.maxCost !== null) && !adapter.liveUsage) {
-    const which = [opts.maxTokens !== null ? `--max-tokens ${opts.maxTokens}` : null, opts.maxCost !== null ? `--max-cost ${opts.maxCost}` : null].filter(Boolean).join(' and ');
-    usage(`Provider ${adapter.id} reports token usage only after the turn has ended, so ${which} could not stop the run; it was refused rather than run without the budget. Hint: Run it without a token or cost budget (clear max_tokens and max_cost in the plugin configuration if they are set there), or use --provider agy, copilot or opencode.`);
-  }
-  if (opts.agent && !adapter.features.agent) usage(`Provider ${adapter.id} does not support --agent.`);
-  if (opts.effort && !adapter.features.effort) usage(`Provider ${adapter.id} does not support --effort.`);
-  if (opts.addDirs.length > 0 && !adapter.features.addDir) usage(`Provider ${adapter.id} does not support --add-dir.`);
-  if (opts.allowUrl && !adapter.features.allowUrl) usage(`Provider ${adapter.id} cannot allow URL fetches in read-only mode; drop --allow-url.`);
-  if ((opts.resume || opts.resumeLast) && !adapter.features.resume) usage(`Provider ${adapter.id} does not support resuming a session.`);
-  const mode = opts.readOnly ? 'read-only' : 'workspace-write';
-  const support = adapter.modes[mode];
-  if (!support.supported) {
-    fail(
-      `Provider ${adapter.id} cannot enforce ${mode} mode: ${support.enforcement}. The run was refused rather than started without that protection.`,
-      mode === 'read-only' ? EXIT.USAGE_ERROR : EXIT.AUTO_UNAVAILABLE,
-      mode === 'read-only' ? 'USAGE_ERROR' : 'AUTO_UNAVAILABLE',
-    );
-  }
-  if (opts.allowUnsandboxed) {
-    preWarnings.push('--allow-unsandboxed applies only to AGY client enforcement and was ignored');
-    opts.allowUnsandboxed = false;
-  }
-  if (opts.explicit.autoRoute) preWarnings.push(`--auto-route applies only to AGY and was ignored for ${adapter.id}`);
-  if (opts.answerDir !== null) opts.answerDir = null;
-  if (opts.allowSlashCommands) {
-    preWarnings.push(`--allow-slash-commands applies only to AGY and was ignored for ${adapter.id}`);
-    opts.allowSlashCommands = false;
   }
 }
 
@@ -309,13 +238,13 @@ export function reconcileRequestedEffort(opts, preWarnings) {
 // Returns the provenance label for the envelope, or null when not requested.
 export function resolveResumeLast(opts, cacheDir, absCwd, preWarnings) {
   if (!opts.resumeLast) return null;
-  const provider = opts.provider ?? 'agy';
-  // A session id only means something to the CLI that created it; entries
-  // written before providers existed are AGY runs.
+  // A session id only means something to the CLI that created it, so an
+  // entry whose provider field names another CLI is skipped. Entries without
+  // the field are AGY runs.
   const lastEntry = cacheDir
     ? listRuns(cacheDir, { cwd: absCwd, limit: Infinity }).find((e) => {
       const cid = e.conversation_id ?? e.conversationId;
-      return (e.provider ?? 'agy') === provider && typeof cid === 'string' && cid.trim().length > 0;
+      return (e.provider ?? 'agy') === 'agy' && typeof cid === 'string' && cid.trim().length > 0;
     }) ?? null
     : null;
   const lastId = lastEntry?.conversation_id ?? lastEntry?.conversationId ?? null;

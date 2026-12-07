@@ -245,7 +245,7 @@ function makeNeutralDir(env = process.env) {
  * Runs a CLI's version, help, configuration or listing command from a new
  * empty directory that is removed afterwards. These commands load project
  * configuration from their working directory as a run does (workspace MCP
- * servers, a Gemini project `.env`, Codex and Copilot project folders), and
+ * servers and settings), and
  * the directory the wrapper was started in is usually a repository.
  *
  * @param {{ command: string, prefixArgs: string[] }} resolved

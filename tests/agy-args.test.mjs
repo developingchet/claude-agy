@@ -560,3 +560,36 @@ test('54. --json-schema keywords without local enforcement are rejected', () => 
   }
   assert.equal(validateSchemaSupport({ type: 'object', properties: { multipleOf: { type: 'number', exclusiveMinimum: 0 } } }).valid, true);
 });
+
+test('--provider is refused with a usage error by every command that once took it', async () => {
+  await withTempDir(async (dir) => {
+    const promptPath = writePromptFile(dir, 'Reply with exactly: OK');
+    const marker = path.join(dir, 'spawned.log');
+    const commands = [
+      ['run', '--provider', 'codex', '--prompt-file', promptPath, '--cwd', dir],
+      ['run', '--provider=agy', '--prompt-file', promptPath, '--cwd', dir],
+      ['doctor', '--provider', 'gemini'],
+      ['models', '--provider', 'codex'],
+      ['route', '--provider', 'copilot', '--prompt', 'Fix the typo.'],
+      ['task', '--provider', 'opencode', '--prompt', 'Fix the typo.', '--cwd', dir],
+      ['fanout', '--provider', 'codex', '--tasks', path.join(dir, 'tasks.json'), '--cwd', dir],
+      ['review', '--provider', 'codex', '--cwd', dir],
+      ['task', '--prompt', 'Fix the typo.', '--cwd', dir, '--', '--provider', 'codex'],
+    ];
+    for (const args of commands) {
+      const label = args.join(' ');
+      const res = await runWrapperAsync(args, { cwd: dir, env: { FAKE_AGY_SPAWN_MARKER: marker } });
+      assert.equal(res.code, EXIT.USAGE_ERROR, `${label}\n${res.stdout}${res.stderr}`);
+      assert.match(res.json.error, /--provider is not supported: this plugin delegates only to AGY/, label);
+    }
+    assert.equal(fs.existsSync(marker), false, 'agy was never started');
+  });
+});
+
+test('review refuses a provider-qualified reviewer name', async () => {
+  await withTempDir(async (dir) => {
+    const res = await runWrapperAsync(['review', '--diff', 'HEAD', '--reviewers', 'codex:gpt-5.4-mini', '--cwd', dir], { cwd: dir });
+    assert.equal(res.code, EXIT.USAGE_ERROR, res.stdout + res.stderr);
+    assert.match(res.json.error, /Invalid model name: codex:gpt-5\.4-mini\. Hint: Name an AGY model; this plugin delegates only to AGY\./);
+  });
+});

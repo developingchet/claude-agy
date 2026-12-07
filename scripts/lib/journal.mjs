@@ -11,8 +11,8 @@ const RETRYABLE_WIN_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
 // The ids a conversation can be resumed with: the same rule as the Mod's
 // resume link (hooks/run-detail.mjs), which also satisfies `--resume` (no
-// leading "-", no whitespace or NUL). An id is passed to a provider CLI as an
-// argument, so one read back from runs.jsonl must never parse as a flag.
+// leading "-", no whitespace or NUL). An id is passed to agy as an argument,
+// so one read back from runs.jsonl must never parse as a flag.
 export const CONVERSATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 /**
@@ -379,8 +379,8 @@ function countOf(value) {
 }
 
 /**
- * Counts a run's journal entry keeps from its envelope: token usage when the
- * provider reported it, permission denials, policy violations and warnings.
+ * Counts a run's journal entry keeps from its envelope: token usage when
+ * agy reported it, permission denials, policy violations and warnings.
  * Only numbers are kept, never response, prompt or path text, so the journal
  * stays free of workspace content.
  * @param {any} envelope

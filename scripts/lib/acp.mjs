@@ -97,7 +97,7 @@ import { contextMcpToolName, sessionMcpServers } from './context/mcp-launch.mjs'
  * @property {Error | null} spawnError
  * @property {string[]} warnings
  * @property {number} durationMs
- * @property {unknown} [clientPolicy]  Client enforcement report, added by the caller.
+ * @property {import('./client-enforcement.mjs').ClientPolicyReport | null} [clientPolicy]  Client enforcement report, added by the caller.
  */
 
 const CANCEL_GRACE_MS = 2000;

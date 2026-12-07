@@ -26,9 +26,6 @@ import {
 import { loadAndValidateJsonSchema, loadPluginUserConfig } from './plugin-config.mjs';
 import { killProcessTree } from './process-tree.mjs';
 import { createProgressTracker, createStreamProgressEmitter } from './progress.mjs';
-import { getProvider } from './providers/index.mjs';
-import { classifyProviderOutcome } from './providers/classify.mjs';
-import { prepareProvider, runProviderTransport } from './providers/run.mjs';
 import { createIsolatedSnapshot } from './review.mjs';
 import { buildAgyArgs, loadPromptText, parseRunArgs } from './run-args.mjs';
 import { captureDiffGuard, withRunDiff } from './run-diff.mjs';
@@ -44,7 +41,6 @@ import {
 import {
   acquireResumeLock,
   applyPluginDefaults,
-  applyProviderPolicy,
   assertAcpTransportPolicy,
   assertBudgetTransport,
   buildDiffPrompt,
@@ -184,7 +180,6 @@ function prepareRunGit(absCwd, opts, preWarnings) {
 
 function progressMeta(opts) {
   return {
-    provider: opts.provider ?? 'agy',
     mode: runModeLabel(opts),
     transport: opts.transport,
     conversationId: opts.resume,
@@ -240,18 +235,11 @@ export async function cmdRun(argv) {
     preWarnings.push(...pluginCfg.warnings);
   }
   applyPluginDefaults(opts, pluginCfg, preWarnings);
-  const adapter = getProvider(opts.provider);
-  const isAgy = adapter.id === 'agy';
-  applyProviderPolicy(opts, adapter, preWarnings);
-  /** @type {ReturnType<typeof loadSyncedPermissions>} */
-  let syncedPerms = null;
-  if (isAgy) {
-    resolveEnforcement(opts, preWarnings);
-    assertAcpTransportPolicy(opts);
-    assertBudgetTransport(opts);
-    syncedPerms = loadSyncedPermissions(opts, absCwd, homeDir, preWarnings);
-    reconcileRequestedEffort(opts, preWarnings);
-  }
+  resolveEnforcement(opts, preWarnings);
+  assertAcpTransportPolicy(opts);
+  assertBudgetTransport(opts);
+  const syncedPerms = loadSyncedPermissions(opts, absCwd, homeDir, preWarnings);
+  reconcileRequestedEffort(opts, preWarnings);
 
   const promptText = await loadPromptText(opts);
   const cacheDir = resolveCacheDirForIo();
@@ -273,42 +261,27 @@ export async function cmdRun(argv) {
 
   try {
     const absCancelFile = opts.cancelFile !== null ? validateFilePath(opts.cancelFile, '--cancel-file') : null;
-    /** @type {ReturnType<typeof resolveAgyBinary> | null} */
-    let resolved = null;
-    /** @type {Record<string, string | undefined> | null} */
-    let cleanEnv = null;
-    /** @type {string | null} */
-    let agyVersion = null;
-    /** @type {{ flag: boolean, required: boolean } | null} */
-    let sandbox = null;
-    /** @type {ReturnType<typeof prepareProvider> | null} */
-    let prepared = null;
-    if (isAgy) {
-      resolved = resolveAgyBinary();
-      cleanEnv = buildCleanEnv();
-      const probeCtx = { resolved, cleanEnv, cacheDir, homeDir };
-      if (opts.model) resolveRequestedModel(opts, probeCtx, preWarnings);
-      const sandboxNeed = opts.enforce === 'client' ? (opts.allowUnsandboxed ? 'optional' : 'required') : null;
-      agyVersion = opts.readOnly ? null : checkAutoPreflight(probeCtx, preWarnings, { sandbox: sandboxNeed });
-      sandbox = sandboxNeed
-        ? { flag: checkSandboxCapability(probeCtx, sandboxNeed, preWarnings), required: sandboxNeed === 'required' }
-        : null;
-      const generatesSettings = opts.readOnly || opts.syncClaudePermissions !== 'off'
-        || (opts.transport !== 'acp' && opts.autoRoute === 'settings');
-      if (generatesSettings) checkSettingsCapability(probeCtx);
-    } else {
-      prepared = prepareProvider(adapter, opts, cacheDir);
-      cleanEnv = prepared.cleanEnv;
-    }
+    const resolved = resolveAgyBinary();
+    const cleanEnv = buildCleanEnv();
+    const probeCtx = { resolved, cleanEnv, cacheDir, homeDir };
+    if (opts.model) resolveRequestedModel(opts, probeCtx, preWarnings);
+    const sandboxNeed = opts.enforce === 'client' ? (opts.allowUnsandboxed ? 'optional' : 'required') : null;
+    const agyVersion = opts.readOnly ? null : checkAutoPreflight(probeCtx, preWarnings, { sandbox: sandboxNeed });
+    const sandbox = sandboxNeed
+      ? { flag: checkSandboxCapability(probeCtx, sandboxNeed, preWarnings), required: sandboxNeed === 'required' }
+      : null;
+    const generatesSettings = opts.readOnly || opts.syncClaudePermissions !== 'off'
+      || (opts.transport !== 'acp' && opts.autoRoute === 'settings');
+    if (generatesSettings) checkSettingsCapability(probeCtx);
     // Settled once the model is resolved and before anything is launched: a
     // cost budget needs a priced model, and a quota below --min-quota
     // refuses the run (exit 18).
-    const budgetPlan = resolveBudgetPlan({ opts, providerId: adapter.id, env: process.env, warnings: preWarnings });
+    const budgetPlan = resolveBudgetPlan({ opts, env: process.env, warnings: preWarnings });
     // Decided before any turn starts: a host that cannot contain the run
     // refuses it (exit 17) instead of running the CLI uncontained.
     const containPlan = prepareContainment({
       mode: opts.contain ?? 'off',
-      provider: adapter.id,
+      profile: 'agy',
       env: cleanEnv,
       homeDir: typeof cleanEnv.HOME === 'string' && cleanEnv.HOME.trim() ? cleanEnv.HOME.trim() : os.homedir(),
       platform: containmentPlatform(process.env),
@@ -360,27 +333,9 @@ export async function cmdRun(argv) {
       opts, resolved, execCwd, effectivePrompt, cleanEnv, absCancelFile, absAddDirs, parsedSchema, validatedSchema,
       syncedPerms, preWarnings, progressTracker, streamProgress, journal, homeDir, sandbox, wrapSpawn, budgetPlan,
     };
-    let run;
-    if (!isAgy) {
-      run = await runProviderTransport({
-        adapter,
-        prepared: /** @type {ReturnType<typeof prepareProvider>} */ (prepared),
-        opts, execCwd, absAddDirs, effectivePrompt, absCancelFile, parsedSchema, preWarnings, wrapSpawn,
-        hooks: {
-          budget: budgetPlan?.meter ?? null,
-          onChildPid: (pid, startedAtMs) => streamProgress?.emitChildPid(pid, startedAtMs),
-          onInit: (cid) => journal.recordInit(cid),
-          onEvent: (ev, stepsSeen) => {
-            progressTracker?.onStreamEvent(ev, stepsSeen);
-            streamProgress?.onStreamEvent(ev, stepsSeen);
-          },
-        },
-      });
-    } else if (opts.transport === 'acp') {
-      run = await runAcpTransport(turnCtx);
-    } else {
-      run = await runStreamJsonTransport(turnCtx);
-    }
+    const run = opts.transport === 'acp'
+      ? await runAcpTransport(turnCtx)
+      : await runStreamJsonTransport(turnCtx);
 
     const changedFiles = opts.noGitDiff ? null : collectChangedFiles(isolatedSnap, preGit, absCwd, opts.readOnly, gitCtx);
     if (changedFiles?.git_config_changed) {
@@ -390,14 +345,12 @@ export async function cmdRun(argv) {
     const quarantine = quarantineCreatedConfig(containPlan);
     preWarnings.push(...quarantineWarnings(quarantine));
     const createdConfigFiles = quarantine.failed.map((f) => f.path);
-    const baseOutcome = isAgy
-      ? applyClientOutcome(
-        classifyOutcome({ ...run, parsedSchema, readOnly: opts.readOnly }),
-        run.clientPolicy ?? null,
-      )
-      : classifyProviderOutcome(adapter, run, { parsedSchema, readOnly: opts.readOnly });
+    const baseOutcome = applyClientOutcome(
+      classifyOutcome({ ...run, parsedSchema, readOnly: opts.readOnly }),
+      'clientPolicy' in run ? run.clientPolicy ?? null : null,
+    );
     const outcome = applyBudgetOutcome(baseOutcome, budgetPlan, {
-      budgetStopped: Boolean(run.budgetStopped),
+      budgetStopped: 'budgetStopped' in run && run.budgetStopped,
       conversationId: run.result?.conversation_id ?? run.conversationId ?? null,
     });
     const budget = budgetPlan ? budgetReport(budgetPlan) : null;
@@ -414,8 +367,6 @@ export async function cmdRun(argv) {
     const builtEnvelope = buildRunEnvelope({
       opts, run, outcome, output, changedFiles, responseNonce, modeLabel, finalConvId, finalModel,
       agyVersion, resumedFrom, diffSummary, syncedPerms, absCwd, durationMs,
-      providerVersion: prepared?.version ?? null,
-      providerModeEnforcement: isAgy ? null : adapter.modes[prepared?.mode ?? 'read-only'].enforcement,
       containment: containmentProvenance(containPlan, { createdConfigFiles, quarantinedConfigFiles: quarantine.quarantined }),
       budget,
     });

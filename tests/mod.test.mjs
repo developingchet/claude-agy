@@ -14,6 +14,7 @@ import {
   resumeInstruction,
   summarizeEnvelope,
 } from '../hooks/run-detail.mjs';
+import { AGY_FORBIDDEN_FLAGS } from '../scripts/lib/run-args.mjs';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(THIS_DIR, '..');
@@ -1601,46 +1602,36 @@ test('Mod 9c. configured budgets are forwarded as run flags; zero means none', a
   });
 });
 
-test('Mod 10. an "AGY provider:" header selects the provider CLI and keeps AGY-only defaults out of its run', async () => {
+test('Mod 10. an "AGY provider:" header is refused without launching a run', async () => {
   await withTempDir(async (dir) => {
-    const h = createModHarness({
-      cwd: dir,
-      tempDir: dir,
-      options: { default_model: 'neon', default_effort: 'high', default_transport: 'acp', default_agent: 'helper' },
-      extraEnv: { CODEX_BIN: path.join(THIS_DIR, 'fakes', 'fake-codex.mjs'), CLAUDE_AGY_CACHE_DIR: path.join(dir, 'cache') },
-    });
-    const task = 'AGY provider: codex\nAGY model: gpt-5.4-mini\nReview README.md.';
+    const h = createModHarness({ cwd: dir, tempDir: dir, extraEnv: { CLAUDE_AGY_CACHE_DIR: path.join(dir, 'cache') } });
     await h.dispatch('session.start', { cwd: dir, surface: 'terminal', isInteractive: true }, async (e) => e);
-    await h.dispatch('agent.spawn', { subagentType: 'agy:reviewer', prompt: task, cwd: dir }, async () => ({ agentId: 'codex-agent' }));
-    await h.dispatch('turn.start', { agentId: 'codex-agent', turnId: 'codex-turn', text: task }, async (e) => e);
-    const step = await h.dispatchStream('turn.step', { agentId: 'codex-agent', turnId: 'codex-turn', index: 0, model: 'test' }, async function* () { throw new Error('core'); });
-    const argv = h.processSpawns.at(-1).argv;
-    assert.equal(argv[argv.indexOf('--provider') + 1], 'codex');
-    assert.equal(argv[argv.indexOf('--model') + 1], 'gpt-5.4-mini');
-    assert.ok(argv.includes('--read-only'));
-    assert.equal(argv.includes('--effort'), false);
-    assert.equal(argv.includes('--agent'), false);
-    assert.equal(argv.includes('--answer-dir'), false);
-    assert.equal(h.processSpawns.at(-1).input, 'Review README.md.');
-    assert.match(step.result.answer, /OK/);
-    const runs = (await h.$.state.get({ plugin: 'agy', key: 'runs' })).value;
-    assert.equal(runs['codex-agent'].provider, 'codex');
+    for (const [i, value] of ['codex', 'agy'].entries()) {
+      const task = `AGY provider: ${value}\nAGY model: flash\nReview README.md.`;
+      const agentId = `provider-agent-${i}`;
+      await h.dispatch('agent.spawn', { subagentType: 'agy:reviewer', prompt: task, cwd: dir }, async () => ({ agentId }));
+      await h.dispatch('turn.start', { agentId, turnId: `turn-${i}`, text: task }, async (e) => e);
+      const launches = h.processSpawns.length;
+      const refused = await h.dispatchStream('turn.step', { agentId, turnId: `turn-${i}`, index: 0, model: 'test' }, async function* () { throw new Error('core'); });
+      assert.match(refused.result.answer, /AGY provider lines are not supported: this plugin delegates only to AGY/);
+      assert.equal(h.processSpawns.length, launches, `no run was launched for "${value}"`);
+    }
 
+    // Run state written by an older build may still carry a provider field.
     const spinnerHook = h.hooks.find((x) => x.eventName === 'ui.render' && x.filter?.component === 'Spinner');
     await h.$.state.set({ plugin: 'agy', key: 'runs' }, {
       'p-1': { agentId: 'p-1', role: 'reviewer', provider: 'gemini', status: 'running', toolUseId: 'tu-p-1', steps: 1, activeTool: 'read_file' },
     });
     const rendered = await spinnerHook.handler(h.$, { requestId: 'p-1', props: {} }, async (e) => e);
-    assert.match(rendered.props.message, /AGY reviewer via gemini: read_file/);
-
-    const bad = 'AGY provider: claude\nReview.';
-    await h.dispatch('agent.spawn', { subagentType: 'agy:reviewer', prompt: bad, cwd: dir }, async () => ({ agentId: 'bad-agent' }));
-    await h.dispatch('turn.start', { agentId: 'bad-agent', turnId: 'bad-turn', text: bad }, async (e) => e);
-    const launches = h.processSpawns.length;
-    const refused = await h.dispatchStream('turn.step', { agentId: 'bad-agent', turnId: 'bad-turn', index: 0, model: 'test' }, async function* () { throw new Error('core'); });
-    assert.match(refused.result.answer, /not supported/);
-    assert.equal(h.processSpawns.length, launches);
+    assert.match(rendered.props.message, /^AGY reviewer: read_file/);
   });
+});
+
+test('Mod 10b. the forbidden slash-command flags are exactly the wrapper\'s AGY_FORBIDDEN_FLAGS', () => {
+  const src = fs.readFileSync(path.join(REPO_ROOT, 'hooks', 'register.mjs'), 'utf8');
+  const block = /const FORBIDDEN_ARG_FLAGS = new Set\(\[([\s\S]*?)\]\);/.exec(src)?.[1] ?? '';
+  const modFlags = [...block.matchAll(/'(--[^']+)'/g)].map((m) => m[1]).sort();
+  assert.deepEqual(modFlags, [...AGY_FORBIDDEN_FLAGS].sort());
 });
 
 // ---------------------------------------------------------------------------
@@ -1723,7 +1714,9 @@ test('Mod 11a. the run detail keeps whole hunks of files no policy refused, with
   assert.equal(summarizeEnvelope({ ok: true, warnings: ['bidi \u202e text\u0007'] }).warnings[0], 'bidi text');
   assert.equal(summarizeEnvelope(null), null);
 
-  assert.match(resumeInstruction({ conversationId: 'conv-9', subagentType: 'agy:reviewer', provider: 'codex' }), /agy:reviewer.*"AGY resume: conv-9" and "AGY provider: codex"/);
+  const resume = resumeInstruction({ conversationId: 'conv-9', subagentType: 'agy:reviewer', provider: 'codex' });
+  assert.match(resume, /agy:reviewer.*the line "AGY resume: conv-9", then/);
+  assert.doesNotMatch(resume, /provider/i);
   assert.equal(resumeInstruction({ conversationId: 'bad id; rm -rf' }), null);
 });
 
@@ -1741,7 +1734,7 @@ test('Mod 11b. the run pane cancels, force-stops, resumes and drills into a run'
         startedAt: now - 5000, updatedAt: now, steps: 2, elapsedMs: 4200, transcript: ['[AGY step 2] edit_file (ACTIVE)'],
       },
       done: {
-        agentId: 'done', role: 'worker', subagentType: 'agy:worker', provider: 'agy', status: 'error', exitCode: 15,
+        agentId: 'done', role: 'worker', subagentType: 'agy:worker', status: 'error', exitCode: 15,
         conversationId: 'conv-done', model: 'flash', mode: 'client', transport: 'acp', updatedAt: now - 100,
         durationMs: 9100, transcript: ['[AGY step 1] write_file (DONE)'], detail: summarizeEnvelope(sampleEnvelope(dir)),
       },
@@ -1793,7 +1786,7 @@ test('Mod 11b. the run pane cancels, force-stops, resumes and drills into a run'
     tree = await renderPane({ bodyColumns: 100 });
     const text = treeText(tree);
     assert.deepEqual(buttonKeys(tree), ['agy-back', 'agy-resume:done']);
-    assert.match(text, /provider agy \| model flash \| mode client \| transport acp/);
+    assert.match(text, /^model flash \| mode client \| transport acp$/m);
     assert.match(text, /tokens: in 1,200 \| out 345 \| total 1,545/);
     assert.match(text, /Policy decisions \(1\)\nallow Read: README\.md \(rule, Read\(\*\)\)/);
     assert.match(text, /Policy violations \(1\)\ndeny write: .*\.env - refused/);
@@ -1858,9 +1851,9 @@ test('Mod 12. /agy-stats summarizes the run journal as text or JSON', async () =
     const recent = new Date(Date.now() - 3600 * 1000).toISOString();
     const old = new Date(Date.now() - 10 * 24 * 3600 * 1000).toISOString();
     const entries = [
-      { run_id: 'r1', provider: 'agy', model: 'flash', mode: 'auto', transport: 'stream-json', status: 'SUCCESS', exit_code: 0, duration_ms: 1000, started_at: recent, usage: { input_tokens: 100, output_tokens: 20 } },
+      { run_id: 'r1', model: 'flash', mode: 'auto', transport: 'stream-json', status: 'SUCCESS', exit_code: 0, duration_ms: 1000, started_at: recent, usage: { input_tokens: 100, output_tokens: 20 } },
       { run_id: 'r2', provider: 'codex', model: 'gpt-5.4-mini', mode: 'read-only', transport: 'stream-json', status: 'TIMEOUT', exit_code: 12, duration_ms: 3000, started_at: recent, error: 'Timed out', policy_denial_count: 1, policy_violation_count: 0, denied_action_count: 2 },
-      { run_id: 'r3', provider: 'agy', model: 'flash', mode: 'auto', transport: 'acp', status: 'SUCCESS', exit_code: 0, duration_ms: 5000, started_at: old },
+      { run_id: 'r3', model: 'flash', mode: 'auto', transport: 'acp', status: 'SUCCESS', exit_code: 0, duration_ms: 5000, started_at: old },
     ];
     fs.writeFileSync(path.join(cacheDir, 'runs.jsonl'), entries.map((entry) => `${JSON.stringify(entry)}\n`).join(''));
     const h = createModHarness({ cwd: dir, tempDir: dir, extraEnv: { CLAUDE_AGY_CACHE_DIR: cacheDir } });
@@ -1870,11 +1863,11 @@ test('Mod 12. /agy-stats summarizes the run journal as text or JSON', async () =
 
     const all = await h.dispatch('command.run', { command: 'agy-stats', args: '', origin, presentation }, async () => ({ text: 'core' }));
     assert.match(all.text, /^AGY stats \(all retained runs\): 3 runs, 2 succeeded, 1 failed/);
-    assert.match(all.text, /Providers: agy 2, codex 1/);
+    assert.doesNotMatch(all.text, /Provider/);
     assert.match(all.text, /Duration: median 3\.0s, p95 5\.0s, max 5\.0s \(3 finished runs\)/);
     assert.match(all.text, /Tokens: in 100, out 20, total 120 \(1 run recorded usage\)/);
     assert.match(all.text, /Policy: 1 permission denial\(s\), 0 violation\(s\), 2 denied action\(s\)/);
-    assert.match(all.text, /Recent failures:\n- r2 \[TIMEOUT\] \(exit 12, codex, gpt-5\.4-mini, 3\.0s, .*\) - Timed out/);
+    assert.match(all.text, /Recent failures:\n- r2 \[TIMEOUT\] \(exit 12, gpt-5\.4-mini, 3\.0s, .*\) - Timed out/);
 
     const week = await h.dispatch('command.run', { command: 'agy-stats', args: '--since 7d --json', origin, presentation }, async () => ({ text: 'core' }));
     const parsed = JSON.parse(week.text);
