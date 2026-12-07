@@ -4,7 +4,10 @@
 // --budget-tokens / --budget-cost), so the children together stay within the
 // budget up to the overshoot of each child's last step. Children running at
 // the same time split what is left between them; a child's unused share
-// returns to the pool when it ends. Once nothing is left no child starts.
+// returns to the pool when it ends. A child whose usage cannot be read (it
+// was killed or crashed before reporting) is counted as having spent its
+// whole share, so retries of a failing child cannot each spend a share
+// unaccounted. Once nothing is left no child starts.
 
 import { fail } from '../cli.mjs';
 import { MAX_TOKEN_BUDGET, validateCostBudget } from '../plugin-config.mjs';
@@ -62,6 +65,7 @@ export function createSharedBudget(opts) {
   let exhausted = false;
   let stopped = 0;
   let costUnknown = false;
+  let usageUnknown = false;
   /** @type {string[]} */
   const skipped = [];
 
@@ -103,7 +107,8 @@ export function createSharedBudget(opts) {
       return r;
     },
     /**
-     * Release a reservation and count what the child used.
+     * Release a reservation and count what the child used. Usage the child
+     * did not report counts as its whole share.
      * @param {Reservation | null} r
      * @param {any} envelope the child's envelope
      */
@@ -111,9 +116,16 @@ export function createSharedBudget(opts) {
       if (!active || !r) return;
       running.delete(r.id);
       const u = childUsage(envelope);
-      used.tokens += u.tokens ?? 0;
+      if (u.tokens !== null) used.tokens += u.tokens;
+      else if (r.tokens !== null) {
+        used.tokens += r.tokens;
+        usageUnknown = true;
+      }
       if (u.cost_usd !== null) used.cost_usd = floorMicro(used.cost_usd + u.cost_usd + 1e-9);
-      else if (limits.cost_usd !== null && (u.tokens ?? 0) > 0) costUnknown = true;
+      else if (r.cost_usd !== null && (u.tokens === null || u.tokens > 0)) {
+        used.cost_usd = floorMicro(used.cost_usd + r.cost_usd + 1e-9);
+        costUnknown = true;
+      }
       // A child stopped by its share, or a task whose own children were.
       if (envelope?.exit_code === 18 || envelope?.budget?.exhausted || envelope?.budget?.children_stopped) stopped += 1;
     },
@@ -163,6 +175,7 @@ export function createSharedBudget(opts) {
         children_stopped: stopped,
         ...(skipped.length ? { skipped } : {}),
         ...(costUnknown ? { cost_incomplete: true } : {}),
+        ...(usageUnknown ? { usage_incomplete: true } : {}),
       };
     },
   };

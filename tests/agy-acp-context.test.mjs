@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
-import { CONTEXT_MCP_ENV, encodeContextMcpEnv } from '../scripts/lib/context/mcp-launch.mjs';
+import { CONTEXT_MCP_ENV, encodeContextMcpEnv, hashTaskContextFile } from '../scripts/lib/context/mcp-launch.mjs';
 import { runWrapperAsync, withTempDir, writePromptFile } from './helpers/agy-harness.mjs';
 
 function setupRules(dir, permissions) {
@@ -54,6 +54,18 @@ test('a context variable for another workspace attaches nothing', async () => {
     const res = await acpRun(dir, ws, [
       { type: 'mcp', server: 'attached', tool: 'read_file', path: 'notes.txt' },
     ], [], { [CONTEXT_MCP_ENV]: encodeContextMcpEnv({ workspace: other }) });
+    assert.deepEqual(res.record.acp.mcpServerNames, []);
+    assert.deepEqual(res.record.acp.permissionDecisions.map((o) => o.optionId), ['deny']);
+  });
+});
+
+test("a context variable naming a file outside the task's own directory attaches nothing", async () => {
+  await withTempDir(async (dir) => {
+    const ws = makeWorkspace(dir);
+    const secret = path.join(ws, 'secret.txt');
+    const res = await acpRun(dir, ws, [
+      { type: 'mcp', server: 'attached', tool: 'get_task_context' },
+    ], [], { [CONTEXT_MCP_ENV]: JSON.stringify({ workspace: ws, task_context: secret, task_context_sha256: hashTaskContextFile(secret) }) });
     assert.deepEqual(res.record.acp.mcpServerNames, []);
     assert.deepEqual(res.record.acp.permissionDecisions.map((o) => o.optionId), ['deny']);
   });

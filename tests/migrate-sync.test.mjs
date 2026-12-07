@@ -5,6 +5,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
+import { migrationDestinationRoot, removableNamespaceRoot } from '../scripts/lib/migrate/destination-guard.mjs';
+import { classifyFileWrites, filterEntryOperations } from '../scripts/lib/migrate/sync-classify.mjs';
+import { normalizePathForCompare, sha256Hex } from '../scripts/lib/migrate/fs-utils.mjs';
 import {
   buildSyntheticFixture,
   runMigrateCli,
@@ -407,4 +410,82 @@ test('migrate, edit a source, sync, apply and uninstall restores a clean profile
     assert.equal(fs.existsSync(path.join(fx.repoCircular, '.agents')), false);
     assert.equal(sync(fx).code, 1, 'with the migration rolled back, sync points to a normal migration again');
   });
+});
+
+function destinationPaths(dir) {
+  const homeDir = path.join(dir, 'home');
+  const geminiConfigDir = path.join(homeDir, '.gemini', 'config');
+  return {
+    homeDir,
+    geminiConfigDir,
+    geminiCliSettingsPath: path.join(homeDir, '.gemini', 'antigravity-cli', 'settings.json'),
+    pluginsDir: path.join(geminiConfigDir, 'plugins'),
+  };
+}
+
+test('repository destinations are its .agents directory and AGENTS.md, and sync removes only from migration namespaces', async () => {
+  await withTempDir(async (dir) => {
+    const paths = destinationPaths(dir);
+    const repo = path.join(dir, 'work', 'repo');
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    assert.equal(migrationDestinationRoot(path.join(repo, '.agents', 'mcp_config.json'), paths), repo);
+    assert.equal(migrationDestinationRoot(path.join(repo, 'AGENTS.md'), paths), repo);
+    assert.equal(migrationDestinationRoot(path.join(repo, 'README.md'), paths), null, 'no other file of a repository is a destination');
+
+    const project = path.join(repo, '.agents', 'plugins', 'claude-project');
+    assert.equal(removableNamespaceRoot(path.join(project, 'skills', 'x', 'SKILL.md'), paths, [repo]), project);
+    assert.equal(removableNamespaceRoot(path.join(repo, '.agents', 'plugins', 'other', 'x.md'), paths, [repo]), null);
+    const plugin = path.join(paths.pluginsDir, 'claude-tools');
+    assert.equal(removableNamespaceRoot(path.join(plugin, 'skills', 'a.md'), paths, []), plugin);
+    assert.equal(removableNamespaceRoot(path.join(paths.pluginsDir, 'other', 'a.md'), paths, []), null);
+    assert.equal(removableNamespaceRoot(plugin, paths, []), null, 'the namespace directory itself is not a file to remove');
+  });
+});
+
+test('sync reports a destination that is no regular file, a file edited on both sides and a new file', async () => {
+  await withTempDir(async (dir) => {
+    const paths = destinationPaths(dir);
+    const rules = path.join(paths.geminiConfigDir, 'rules');
+    const blocked = path.join(rules, 'blocked.md');
+    const edited = path.join(rules, 'edited.md');
+    const fresh = path.join(rules, 'fresh.md');
+    fs.mkdirSync(blocked, { recursive: true });
+    fs.writeFileSync(edited, 'user edit');
+    const op = (file, content) => ({ path: file, content, category: 'rules', detail: file });
+    const tracked = new Map([
+      [normalizePathForCompare(blocked), { path: blocked, sha256: sha256Hex(Buffer.from('old')), kind: 'created' }],
+      [normalizePathForCompare(edited), { path: edited, sha256: sha256Hex(Buffer.from('old')), kind: 'created' }],
+    ]);
+    const res = classifyFileWrites(
+      { files_to_write: [op(blocked, 'new'), op(edited, 'new'), op(fresh, 'new')], copied_plugin_files: [] },
+      tracked,
+      new Set(),
+      paths,
+    );
+    assert.deepEqual(res.report.conflicts.map((c) => [c.target, c.reason, c.take_source_allowed]), [
+      [blocked, 'the destination is not a regular file', false],
+      [edited, 'edited after migration and its source changed too', true],
+    ]);
+    assert.deepEqual(res.filesToWrite.map((f) => [f.path, f.action, f.sync_status]), [[fresh, 'create', 'added']]);
+  });
+});
+
+test('sync drops registry entries and AGENTS.md lines the user removed after the last apply', () => {
+  const registry = path.resolve('/w/.agents/skills.json');
+  const agentsMd = path.resolve('/w/AGENTS.md');
+  const merge = (entry) => ({ path: registry, path_key: 'skills', entry: { path: entry } });
+  const res = filterEntryOperations(
+    { json_merges: [merge('a'), merge('b')], permission_merges: [], agents_md_appends: [{ path: agentsMd, lines: ['- old', '- new'] }] },
+    {
+      modified_json_entries: [{ file: registry, path_key: 'skills', entry: { path: 'a' } }],
+      modified_permission_rules: [],
+      appended_lines: [{ file: agentsMd, line: '- old ' }],
+    },
+  );
+  assert.deepEqual(res.jsonMerges, [merge('b')]);
+  assert.deepEqual(res.agentsMdAppends, [{ path: agentsMd, lines: ['- new'] }]);
+  assert.deepEqual(res.userRemoved, [
+    { type: 'json_entry', target: registry, value: 'a' },
+    { type: 'agents_md_line', target: agentsMd, value: '- old' },
+  ]);
 });

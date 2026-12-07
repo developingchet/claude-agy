@@ -1,12 +1,12 @@
 // `models --provider <id>` and `doctor --provider <id>` for the providers
 // other than AGY. Both spend no quota: they run only the CLI's version, help
-// and model-listing commands.
+// and model-listing commands, each from a new empty directory with the
+// scrubbed run environment and project configuration switched off.
 
-import { runQuickSync } from '../binary.mjs';
 import { probeContainmentReadiness, probeProviderCapabilities } from '../capabilities.mjs';
 import { ANSI_ESCAPE_RE, CliError, EXIT, fail } from '../cli.mjs';
 import { resolveCacheDirForIo } from '../host-env.mjs';
-import { buildProviderEnv, detectProviderAmbientEnv, probeProvider } from './common.mjs';
+import { buildProviderEnv, detectProviderAmbientEnv, probeProvider, providerCommandEnv, runProviderCommandSync } from './common.mjs';
 import { getProvider } from './index.mjs';
 
 /** @typedef {import('./interface.mjs').ProviderAdapter} ProviderAdapter */
@@ -72,8 +72,8 @@ export function providerModelCatalog(providerId) {
     return fail(`${adapter.displayName} has no command that lists its models. Hint: Pass a model name the CLI documents with --model.`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
   }
   const resolved = adapter.resolveBinary();
-  const cleanEnv = buildProviderEnv(adapter.scrubEnvKeys);
-  const res = runQuickSync(resolved, [...modelsArgs], cleanEnv, 60000);
+  const commandEnv = providerCommandEnv(adapter, buildProviderEnv(adapter.scrubEnvKeys));
+  const res = runProviderCommandSync(resolved, [...modelsArgs], commandEnv, 60000);
   if (res.error && /** @type {NodeJS.ErrnoException} */ (res.error).code === 'ENOENT') {
     fail(res.error.message, EXIT.AGY_MISSING, 'AGY_MISSING');
   }

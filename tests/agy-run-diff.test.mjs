@@ -3,10 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
+import { boundDiff, refusedTargets, unquoteGitPath } from '../hooks/run-detail.mjs';
 import { listRuns } from '../scripts/lib/journal.mjs';
 import { captureDiffGuard, withRunDiff } from '../scripts/lib/run-diff.mjs';
-import { snapshotGitWorkspace, diffGitSnapshots } from '../scripts/lib/git-snapshot.mjs';
-import { initGitRepo, runWrapperAsync, withTempDir, writePromptFile } from './helpers/agy-harness.mjs';
+import { snapshotGitWorkspace, diffGitSnapshots, runGitSync } from '../scripts/lib/git-snapshot.mjs';
+import { initGitRepo, runGit, runWrapperAsync, withTempDir, writePromptFile } from './helpers/agy-harness.mjs';
 
 const AWS_KEY = 'AKIAABCDEFGHIJKLMNOP';
 
@@ -123,5 +124,92 @@ test('an uncontained run that plants a git filter gets no changed-file collectio
     assert.ok(res.json.warnings.some((w) => /changed git configuration, hooks or attributes/.test(w)), JSON.stringify(res.json.warnings));
     assert.deepEqual(cf.git_config_changed.map((p) => path.basename(p)).sort(), ['.gitattributes', 'config']);
     assert.equal(fs.existsSync(marker), false, 'the planted clean filter did not run');
+  });
+});
+
+test('git is never asked to diff a file a policy refused, and changed paths are read as literal pathspecs', () => {
+  return withTempDir(async (dir) => {
+    const repo = makeRepo(dir);
+    const pre = snapshotGitWorkspace(repo);
+    fs.appendFileSync(path.join(repo, 'app.js'), 'export const b = 2;\n');
+    fs.appendFileSync(path.join(repo, 'keep.js'), `export const key = '${AWS_KEY}';\n`);
+    // A name that, read as a pattern, would match keep.js.
+    fs.writeFileSync(path.join(repo, 'kee[p].js'), 'export const glob = 1;\n');
+    const cf = diffGitSnapshots(pre, snapshotGitWorkspace(repo));
+    const calls = [];
+    const spy = (cwd, args, env, opts) => {
+      calls.push(args);
+      return runGitSync(cwd, args, env, opts);
+    };
+    const envelope = { policy_decisions: [{ decision: 'deny', target: path.join(repo, 'keep.js') }] };
+    const out = withRunDiff(cf, envelope, { repoRoot: pre.repoRoot, baseHead: pre.head, runGit: spy });
+    assert.ok(calls.length > 0);
+    assert.ok(calls.every((args) => !args.includes('keep.js')), JSON.stringify(calls));
+    assert.ok(calls.filter((args) => !args.includes('--no-index')).every((args) => args[0] === '--literal-pathspecs'));
+    assert.ok(out.diff.includes('+++ b/app.js'));
+    assert.ok(out.diff.includes('+++ b/kee[p].js'));
+    assert.ok(!out.diff.includes('keep.js'));
+    assert.equal(out.diff_files_omitted, 1);
+  });
+});
+
+test('a refused file whose name git quotes in diff headers stays out of the bounded diff', () => {
+  // Git's C-style quoting, written as git prints it: \" for a quote, \\ for
+  // a backslash and octal bytes for non-ASCII characters.
+  const text = String.raw`diff --git "a/sec\"ret.txt" "b/sec\"ret.txt"
+index 1111111..2222222 100644
+--- "a/sec\"ret.txt"
++++ "b/sec\"ret.txt"
+@@ -1 +1 @@
+-old
++token=hidden
+diff --git "a/caf\303\251 \\ x.txt" "b/caf\303\251 \\ x.txt"
+--- "a/caf\303\251 \\ x.txt"
++++ "b/caf\303\251 \\ x.txt"
+@@ -1 +1 @@
+-a
++b
+diff --git a/app.js b/app.js
+--- a/app.js
++++ b/app.js
+@@ -1 +1 @@
+-x
++y
+`;
+  const eAcute = String.fromCharCode(0xe9);
+  const backslash = String.fromCharCode(0x5c);
+  const refused = refusedTargets({
+    policy_decisions: [
+      { decision: 'deny', target: 'sec"ret.txt' },
+      { decision: 'deny', target: `caf${eAcute} ${backslash} x.txt` },
+    ],
+  });
+  const bounded = boundDiff(text, refused);
+  assert.equal(bounded.omitted, 2);
+  assert.ok(!bounded.text.includes('hidden'));
+  assert.ok(!bounded.text.includes('caf'));
+  assert.ok(bounded.text.includes('+++ b/app.js'));
+  assert.equal(unquoteGitPath(String.raw`"a/sec\"ret.txt"`), 'a/sec"ret.txt');
+  assert.equal(unquoteGitPath(String.raw`"a/caf\303\251\ttab"`), `a/caf${eAcute}\ttab`);
+  assert.equal(unquoteGitPath('a/plain.txt'), 'a/plain.txt');
+  assert.equal(unquoteGitPath(String.raw`"a/bad\q"`), String.raw`"a/bad\q"`, 'an unknown escape is left as written');
+});
+
+test('a refused file whose name holds a double quote stays out of a real run diff', { skip: process.platform === 'win32' && 'Windows file names cannot hold a double quote' }, async () => {
+  await withTempDir(async (dir) => {
+    const repo = makeRepo(dir);
+    fs.writeFileSync(path.join(repo, 'sec"ret.txt'), 'old\n');
+    runGit(repo, ['add', '-A']);
+    runGit(repo, ['commit', '-q', '-m', 'quoted name']);
+    const pre = snapshotGitWorkspace(repo);
+    const guard = captureDiffGuard(repo);
+    fs.writeFileSync(path.join(repo, 'sec"ret.txt'), 'token=hidden\n');
+    fs.appendFileSync(path.join(repo, 'app.js'), 'export const b = 2;\n');
+    const cf = diffGitSnapshots(pre, snapshotGitWorkspace(repo));
+    const envelope = { policy_violations: [{ access: 'write', path: path.join(repo, 'sec"ret.txt'), decision: 'deny' }] };
+    const out = withRunDiff(cf, envelope, { repoRoot: pre.repoRoot, baseHead: pre.head, guard });
+    assert.ok(out.diff.includes('+++ b/app.js'));
+    assert.ok(!out.diff.includes('hidden'));
+    assert.equal(out.diff_files_omitted, 1);
   });
 });

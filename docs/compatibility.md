@@ -11,8 +11,8 @@ A mode marked "refused" is one the wrapper offers for that CLI but turns down on
 | CLI | Version tested | Recorded | Read-only | Write | ACP | Client enforcement | Sandbox | OS containment | Known issues |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Antigravity (`agy`) | 1.5.25 | 2026-12-07, win32 | yes | yes (Auto) | yes (Auto only) | yes | Auto mode's terminal sandbox on write runs; `agy acp --sandbox` under client enforcement | bwrap (Linux/WSL2); docker refused | [4](#agy) |
-| Codex (`codex`) | 0.124.0 | 2026-12-07, win32 | yes | yes | no | no | `--sandbox read-only` or `workspace-write` without network; the unelevated Windows sandbox on native Windows | bwrap (Linux/WSL2); docker refused | [2](#codex) |
-| Gemini CLI (`gemini`) | 0.39.0 | 2026-12-07, win32 | yes | yes | no | no | Write runs inside `--sandbox` (Docker, Podman or macOS Seatbelt); refused where none can start | bwrap (Linux/WSL2); docker refused | [3](#gemini) |
+| Codex (`codex`) | 0.124.0 | 2026-12-07, win32 | yes | yes | no | no | `--sandbox read-only` or `workspace-write` without network; the unelevated Windows sandbox on native Windows | bwrap (Linux/WSL2); docker refused | [3](#codex) |
+| Gemini CLI (`gemini`) | 0.39.0 | 2026-12-07, win32 | yes | yes | no | no | Write runs inside `--sandbox` (Docker, Podman or macOS Seatbelt); refused where none can start | bwrap (Linux/WSL2); docker refused | [4](#gemini) |
 | Copilot CLI (`copilot`) | 1.0.91 | 2026-12-07, win32 | yes | refused: build lacks `--sandbox` | no | no | Write runs inside the CLI's OS sandbox (`--sandbox`) | bwrap (Linux/WSL2); docker refused | [2](#copilot) |
 | opencode (`opencode`) | 2.0.32 | 2026-12-07, win32 | yes | no | no | no | None; the shell runs with the user's full authority, so write runs are refused | bwrap (Linux/WSL2); docker refused | [1](#opencode) |
 
@@ -23,7 +23,7 @@ Safety-relevant flags the wrapper checks in each CLI's help, and the flags in th
 | CLI (help command) | Present | Missing | Refused flags listed |
 | --- | --- | --- | --- |
 | `agy` (`--help`) | `--mode`, `--input-format`, `--output-format`, `--settings`, `--print-timeout`, `--add-dir`, `--disable-slash-commands`, `--sandbox`, `--json-schema`, `acp`, `acp --sandbox`, `acp --add-dir`, `acp --agent` | none | `--dangerously-skip-permissions`, `--mode`, `--settings` |
-| `codex` (`exec --help`) | `--add-dir`, `--cd`, `--config`, `--json`, `--model`, `--sandbox`, `--skip-git-repo-check` | none | `--config`, `--dangerously-bypass-approvals-and-sandbox`, `--disable`, `--enable`, `--full-auto`, `--ignore-rules`, `--local-provider`, `--oss`, `--profile`, `--sandbox` |
+| `codex` (`exec --help`) | `--add-dir`, `--cd`, `--config`, `--ignore-rules`, `--json`, `--model`, `--sandbox`, `--skip-git-repo-check` | none | `--config`, `--dangerously-bypass-approvals-and-sandbox`, `--disable`, `--enable`, `--full-auto`, `--ignore-rules`, `--local-provider`, `--oss`, `--profile`, `--sandbox` |
 | `gemini` (`--help`) | `--admin-policy`, `--allowed-mcp-server-names`, `--approval-mode`, `--include-directories`, `--model`, `--output-format`, `--resume`, `--sandbox` | none | `--accept-raw-output-risk`, `--admin-policy`, `--allowed-mcp-server-names`, `--allowed-tools`, `--approval-mode`, `--extensions`, `--include-directories`, `--policy`, `--raw-output`, `--sandbox`, `--yolo` |
 | `copilot` (`--help`) | `--allow-tool`, `--available-tools`, `--deny-tool`, `--disallow-temp-dir`, `--no-ask-user`, `--output-format`, `--prompt`, `--resume`, `--session-id` | `--sandbox` | `--add-github-mcp-tool`, `--add-github-mcp-toolset`, `--additional-mcp-config`, `--allow-all`, `--allow-all-mcp-server-instructions`, `--allow-all-paths`, `--allow-all-tools`, `--allow-all-urls`, `--allow-tool`, `--assisted-approval`, `--autopilot`, `--available-tools`, `--connect`, `--enable-all-github-mcp-tools`, `--enable-mcp-server`, `--excluded-tools`, `--experimental`, `--mcp-github-auth`, `--plugin-dir`, `--remote`, `--share`, `--share-gist`, `--yolo` |
 | `opencode` (`run --help`) | `--format`, `--model`, `--session`, `--standalone` | none | `--auto`, `--server` |
@@ -39,12 +39,14 @@ Safety-relevant flags the wrapper checks in each CLI's help, and the flags in th
 
 ### codex
 
-- **Commands run unsandboxed on native Windows unless the Windows sandbox is configured.** Seen on 0.124. Write runs set `windows.sandbox="unelevated"` and fail when that sandbox cannot start, rather than running commands outside it.
-- **Project `.codex/` configuration loads in trusted folders.** Seen on 0.124. Folder trust lives in user configuration the wrapper does not read, so a `.codex/config.toml` or `.codex/hooks.json` in the workspace or a parent refuses the run with exit `17`.
+- **Commands run unsandboxed on native Windows unless the Windows sandbox is configured.** Seen on 0.124. `--sandbox read-only` alone does not sandbox commands there. Read-only and write runs set `windows.sandbox="unelevated"` and fail when that sandbox cannot start, rather than running commands outside it.
+- **Exec-policy `allow` rules run matching commands outside the sandbox.** Seen on 0.124. Rules come from `~/.codex/rules/` and the `.codex/rules/` of a trusted project. Read-only runs pass `--ignore-rules` and are refused with exit `17` by a build without it; write runs keep the rules of the user.
+- **Project `.codex/` configuration loads in trusted folders.** Seen on 0.124. Folder trust lives in user configuration the wrapper does not read, so a `.codex/config.toml`, `.codex/hooks.json`, `.codex/rules/` or `.codex/agents/` (agent roles that can add MCP servers or change the sandbox) in the workspace or a parent refuses the run with exit `17`.
 
 ### gemini
 
-- **Headless runs always trust the folder.** Seen on 0.39. A workspace `.gemini/settings.json` loads, with its MCP servers, hooks and tool discovery commands. Read-only runs block every MCP server and point the CLI at generated system settings that turn hooks and discovery off; a project `.env` that sets CLI variables, or workspace include directories, refuse the run.
+- **Headless runs always trust the folder.** Seen on 0.39. A workspace `.gemini/settings.json` loads, with its MCP servers, hooks and tool discovery commands. Read-only runs block every MCP server and point the CLI at generated system settings that turn hooks and discovery off; workspace include directories refuse the run.
+- **A project `.env` is loaded into the environment of the CLI.** Seen on 0.39. The nearest `.gemini/.env` or `.env` above the workspace sets every variable not already set, before any setting, and reaches the shell, rg and git; `SANDBOX=1` from it skips the sandbox. A project environment file that sets any variable refuses read-only and write runs with exit `17`.
 - **Headless plan mode can switch the session to YOLO.** Seen on 0.39. `exit_plan_mode` is allowed headless, so the wrapper does not use plan mode; read-only runs use the default approval mode with an admin-tier policy that allows only read tools.
 - **`--admin-policy` is ignored when system policies are present.** Seen on 0.39. The CLI warns on stderr and continues; the wrapper stops the run with exit `17` when that warning appears.
 

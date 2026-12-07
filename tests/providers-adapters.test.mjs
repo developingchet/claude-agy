@@ -130,11 +130,42 @@ test('codex write runs use workspace-write without network and keep exec flags b
   assert.ok(args.includes('model_reasoning_effort="high"'));
   assert.ok(args.indexOf('--add-dir') < args.indexOf('resume'));
   assert.ok(args.indexOf('--sandbox') < args.indexOf('resume'));
-  assert.equal(args[args.indexOf('resume') + 1], 'thread-1');
+  assert.deepEqual(args.slice(-3), ['--', 'thread-1', '-']);
+  assert.ok(args.indexOf('--model') === -1 || args.indexOf('--model') < args.indexOf('--'));
+  assert.ok(!args.includes('--ignore-rules'), 'write runs keep the user\'s exec-policy rules');
   assert.equal(expectConversationId, 'thread-1');
   if (process.platform === 'win32') assert.ok(args.includes('windows.sandbox="unelevated"'));
   const err = cliErrorOf(() => getProvider('codex').buildArgs(baseInput({ effort: 'max' })));
   assert.equal(err.exitCode, EXIT.USAGE_ERROR);
+});
+
+test('codex read-only runs ignore exec-policy rules and ask for the Windows sandbox on native Windows', () => {
+  const { args } = getProvider('codex').buildArgs(baseInput());
+  assert.ok(args.includes('--ignore-rules'));
+  assert.ok(args.indexOf('--ignore-rules') < args.lastIndexOf('-'));
+  assert.equal(args.includes('windows.sandbox="unelevated"'), process.platform === 'win32');
+  assert.deepEqual(getProvider('codex').requiredHelpFlagsByMode?.['read-only'], ['--ignore-rules']);
+});
+
+test('a resume id that looks like a flag never reaches provider argv', () => {
+  for (const id of ['codex', 'gemini', 'copilot', 'opencode']) {
+    for (const resume of ['--dangerously-bypass-approvals-and-sandbox', '-x', 'a b', '']) {
+      const err = cliErrorOf(() => getProvider(id).buildArgs(baseInput({ resume: resume || ' ' })));
+      assert.equal(err.exitCode, EXIT.USAGE_ERROR, `${id} refuses ${JSON.stringify(resume)}`);
+    }
+  }
+});
+
+test('resume ids are passed after -- or in --flag=value form', () => {
+  const resume = '0f8fad5b-d9cb-469f-a165-70867728950e';
+  assert.deepEqual(getProvider('codex').buildArgs(baseInput({ resume })).args.slice(-3), ['--', resume, '-']);
+  const gemini = getProvider('gemini').buildArgs(baseInput({ resume })).args;
+  assert.ok(gemini.includes(`--resume=${resume}`));
+  assert.ok(!gemini.includes('--resume'));
+  assert.ok(getProvider('copilot').buildArgs(baseInput({ resume })).args.includes(`--resume=${resume}`));
+  const opencode = getProvider('opencode').buildArgs(baseInput({ resume })).args;
+  assert.ok(opencode.includes(`--session=${resume}`));
+  assert.ok(!opencode.includes('--session'));
 });
 
 test('gemini read-only runs write an admin-tier policy that allows only read tools', () => {
@@ -153,6 +184,25 @@ test('gemini read-only runs write an admin-tier policy that allows only read too
   const withUrl = getProvider('gemini').buildArgs(baseInput({ allowUrl: true }));
   const urlPolicy = fs.readFileSync(path.join(withUrl.args[withUrl.args.indexOf('--admin-policy') + 1], 'read-only.toml'), 'utf8');
   assert.match(urlPolicy, /"web_fetch"/);
+});
+
+test('every provider removes loader, git, ripgrep, shell start-up and sandbox variables from the child environment', () => {
+  const ambient = {
+    PATH: process.env.PATH ?? '',
+    LD_PRELOAD: '/tmp/x.so', LD_LIBRARY_PATH: '/tmp', DYLD_INSERT_LIBRARIES: '/tmp/x.dylib',
+    RIPGREP_CONFIG_PATH: '/tmp/rgrc', GIT_DIR: '/tmp/git', GIT_CONFIG_GLOBAL: '/tmp/gitconfig', GIT_SSH_COMMAND: 'x',
+    BASH_ENV: '/tmp/bashrc', ENV: '/tmp/shrc', SANDBOX: '1', SANDBOX_FLAGS: '-v /:/host', SEATBELT_PROFILE: 'permissive-open',
+    APP_MODE: 'dev',
+  };
+  for (const id of ['codex', 'gemini', 'copilot', 'opencode']) {
+    const env = buildProviderEnv(getProvider(id).scrubEnvKeys, ambient);
+    for (const key of Object.keys(ambient).filter((k) => k !== 'PATH' && k !== 'APP_MODE')) {
+      assert.ok(!(key in env), `${id} keeps ${key}`);
+    }
+    assert.equal(env.APP_MODE, 'dev');
+  }
+  const gemini = buildProviderEnv(getProvider('gemini').scrubEnvKeys, { BUILD_SANDBOX: '1', GEMINI_SANDBOX_PROXY_COMMAND: 'x', GEMINI_SANDBOX_IMAGE: 'y' });
+  assert.deepEqual(Object.keys(gemini).filter((k) => /SANDBOX/.test(k)), []);
 });
 
 test('gemini write runs use auto_edit inside the CLI sandbox', () => {

@@ -4,15 +4,17 @@
 // files, in a tree the sandboxed agent could write. A filter, diff driver or
 // fsmonitor the agent configured (.git/config, an included config file,
 // info/attributes, any .gitattributes, a repointed .git file) would make
-// that git call run the agent's command outside the sandbox. So the run
-// records the orchestration RepoGuard before it starts, keeps the
-// repository's config, hooks and attributes read-only inside the sandbox,
+// that git call run the agent's command outside the sandbox, and so would
+// the same files of a submodule (its config under .git/modules/, its
+// .gitattributes) if host git descended into it. So the run records the
+// orchestration RepoGuard before it starts, keeps the repository's and its
+// submodules' config, hooks and attributes read-only inside the sandbox,
 // runs every host git call with the orchestration hardening (private hooks
 // directory, fsmonitor off, empty global attributes, no inherited GIT_*
-// variables, the recorded git directory), and skips the post-run git calls
-// when a guarded file changed. Nested .gitattributes files can still be
-// written inside the sandbox; the guard sees them and the git calls are
-// skipped.
+// variables, submodules ignored, the recorded git directory), and skips the
+// post-run git calls when a guarded file changed. Nested .gitattributes
+// files of the repository itself can still be written inside the sandbox;
+// the guard sees them and the git calls are skipped.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -44,9 +46,24 @@ export function hardenedGitRunner(guard) {
 }
 
 /**
+ * @param {string} p
+ * @returns {boolean}
+ */
+function isFile(p) {
+  try {
+    return fs.lstatSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Files to mount read-only in the sandbox so the agent cannot change what
  * host git runs: the repository and worktree config, the hooks directory,
- * info/attributes, and the .git pointer file of a linked worktree.
+ * info/attributes, the .git pointer file of a linked worktree, and the
+ * guarded submodule files that exist (config, config.worktree and
+ * info/attributes under modules/, each submodule's .git pointer file and
+ * .gitattributes files).
  *
  * @param {RepoGuard} guard
  * @returns {string[]}
@@ -59,9 +76,10 @@ export function gitProtectPaths(guard) {
     path.join(guard.commonDir, 'info', 'attributes'),
   ];
   const dotGit = path.join(guard.root, '.git');
-  try {
-    if (fs.lstatSync(dotGit).isFile()) paths.push(dotGit);
-  } catch {}
+  if (isFile(dotGit)) paths.push(dotGit);
+  for (const p of guard.submoduleFiles ?? []) {
+    if (isFile(p) && !paths.includes(p)) paths.push(p);
+  }
   return paths;
 }
 

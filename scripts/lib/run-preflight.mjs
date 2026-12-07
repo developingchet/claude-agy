@@ -6,10 +6,10 @@ import {
 } from './binary.mjs';
 import { DOCTOR_HINT, EXIT, fail } from './cli.mjs';
 import { getModelCatalog } from './cmd-models.mjs';
-import { acquireConversationLock, listRuns } from './journal.mjs';
+import { acquireConversationLock, isConversationId, listRuns } from './journal.mjs';
 import { parseModelFamilyAlias, reconcileModelAndEffort, resolveModelAlias } from './models.mjs';
 import { loadClaudePermissions } from './permissions.mjs';
-import { tighterBudget } from './plugin-config.mjs';
+import { syncLooserThan, tighterBudget } from './plugin-config.mjs';
 import { collectGitDiffContext } from './review.mjs';
 import { isTestIsolation } from './util.mjs';
 
@@ -21,6 +21,7 @@ export function applyPluginDefaults(opts, pluginCfg, preWarnings) {
   }
   applyContainmentDefault(opts, pluginCfg);
   applyBudgetDefaults(opts, pluginCfg, preWarnings);
+  applyPolicyFloors(opts, pluginCfg);
   if (opts.provider !== 'agy') {
     applyNonAgyDefaults(opts, pluginCfg);
     return;
@@ -65,12 +66,6 @@ export function applyPluginDefaults(opts, pluginCfg, preWarnings) {
   if (!opts.explicit.agent && pluginCfg.resolved.default_agent) {
     opts.agent = pluginCfg.resolved.default_agent;
   }
-  if (!opts.explicit.syncClaudePermissions) {
-    opts.syncClaudePermissions = pluginCfg.resolved.sync_claude_permissions;
-  }
-  if (!opts.explicit.enforce) {
-    opts.enforce = pluginCfg.resolved.enforcement ?? 'agy';
-  }
   if (!opts.explicit.autoRoute) {
     opts.autoRoute = pluginCfg.resolved.auto_route ?? 'flag';
   }
@@ -93,6 +88,35 @@ function applyContainmentDefault(opts, pluginCfg) {
       EXIT.USAGE_ERROR,
       'USAGE_ERROR',
     );
+  }
+}
+
+// Client enforcement and permission sync configured in user settings or
+// CLAUDE_PLUGIN_OPTION_* are floors for every run: a flag may tighten them
+// but not lower them, so neither the caller nor flags passed through an
+// orchestration command can drop a policy the user set. A lower flag is
+// kept only where it loosens nothing: --enforce agy on a read-only run,
+// which is enforced through AGY --settings and never runs under client
+// enforcement; --sync-claude-permissions off for another provider, which
+// cannot apply synced rules (applyProviderPolicy refuses them); and
+// --sync-claude-permissions off under client enforcement, which applies the
+// Claude Code rules itself.
+function applyPolicyFloors(opts, pluginCfg) {
+  const usage = (/** @type {string} */ msg) => fail(msg, EXIT.USAGE_ERROR, 'USAGE_ERROR');
+  const enforcement = pluginCfg.resolved.enforcement ?? 'agy';
+  if (!opts.explicit.enforce) {
+    opts.enforce = enforcement;
+  } else if (opts.enforce !== 'client' && enforcement === 'client' && !opts.readOnly) {
+    usage(`--enforce ${opts.enforce} cannot lower enforcement "client" set in the plugin configuration. Hint: Drop --enforce, or change enforcement in user settings or CLAUDE_PLUGIN_OPTION_ENFORCEMENT.`);
+  }
+  const sync = pluginCfg.resolved.sync_claude_permissions ?? 'off';
+  if (!opts.explicit.syncClaudePermissions) {
+    opts.syncClaudePermissions = sync;
+  } else if (syncLooserThan(opts.syncClaudePermissions, sync)) {
+    const offAllowed = opts.syncClaudePermissions === 'off' && (opts.provider !== 'agy' || (opts.enforce === 'client' && !opts.readOnly));
+    if (!offAllowed) {
+      usage(`--sync-claude-permissions ${opts.syncClaudePermissions} cannot lower sync_claude_permissions "${sync}" set in the plugin configuration. Hint: Drop the flag, or change sync_claude_permissions in user settings or CLAUDE_PLUGIN_OPTION_SYNC_CLAUDE_PERMISSIONS; another provider's run takes --sync-claude-permissions off.`);
+    }
   }
 }
 
@@ -122,7 +146,7 @@ function applyBudgetDefaults(opts, pluginCfg, preWarnings) {
 
 // default_model, default_effort, default_agent and default_transport name AGY
 // models, agents and transports, so they configure AGY runs only. The policy
-// options still apply, so that a configured permission sync or client
+// floors still apply, so that a configured permission sync or client
 // enforcement is refused by applyProviderPolicy instead of silently dropped.
 function applyNonAgyDefaults(opts, pluginCfg) {
   if (!opts.explicit.timeout && pluginCfg.parsed.timeout) opts.timeout = pluginCfg.parsed.timeout;
@@ -130,8 +154,6 @@ function applyNonAgyDefaults(opts, pluginCfg) {
   if (!opts.explicit.digestWarnChars) opts.digestWarnChars = pluginCfg.parsed.digest_warn_chars;
   if (!opts.explicit.redact) opts.redact = pluginCfg.resolved.default_redact;
   if (!opts.explicit.noJournal) opts.noJournal = !pluginCfg.resolved.default_journal;
-  if (!opts.explicit.syncClaudePermissions) opts.syncClaudePermissions = pluginCfg.resolved.sync_claude_permissions;
-  if (!opts.explicit.enforce) opts.enforce = pluginCfg.resolved.enforcement ?? 'agy';
 }
 
 // Refuses every option a non-AGY provider cannot honour. Options that would
@@ -300,6 +322,16 @@ export function resolveResumeLast(opts, cacheDir, absCwd, preWarnings) {
   if (!lastId) {
     fail(
       `No previous conversation found for --resume-last in ${absCwd}. Hint: Run a task in this directory with journaling enabled first, or pass --resume <conversation_id>.`,
+      EXIT.USAGE_ERROR,
+      'USAGE_ERROR',
+    );
+  }
+  // The id is passed to the CLI as an argument; a journal entry that was
+  // edited or written by another build is refused rather than skipped, so an
+  // older conversation is never resumed in its place.
+  if (!isConversationId(lastId)) {
+    fail(
+      `The last journaled conversation for --resume-last in ${absCwd} has an id that is not a valid conversation id, so it was not resumed. Hint: Pass --resume <conversation_id>.`,
       EXIT.USAGE_ERROR,
       'USAGE_ERROR',
     );

@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { EXIT, emitJson, fail } from '../cli.mjs';
 import { resolveCacheDirForIo, validateDirectoryPath, validateFilePath } from '../host-env.mjs';
+import { assertNotPrivateFile } from '../context/workspace-fs.mjs';
 import { atomicWriteFile } from '../journal.mjs';
 import { isInsideRoot } from '../util.mjs';
 import { inspectRunPassthrough, parseFlags } from './args.mjs';
@@ -115,7 +116,9 @@ export function loadFanoutTasks(file) {
     return {
       id,
       prompt,
-      promptFile: promptFile ? validateFilePath(path.resolve(path.dirname(abs), promptFile), `task ${id}: prompt_file`) : null,
+      promptFile: promptFile
+        ? assertNotPrivateFile(validateFilePath(path.resolve(path.dirname(abs), promptFile), `task ${id}: prompt_file`), `task ${id}: prompt_file`)
+        : null,
       files: stringList(t.files, `task ${id}: files`),
       verify,
       provider: optString(t.provider, `task ${id}: provider`),

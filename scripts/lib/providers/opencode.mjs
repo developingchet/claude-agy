@@ -8,6 +8,8 @@
 //   https://opencode.ai/v2/docs/tools/
 //   https://github.com/anomalyco/opencode/blob/dev/packages/cli/src/run/noninteractive.ts
 //   https://github.com/anomalyco/opencode/blob/dev/packages/cli/src/server-process.ts
+//   https://github.com/Effect-TS/effect-smol/blob/main/packages/effect/src/unstable/cli/internal/lexer.ts
+//     (the CLI parser: `--name=value` keeps a value that starts with "-")
 //
 // opencode has no OS sandbox: "shell runs with the host user's filesystem,
 // process, and network authority". Workspace-write is therefore refused.
@@ -15,10 +17,13 @@
 // with its own configuration is never reached), ignore project configuration,
 // and pass a configuration whose `tool.use` policies deny every tool except
 // read, glob and grep. Policies only tighten, and in `run` without --auto every
-// remaining permission question is rejected.
+// remaining permission question is rejected. The session id is passed as
+// `--session=<id>`, so it is never read as a flag. `models` and the version
+// and help probes run from an empty directory with the same project-config
+// switches and a configuration that denies every tool.
 
 import { EXIT, fail } from '../cli.mjs';
-import { COMMON_USAGE_RE, asObject, resolveProviderBinary, textOf } from './common.mjs';
+import { COMMON_USAGE_RE, asObject, assertResumeId, resolveProviderBinary, textOf } from './common.mjs';
 import { PROVIDER_FORBIDDEN_FLAGS } from './forbidden-flags.mjs';
 import { defineProvider } from './interface.mjs';
 
@@ -31,6 +36,9 @@ const PERMISSION_TEXT_RE = /permission requested:\s*([^\s(;]+)[^\n]*auto-rejecti
 const AUTH_RE = /(?:auth_required|no (?:providers?|credentials) (?:configured|found)|not authenticated|unauthori[sz]ed|\b401\b|invalid api key|opencode auth login)/i;
 const QUOTA_RE = /(?:rate limit|\b429\b|quota|insufficient_quota|usage limit|too many requests|credits?)/i;
 const MODEL_RE = /(?:ProviderModelNotFoundError|Model unavailable|model-resolution error|model[^\n]{0,60}not (?:found|available)|Cannot select a variant)/i;
+
+// opencode reads project configuration unless both switches are set.
+const PROJECT_CONFIG_OFF = Object.freeze({ OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_CONFIG_PROJECT_DISABLE: '1' });
 
 /** @param {boolean} allowUrl */
 function readOnlyConfig(allowUrl) {
@@ -78,6 +86,10 @@ export default defineProvider({
     'AZURE_API_KEY', 'AZURE_RESOURCE_NAME', 'AWS_BEARER_TOKEN_BEDROCK',
     'GITHUB_TOKEN', 'GH_TOKEN', 'OPENCODE_API_KEY',
   ],
+  commandEnv: Object.freeze({
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({ policies: [{ action: 'tool.use', resource: '*', effect: 'deny' }] }),
+    ...PROJECT_CONFIG_OFF,
+  }),
   helpArgs: ['run', '--help'],
   requiredHelpFlags: ['--standalone', '--format', '--session', '--model'],
   resolveBinary: (opts = {}) => resolveProviderBinary({
@@ -92,7 +104,10 @@ export default defineProvider({
     }
     const args = ['run', '--standalone', '--format', 'json'];
     if (input.model) args.push('--model', input.model);
-    if (input.resume) args.push('--session', input.resume);
+    if (input.resume) {
+      assertResumeId('opencode', input.resume);
+      args.push(`--session=${input.resume}`);
+    }
     // A message that starts with "-" would be read as a flag.
     args.push(input.prompt.startsWith('-') ? ` ${input.prompt}` : input.prompt);
     return {
@@ -100,8 +115,7 @@ export default defineProvider({
       stdin: null,
       env: {
         OPENCODE_CONFIG_CONTENT: readOnlyConfig(input.allowUrl),
-        OPENCODE_DISABLE_PROJECT_CONFIG: '1',
-        OPENCODE_CONFIG_PROJECT_DISABLE: '1',
+        ...PROJECT_CONFIG_OFF,
       },
       expectConversationId: input.resume,
     };

@@ -123,7 +123,7 @@ export function classifyProviderOutcome(adapter, run, { parsedSchema = null, rea
       return {
         status: 'AUTO_UNAVAILABLE',
         exitCode: EXIT.AUTO_UNAVAILABLE,
-        error: `${name} could not start its sandbox, so the run was not continued without it${detail ? `: ${detail}` : ''}. Hint: Use --read-only, or set up the provider's sandbox.`,
+        error: `${name} could not start its sandbox, so the run was not continued without it${detail ? `: ${detail}` : ''}. Hint: ${readOnly ? 'Set up the provider\'s sandbox, or use another provider.' : 'Use --read-only, or set up the provider\'s sandbox.'}`,
       };
     }
   }

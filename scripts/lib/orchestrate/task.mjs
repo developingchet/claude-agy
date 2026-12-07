@@ -11,6 +11,7 @@ import path from 'node:path';
 import { EXIT, emitJson, fail } from '../cli.mjs';
 import { buildContextBundle, writeBundleFiles } from '../context/bundle.mjs';
 import { CONTEXT_MCP_ENV, encodeContextMcpEnv } from '../context/mcp-launch.mjs';
+import { assertNotPrivateFile } from '../context/workspace-fs.mjs';
 import { containmentPlatform, createSpawnWrapper, prepareContainment } from '../containment/index.mjs';
 import { buildCleanEnv, validateDirectoryPath, validateFilePath } from '../host-env.mjs';
 import { loadPluginUserConfig } from '../plugin-config.mjs';
@@ -83,7 +84,7 @@ function readTaskText(opts) {
   if ((opts.prompt === null) === (opts.promptFile === null)) fail('Specify exactly one of --prompt-file <path> and --prompt <text>');
   let text = opts.prompt;
   if (opts.promptFile !== null) {
-    const abs = validateFilePath(opts.promptFile, '--prompt-file');
+    const abs = assertNotPrivateFile(validateFilePath(opts.promptFile, '--prompt-file'), '--prompt-file');
     try { text = fs.readFileSync(abs, 'utf8'); } catch (err) { fail(`Cannot read --prompt-file: ${err.message}`); }
   }
   text = String(text).replace(/^﻿/, '');
@@ -98,7 +99,7 @@ function readTaskText(opts) {
  */
 function readSummary(file) {
   if (file === null) return null;
-  const abs = validateFilePath(file, '--summary-file');
+  const abs = assertNotPrivateFile(validateFilePath(file, '--summary-file'), '--summary-file');
   let st;
   try { st = fs.statSync(abs); } catch (err) { fail(`Cannot read --summary-file: ${err.message}`); }
   if (!st.isFile()) fail('--summary-file is not a file');

@@ -16,11 +16,12 @@
 // it. The JSON event stream is not documented for plain -p runs; the parser
 // reads the Copilot SDK session events, which the CLI also writes there.
 // Repository configuration that starts processes (MCP and LSP servers, hooks,
-// plugins, extensions) refuses the run (see workspace-config.mjs).
+// plugins, extensions) refuses the run (see workspace-config.mjs). Every
+// value goes in `--flag=value` form, so a resume id is never read as a flag.
 
 import crypto from 'node:crypto';
 import { EXIT, fail } from '../cli.mjs';
-import { COMMON_USAGE_RE, asObject, resolveProviderBinary, textOf } from './common.mjs';
+import { COMMON_USAGE_RE, asObject, assertResumeId, resolveProviderBinary, textOf } from './common.mjs';
 import { PROVIDER_FORBIDDEN_FLAGS } from './forbidden-flags.mjs';
 import { defineProvider } from './interface.mjs';
 import { assertNoCopilotRepoConfig } from './workspace-config.mjs';
@@ -82,6 +83,7 @@ export default defineProvider({
     // command sandbox, so they are refused in both modes.
     assertNoCopilotRepoConfig(input.cwd);
     const readOnly = input.mode === 'read-only';
+    if (input.resume) assertResumeId('Copilot CLI', input.resume);
     const sessionId = input.resume ?? crypto.randomUUID();
     const args = [
       `--prompt=${input.prompt}`,

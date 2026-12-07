@@ -7,18 +7,35 @@
 //   https://github.com/openai/codex/blob/rust-v0.124.0/codex-rs/exec/src/exec_events.rs
 //   https://github.com/openai/codex/blob/rust-v0.124.0/codex-rs/exec/src/lib.rs
 //   https://github.com/openai/codex/blob/rust-v0.124.0/codex-rs/utils/cli/src/shared_options.rs
+//   https://github.com/openai/codex/blob/rust-v0.124.0/codex-rs/core/README.md (Windows sandbox backends)
+//   https://github.com/openai/codex/blob/rust-v0.124.0/codex-rs/core/src/exec_policy.rs
+//   https://github.com/openai/codex/blob/rust-v0.124.0/codex-rs/core/src/config/agent_roles.rs
+//   `codex exec --help`, `codex exec resume --help`
 //
 // exec always runs with approval policy "never", so nothing waits for a
 // person. The sandbox is chosen explicitly on every run because the default
 // depends on the directory's trust entry. On native Windows the CLI runs
-// commands unsandboxed unless `windows.sandbox` is set, so workspace-write
-// there asks for the unelevated Windows sandbox and fails if it cannot start.
-// A `.codex/config.toml` or `.codex/hooks.json` in the working directory or a
-// parent refuses the run (see workspace-config.mjs).
+// commands unsandboxed unless `windows.sandbox` is set, in read-only runs as
+// much as in write runs, so every run there asks for the unelevated Windows
+// sandbox (the restricted-token backend, which enforces the legacy read-only
+// and workspace-write policies) and fails if it cannot start.
+//
+// Codex reads the workspace with shell commands (`ls`, `rg`, `sed -n`), so a
+// command_execution item is not a write and does not stop a read-only run. Those commands stay
+// inside the sandbox except when an exec-policy `allow` rule matches them,
+// which runs the command unsandboxed. Read-only runs therefore pass
+// --ignore-rules, which drops the user's and the project's `.rules` files
+// (administrator requirements still apply), and refuse a build without it.
+//
+// A `.codex/config.toml`, `.codex/hooks.json`, `.codex/rules/` or
+// `.codex/agents/` in the working directory or a parent refuses the run (see
+// workspace-config.mjs). A resumed session id is passed after `--`, so it is
+// never read as a flag.
 
 import { EXIT, fail } from '../cli.mjs';
 import {
   asObject,
+  assertResumeId,
   COMMON_AUTH_RE,
   COMMON_USAGE_RE,
   resolveProviderBinary,
@@ -80,7 +97,7 @@ export default defineProvider({
   modes: {
     'read-only': {
       supported: true,
-      enforcement: 'codex exec --sandbox read-only with approval policy never; file_change events stop the run; project .codex configuration refuses the run',
+      enforcement: 'codex exec --sandbox read-only with approval policy never and exec-policy rules ignored (unelevated Windows sandbox on native Windows); file_change events stop the run; project .codex configuration refuses the run',
     },
     'workspace-write': {
       supported: true,
@@ -95,20 +112,23 @@ export default defineProvider({
   scrubEnvKeys: ['OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN', 'OPENAI_BASE_URL', 'OPENAI_ORG_ID', 'OPENAI_PROJECT_ID'],
   helpArgs: ['exec', '--help'],
   requiredHelpFlags: ['--sandbox', '--json', '--model', '--config', '--add-dir', '--skip-git-repo-check', '--cd'],
+  requiredHelpFlagsByMode: { 'read-only': ['--ignore-rules'] },
   resolveBinary: (opts = {}) => resolveProviderBinary({
     id: 'codex', displayName: 'Codex', binEnvVar: 'CODEX_BIN', binName: 'codex', packageName: '@openai/codex',
   }, opts),
   buildArgs(input) {
-    // Project MCP servers and hooks start outside the command sandbox, so
-    // they are refused in both modes.
+    // Project MCP servers, hooks, exec-policy rules and agent roles reach
+    // outside the command sandbox, so they are refused in both modes.
     assertNoCodexProjectConfig(input.cwd);
     const readOnly = input.mode === 'read-only';
     // --sandbox, -C and --add-dir belong to exec itself and must precede the
     // resume subcommand.
     const args = ['exec', '--json', '--skip-git-repo-check', '--color', 'never', '--sandbox', readOnly ? 'read-only' : 'workspace-write', '--cd', input.cwd];
-    if (!readOnly) {
+    if (process.platform === 'win32') args.push('--config', 'windows.sandbox="unelevated"');
+    if (readOnly) {
+      args.push('--ignore-rules');
+    } else {
       args.push('--config', 'sandbox_workspace_write.network_access=false');
-      if (process.platform === 'win32') args.push('--config', 'windows.sandbox="unelevated"');
       for (const dir of input.addDirs) args.push('--add-dir', dir);
     }
     if (input.effort) {
@@ -116,9 +136,14 @@ export default defineProvider({
       if (!effort) fail(`Codex does not support --effort ${input.effort}. Hint: Use low, medium, high or xhigh.`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
       args.push('--config', `model_reasoning_effort="${effort}"`);
     }
-    if (input.resume) args.push('resume', input.resume);
+    if (input.resume) {
+      assertResumeId('Codex', input.resume);
+      args.push('resume');
+    }
     if (input.model) args.push('--model', input.model);
-    args.push('-');
+    // After `--` the session id and the stdin marker are positional only.
+    if (input.resume) args.push('--', input.resume, '-');
+    else args.push('-');
     return { args, stdin: input.prompt, env: {}, expectConversationId: input.resume };
   },
   createStreamParser() {
@@ -179,8 +204,9 @@ export default defineProvider({
       summary: () => ({ conversationId, model: null, response, usage, deniedActions: denied, errors, resultSeen, resultOk }),
     };
   },
-  // The read-only sandbox blocks writes from commands; a file_change item
-  // means the agent's own patch tool is writing.
+  // The read-only sandbox blocks writes from commands (see the header for the
+  // rules and Windows cases); a file_change item means the agent's own patch
+  // tool is writing.
   isMutatingTool: (name) => name === 'file_change',
   classifyError(text) {
     if (AUTH_RE.test(text) || COMMON_AUTH_RE.test(text)) return 'auth';

@@ -38,8 +38,9 @@ for (const provider of ['codex', 'gemini']) {
       assert.equal(configured.code, EXIT.USAGE_ERROR, 'a configured budget is refused too, not dropped');
 
       const quotaOnly = await runProvider(dir, provider, ['--min-quota', '10']);
-      assert.equal(quotaOnly.code, EXIT.SUCCESS, quotaOnly.stdout + quotaOnly.stderr);
-      assert.equal(quotaOnly.json.budget.quota.source, 'unknown', 'provider models have no AGY quota group');
+      assert.equal(quotaOnly.code, EXIT.BUDGET_EXCEEDED, 'provider models have no AGY quota group, so a quota minimum cannot be checked');
+      assert.equal(quotaOnly.json.budget.quota.source, 'unknown');
+      assert.equal(quotaOnly.json.dispatched, false);
     });
   });
 }

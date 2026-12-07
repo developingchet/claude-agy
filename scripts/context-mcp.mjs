@@ -1,26 +1,30 @@
 #!/usr/bin/env node
 // Read-only MCP server (stdio) for one workspace. Usage:
-//   node context-mcp.mjs --workspace <dir> [--task-context <file>]
+//   node context-mcp.mjs --workspace <dir> [--task-context <file> --task-context-sha256 <hex>]
+// The task context is served only while the file still has the SHA-256
+// given with it.
 // Messages are newline-delimited JSON-RPC 2.0 on stdin and stdout;
 // diagnostics go to stderr.
 
 import fs from 'node:fs';
 import { getPluginMetadata } from './lib/cli.mjs';
 import { createContextServer } from './lib/context/mcp-server.mjs';
-import { openWorkspace } from './lib/context/workspace-fs.mjs';
+import { assertNotPrivateFile, openWorkspace } from './lib/context/workspace-fs.mjs';
 import { validateFilePath } from './lib/host-env.mjs';
 
 const MAX_LINE_CHARS = 4 * 1024 * 1024;
 
 /**
  * @param {string[]} argv
- * @returns {{workspace: string, taskContext: string|null}}
+ * @returns {{workspace: string, taskContext: string|null, taskContextSha256: string|null}}
  */
 function parseArgs(argv) {
   /** @type {string|null} */
   let workspace = null;
   /** @type {string|null} */
   let taskContext = null;
+  /** @type {string|null} */
+  let taskContextSha256 = null;
   for (let i = 0; i < argv.length; i += 1) {
     const tok = argv[i];
     const value = () => {
@@ -30,10 +34,13 @@ function parseArgs(argv) {
     };
     if (tok === '--workspace') workspace = value();
     else if (tok === '--task-context') taskContext = value();
+    else if (tok === '--task-context-sha256') taskContextSha256 = value();
     else throw new Error(`unknown argument: ${tok}`);
   }
   if (!workspace) throw new Error('--workspace <dir> is required');
-  return { workspace, taskContext };
+  if ((taskContext === null) !== (taskContextSha256 === null)) throw new Error('--task-context and --task-context-sha256 go together');
+  if (taskContextSha256 !== null && !/^[0-9a-f]{64}$/.test(taskContextSha256)) throw new Error('--task-context-sha256 must be 64 lowercase hex digits');
+  return { workspace, taskContext, taskContextSha256 };
 }
 
 function main() {
@@ -44,11 +51,12 @@ function main() {
     /** @type {string|null} */
     let taskContextFile = null;
     if (args.taskContext) {
-      taskContextFile = validateFilePath(args.taskContext, '--task-context');
-      if (!fs.statSync(taskContextFile).isFile()) throw new Error('--task-context is not a file');
+      taskContextFile = assertNotPrivateFile(validateFilePath(args.taskContext, '--task-context'), '--task-context');
+      const st = fs.lstatSync(taskContextFile);
+      if (!st.isFile()) throw new Error('--task-context is not a regular file');
     }
     const meta = /** @type {{version: string}} */ (/** @type {unknown} */ (getPluginMetadata()));
-    server = createContextServer({ workspace, taskContextFile, version: meta.version });
+    server = createContextServer({ workspace, taskContextFile, taskContextSha256: args.taskContextSha256, version: meta.version });
   } catch (err) {
     process.stderr.write(`context-mcp: ${err?.message || String(err)}\n`);
     process.exitCode = 1;

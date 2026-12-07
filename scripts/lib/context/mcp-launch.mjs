@@ -1,9 +1,16 @@
 // How an ACP session gets the workspace context server. The `task` command
 // sets CLAUDE_AGY_CONTEXT_MCP to a JSON object {name, workspace,
-// task_context} for the `run` it starts; the ACP transport passes
-// sessionMcpServers(...) as `mcpServers` in session/new. The value is
-// honoured only when its workspace is the run's own working directory, so a
-// stray variable cannot attach a server for another directory.
+// task_context, task_context_sha256} for the `run` it starts; the ACP
+// transport passes sessionMcpServers(...) as `mcpServers` in session/new.
+// The value is honoured only when its workspace is the run's own working
+// directory, so a stray variable cannot attach a server for another
+// directory. Its task context file must be the `task-context.json` that
+// `task` wrote into its own temporary directory (claude-agy-task-*, directly
+// in the temporary folder, not a link, owner-only where the platform says
+// so), must not be a credential or private path, and must still hash to the
+// SHA-256 recorded with it; the server checks the hash again on every read.
+// Otherwise the variable could turn get_task_context, which the run allows
+// without asking, into a reader of any file the caller names.
 //
 // AGY (1.5.25) exposes a session server's tools as `mcp_<server>_<tool>` and,
 // in Auto mode, asks the client before each call through
@@ -13,15 +20,21 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getEnvCaseInsensitive, isDangerousPath, normPath, realPathSafe } from '../util.mjs';
+import { isPrivateFilePath } from './workspace-fs.mjs';
 
 export const CONTEXT_MCP_ENV = 'CLAUDE_AGY_CONTEXT_MCP';
 export const CONTEXT_MCP_NAME = 'claude-agy-context';
 const SERVER_NAME_RE = /^claude-agy-context-[0-9a-f]{8}$/;
 const READ_ONLY_TOOLS = new Set(['get_project_rules', 'get_diff', 'read_file', 'search_files', 'get_task_context']);
 export const CONTEXT_MCP_SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'context-mcp.mjs');
+export const TASK_DIR_PREFIX = 'claude-agy-task-';
+export const TASK_CONTEXT_NAME = 'task-context.json';
+export const MAX_TASK_CONTEXT_FILE_BYTES = 1024 * 1024;
+const SHA256_RE = /^[0-9a-f]{64}$/;
 
 /**
  * @typedef {{name: string, command: string, args: string[], env: {name: string, value: string}[]}} AcpStdioMcpServer
@@ -29,16 +42,65 @@ export const CONTEXT_MCP_SCRIPT = path.resolve(path.dirname(fileURLToPath(import
 
 /**
  * ACP `McpServer` entry (stdio) that starts the context server.
- * @param {{workspace: string, taskContextFile?: string|null, name?: string, nodePath?: string}} opts
+ * @param {{workspace: string, taskContextFile?: string|null, taskContextSha256?: string|null, name?: string, nodePath?: string}} opts
  * @returns {AcpStdioMcpServer}
  */
-export function contextMcpServerEntry({ workspace, taskContextFile = null, name = CONTEXT_MCP_NAME, nodePath = process.execPath }) {
+export function contextMcpServerEntry({ workspace, taskContextFile = null, taskContextSha256 = null, name = CONTEXT_MCP_NAME, nodePath = process.execPath }) {
+  const taskArgs = taskContextFile && taskContextSha256 ? ['--task-context', taskContextFile, '--task-context-sha256', taskContextSha256] : [];
   return {
     name,
     command: nodePath,
-    args: [CONTEXT_MCP_SCRIPT, '--workspace', workspace, ...(taskContextFile ? ['--task-context', taskContextFile] : [])],
+    args: [CONTEXT_MCP_SCRIPT, '--workspace', workspace, ...taskArgs],
     env: [],
   };
+}
+
+/**
+ * SHA-256 of a regular file of at most MAX_TASK_CONTEXT_FILE_BYTES that is
+ * neither a link nor hard-linked elsewhere, or null.
+ * @param {string} file
+ * @returns {string|null}
+ */
+export function hashTaskContextFile(file) {
+  try {
+    const st = fs.lstatSync(file);
+    if (!st.isFile() || st.nlink !== 1 || st.size > MAX_TASK_CONTEXT_FILE_BYTES) return null;
+    return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether `file` is the task context a `task` command wrote: task-context.json
+ * in a claude-agy-task-* directory directly in `tmpDir`, neither of them a
+ * link, the directory owner-only on POSIX, not a private path, and hashing
+ * to `sha256`.
+ * @param {unknown} file
+ * @param {unknown} sha256
+ * @param {string} [tmpDir]
+ * @returns {boolean}
+ */
+export function isTaskContextFile(file, sha256, tmpDir = os.tmpdir()) {
+  if (typeof file !== 'string' || !file || isDangerousPath(file)) return false;
+  if (typeof sha256 !== 'string' || !SHA256_RE.test(sha256)) return false;
+  const abs = path.resolve(file);
+  const dir = path.dirname(abs);
+  if (path.basename(abs) !== TASK_CONTEXT_NAME || !path.basename(dir).startsWith(TASK_DIR_PREFIX)) return false;
+  try {
+    const dirSt = fs.lstatSync(dir);
+    if (!dirSt.isDirectory() || dirSt.isSymbolicLink()) return false;
+    if (process.platform !== 'win32') {
+      const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+      if ((uid !== null && dirSt.uid !== uid) || (dirSt.mode & 0o022) !== 0) return false;
+    }
+    const realDir = realPathSafe(dir);
+    if (normPath(path.dirname(realDir)) !== normPath(realPathSafe(tmpDir))) return false;
+  } catch {
+    return false;
+  }
+  if (isPrivateFilePath(abs)) return false;
+  return hashTaskContextFile(abs) === sha256;
 }
 
 /**
@@ -50,12 +112,14 @@ export function newContextServerName() {
 }
 
 /**
- * Value for CONTEXT_MCP_ENV.
+ * Value for CONTEXT_MCP_ENV. The task context file is hashed now, once it is
+ * written, so a later change to it is refused.
  * @param {{workspace: string, taskContextFile?: string|null, name?: string}} opts
  * @returns {string}
  */
 export function encodeContextMcpEnv({ workspace, taskContextFile = null, name = newContextServerName() }) {
-  return JSON.stringify({ name, workspace, task_context: taskContextFile });
+  const sha256 = taskContextFile ? hashTaskContextFile(taskContextFile) : null;
+  return JSON.stringify({ name, workspace, task_context: taskContextFile, task_context_sha256: sha256 });
 }
 
 /**
@@ -83,17 +147,15 @@ export function sessionMcpServers({ cwd, env = process.env }) {
   if (!want || want !== realKey(cwd)) return [];
   /** @type {string|null} */
   let taskContextFile = null;
-  if (typeof spec.task_context === 'string' && spec.task_context) {
-    if (isDangerousPath(spec.task_context)) return [];
-    try {
-      if (!fs.statSync(spec.task_context).isFile()) return [];
-    } catch {
-      return [];
-    }
-    taskContextFile = path.resolve(spec.task_context);
+  /** @type {string|null} */
+  let taskContextSha256 = null;
+  if (spec.task_context !== undefined && spec.task_context !== null) {
+    if (!isTaskContextFile(spec.task_context, spec.task_context_sha256)) return [];
+    taskContextFile = path.resolve(/** @type {string} */ (spec.task_context));
+    taskContextSha256 = /** @type {string} */ (spec.task_context_sha256);
   }
   const name = typeof spec.name === 'string' && SERVER_NAME_RE.test(spec.name) ? spec.name : newContextServerName();
-  return [contextMcpServerEntry({ workspace: path.resolve(spec.workspace), taskContextFile, name })];
+  return [contextMcpServerEntry({ workspace: path.resolve(spec.workspace), taskContextFile, taskContextSha256, name })];
 }
 
 /**

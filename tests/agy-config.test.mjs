@@ -4,7 +4,10 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { EXIT, loadPluginUserConfig } from '../scripts/agy.mjs';
+import { CliError } from '../scripts/lib/cli.mjs';
 import { loadClaudePermissions, translateClaudePermissionRule } from '../scripts/lib/permissions.mjs';
+import { parseRunArgs } from '../scripts/lib/run-args.mjs';
+import { applyPluginDefaults } from '../scripts/lib/run-preflight.mjs';
 import {
   FAKE_AGY,
   FAKE_GH_TOKEN,
@@ -91,6 +94,7 @@ test('33. userConfig loader precedence (user < project < project.local < CLAUDE_
     assert.equal(fs.existsSync(path.join(cacheDirUser, 'runs.jsonl')), false, 'default_journal: false must disable runs.jsonl');
 
     // 33b. Project settings.json and settings.local.json override user settings.json
+    // where they may; model, effort and transport stay user-only.
     fs.writeFileSync(
       path.join(projectClaudeDir, 'settings.json'),
       JSON.stringify({
@@ -100,6 +104,7 @@ test('33. userConfig loader precedence (user < project < project.local < CLAUDE_
               default_model: 'gemini-3-flash',
               default_effort: 'low',
               default_transport: 'stream-json',
+              default_redact: true,
             },
           },
         },
@@ -140,8 +145,11 @@ test('33. userConfig loader precedence (user < project < project.local < CLAUDE_
     assert.equal(localRes.json?.provenance?.transport, 'stream-json');
     assert.ok((localRes.json?.warnings ?? []).some((w) => /Ignored plugin config "default_transport" from project settings/.test(w)));
     const rl = JSON.parse(fs.readFileSync(recLocal, 'utf8'));
-    assert.equal(rl.argv[rl.argv.indexOf('--model') + 1], 'gemini-3-pro');
-    assert.equal(rl.argv[rl.argv.indexOf('--effort') + 1], 'high');
+    assert.equal(rl.argv[rl.argv.indexOf('--model') + 1], 'gemini-3-pro', 'the user default_model applies');
+    assert.equal(rl.argv[rl.argv.indexOf('--effort') + 1], 'medium', 'the user default_effort applies');
+    for (const key of ['default_model', 'default_effort']) {
+      assert.ok((localRes.json?.warnings ?? []).some((w) => new RegExp(`Ignored plugin config "${key}" from project settings`).test(w)), key);
+    }
     assert.equal(
       (localRes.json?.warnings ?? []).some((w) => /digest-warn-chars/i.test(w)),
       false,
@@ -461,8 +469,8 @@ test('50. project .claude settings cannot enable permission sync, switch transpo
     assert.equal(cfg.resolved.sync_claude_permissions, 'off');
     assert.equal(cfg.resolved.default_transport, 'stream-json');
     assert.equal(cfg.resolved.default_redact, true, 'project settings cannot switch redaction off');
-    assert.equal(cfg.resolved.default_model, 'gemini-3-pro', 'non-security options still apply from project settings');
-    for (const key of ['sync_claude_permissions', 'default_transport', 'default_redact']) {
+    assert.equal(cfg.resolved.default_model, '', 'project settings cannot pick the model');
+    for (const key of ['sync_claude_permissions', 'default_transport', 'default_redact', 'default_model']) {
       assert.ok(cfg.warnings.some((w) => w.includes(`"${key}"`) && /project settings/.test(w)), `warning must name ${key}`);
     }
 
@@ -494,5 +502,141 @@ test('50. project .claude settings cannot enable permission sync, switch transpo
     const recArgv = JSON.parse(fs.readFileSync(rec, 'utf8')).argv;
     assert.equal(recArgv.includes('--settings'), false, 'no permission policy may come from project plugin options');
     assert.ok((res.json?.warnings ?? []).some((w) => /Ignored plugin config "sync_claude_permissions" from project settings/.test(w)));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Configured client enforcement and permission sync are floors
+// ---------------------------------------------------------------------------
+
+function configured(options) {
+  return {
+    resolved: {
+      default_provider: 'agy', default_transport: 'stream-json', default_redact: false, default_journal: true,
+      containment: 'off', enforcement: 'agy', sync_claude_permissions: 'off', auto_route: 'flag', ...options,
+    },
+    parsed: { timeout: null, stall_timeout: 900, digest_warn_chars: 12000, permission_answer_timeout: 120, max_tokens: null, max_cost: null, min_quota: null },
+  };
+}
+
+function applied(args, options) {
+  const opts = parseRunArgs(['--prompt', 'x', ...args]);
+  applyPluginDefaults(opts, configured(options), []);
+  return opts;
+}
+
+const isUsageError = (pattern) => (err) => err instanceof CliError && err.exitCode === EXIT.USAGE_ERROR && pattern.test(err.message);
+
+test('a flag cannot lower configured client enforcement, except on a read-only run', () => {
+  assert.equal(applied([], { enforcement: 'client' }).enforce, 'client');
+  assert.throws(() => applied(['--enforce', 'agy'], { enforcement: 'client' }), isUsageError(/--enforce agy cannot lower enforcement "client" set in the plugin configuration/));
+  assert.equal(applied(['--enforce', 'agy', '--read-only'], { enforcement: 'client' }).enforce, 'agy');
+  assert.equal(applied(['--enforce', 'client'], { enforcement: 'agy' }).enforce, 'client', 'a flag may add client enforcement');
+});
+
+test('a flag cannot lower configured permission sync for an AGY run', () => {
+  assert.equal(applied([], { sync_claude_permissions: 'deny-ask' }).syncClaudePermissions, 'deny-ask');
+  for (const lower of ['off', 'all']) {
+    assert.throws(
+      () => applied(['--sync-claude-permissions', lower], { sync_claude_permissions: 'deny-ask' }),
+      isUsageError(new RegExp(`--sync-claude-permissions ${lower} cannot lower sync_claude_permissions "deny-ask"`)),
+    );
+  }
+  assert.equal(applied(['--sync-claude-permissions', 'deny-ask'], { sync_claude_permissions: 'all' }).syncClaudePermissions, 'deny-ask');
+  assert.equal(applied(['--sync-claude-permissions', 'all'], { sync_claude_permissions: 'off' }).syncClaudePermissions, 'all');
+  const provider = applied(['--provider', 'codex', '--sync-claude-permissions', 'off'], { sync_claude_permissions: 'deny-ask' });
+  assert.equal(provider.syncClaudePermissions, 'off', 'another provider cannot apply synced rules');
+  assert.throws(() => applied(['--provider', 'codex', '--sync-claude-permissions', 'all'], { sync_claude_permissions: 'deny-ask' }), isUsageError(/cannot lower/));
+  const client = applied(['--enforce', 'client', '--sync-claude-permissions', 'off'], { sync_claude_permissions: 'deny-ask' });
+  assert.equal(client.syncClaudePermissions, 'off', 'client enforcement applies the Claude Code rules itself');
+});
+
+test('flags passed through to run cannot lower configured client enforcement', async () => {
+  await withTempDir(async (dir) => {
+    const promptPath = writePromptFile(dir, 'Do the task.');
+    const marker = path.join(dir, 'spawned.log');
+    const res = await runWrapperAsync(
+      ['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff', '--enforce', 'agy'],
+      { env: { CLAUDE_PLUGIN_OPTION_ENFORCEMENT: 'client', FAKE_AGY_SPAWN_MARKER: marker } },
+    );
+    assert.equal(res.code, EXIT.USAGE_ERROR, res.stdout + res.stderr);
+    assert.match(res.json.error, /cannot lower enforcement "client"/);
+    assert.equal(fs.existsSync(marker), false, 'agy was not started');
+
+    const sync = await runWrapperAsync(
+      ['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff', '--sync-claude-permissions', 'off'],
+      { env: { CLAUDE_PLUGIN_OPTION_SYNC_CLAUDE_PERMISSIONS: 'deny-ask', FAKE_AGY_SPAWN_MARKER: marker } },
+    );
+    assert.equal(sync.code, EXIT.USAGE_ERROR, sync.stdout + sync.stderr);
+    assert.match(sync.json.error, /cannot lower sync_claude_permissions "deny-ask"/);
+    assert.equal(fs.existsSync(marker), false);
+  });
+});
+
+test('the environment cannot lower client enforcement or permission sync set in user settings', async () => {
+  await withTempDir(async (dir) => {
+    const home = path.join(dir, 'home');
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.claude', 'settings.json'), JSON.stringify({
+      pluginConfigs: { agy: { options: { enforcement: 'client', sync_claude_permissions: 'deny-ask' } } },
+    }));
+    const load = (extra) => loadPluginUserConfig({ cwd: dir, env: { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_AGY_HOME: home, ...extra }, homeDir: home });
+    const lowered = load({ CLAUDE_PLUGIN_OPTION_ENFORCEMENT: 'agy', CLAUDE_PLUGIN_OPTION_SYNC_CLAUDE_PERMISSIONS: 'off' });
+    assert.equal(lowered.resolved.enforcement, 'client');
+    assert.equal(lowered.resolved.sync_claude_permissions, 'deny-ask');
+    assert.ok(lowered.warnings.some((w) => /CLAUDE_PLUGIN_OPTION_ENFORCEMENT: enforcement "client" from user settings cannot be lowered/.test(w)), JSON.stringify(lowered.warnings));
+    assert.ok(lowered.warnings.some((w) => /CLAUDE_PLUGIN_OPTION_SYNC_CLAUDE_PERMISSIONS=off/.test(w)));
+    assert.equal(load({ CLAUDE_PLUGIN_OPTION_SYNC_CLAUDE_PERMISSIONS: 'all' }).resolved.sync_claude_permissions, 'deny-ask');
+
+    fs.writeFileSync(path.join(home, '.claude', 'settings.json'), JSON.stringify({ pluginConfigs: { agy: { options: { sync_claude_permissions: 'all' } } } }));
+    const raised = load({ CLAUDE_PLUGIN_OPTION_ENFORCEMENT: 'client', CLAUDE_PLUGIN_OPTION_SYNC_CLAUDE_PERMISSIONS: 'deny-ask' });
+    assert.equal(raised.resolved.enforcement, 'client');
+    assert.equal(raised.resolved.sync_claude_permissions, 'deny-ask');
+  });
+});
+
+test('project settings can shorten time limits but not lengthen or disable them, and cannot pick the agent, model or effort', async () => {
+  await withTempDir(async (dir) => {
+    const home = path.join(dir, 'home');
+    const project = path.join(dir, 'proj');
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(project, '.claude'), { recursive: true });
+    const write = (file, options) => fs.writeFileSync(file, JSON.stringify({ pluginConfigs: { agy: { options } } }));
+    const load = () => loadPluginUserConfig({ cwd: project, env: { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_AGY_HOME: home }, homeDir: home });
+    write(path.join(home, '.claude', 'settings.json'), { timeout: '10m', stall_timeout: '600', permission_answer_timeout: 60 });
+
+    write(path.join(project, '.claude', 'settings.json'), {
+      timeout: '2h', stall_timeout: '0', permission_answer_timeout: 3600,
+      default_agent: 'repo-agent', default_model: 'gemini-4-neon-xhigh', default_effort: 'max',
+    });
+    const looser = load();
+    assert.equal(looser.resolved.timeout, '10m');
+    assert.equal(looser.parsed.stall_timeout, 600, 'a project cannot switch the stall watchdog off');
+    assert.equal(looser.parsed.permission_answer_timeout, 60);
+    assert.equal(looser.resolved.default_agent, '');
+    assert.equal(looser.resolved.default_model, '');
+    assert.equal(looser.resolved.default_effort, '');
+    for (const key of ['timeout', 'stall_timeout', 'permission_answer_timeout', 'default_agent', 'default_model', 'default_effort']) {
+      assert.ok(looser.warnings.some((w) => w.includes(`"${key}"`) && /project settings/.test(w)), `warning must name ${key}`);
+    }
+
+    write(path.join(project, '.claude', 'settings.json'), { stall_timeout: '1200' });
+    write(path.join(project, '.claude', 'settings.local.json'), { timeout: '' });
+    const cleared = load();
+    assert.equal(cleared.parsed.stall_timeout, 600);
+    assert.equal(cleared.resolved.timeout, '10m', 'an empty project value does not remove the timeout');
+
+    write(path.join(project, '.claude', 'settings.json'), { timeout: '5m', stall_timeout: '120', permission_answer_timeout: 30 });
+    fs.rmSync(path.join(project, '.claude', 'settings.local.json'));
+    const shorter = load();
+    assert.equal(shorter.resolved.timeout, '5m');
+    assert.equal(shorter.parsed.stall_timeout, 120);
+    assert.equal(shorter.parsed.permission_answer_timeout, 30);
+
+    write(path.join(home, '.claude', 'settings.json'), { stall_timeout: '0' });
+    write(path.join(project, '.claude', 'settings.json'), { timeout: '30m', stall_timeout: '300' });
+    const addedLimits = load();
+    assert.equal(addedLimits.resolved.timeout, '30m', 'a project may add a timeout where none is set');
+    assert.equal(addedLimits.parsed.stall_timeout, 300, 'a project may add a stall watchdog the user left off');
   });
 });

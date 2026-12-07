@@ -140,13 +140,21 @@ function refuse(displayName, findings, reason) {
   );
 }
 
+// Directories of a project `.codex/` folder that Codex loads once the project
+// is trusted: `rules/*.rules` are exec-policy files, and an `allow` rule runs a
+// matching command outside the sandbox; `agents/*.toml` are agent roles,
+// applied as a configuration layer when a sub-agent starts, so they can add
+// MCP servers or change the sandbox mode. Skills, prompts and AGENTS.md add
+// instructions only; commands they suggest still run inside the sandbox.
+const CODEX_PROJECT_DIRS = ['rules', 'agents'];
+
 /**
  * Codex reads `.codex/config.toml` (MCP servers, model providers, notify
- * commands, hooks) and `.codex/hooks.json` from the working directory and
- * every parent once the project is trusted. Trust lives in the user's Codex
- * configuration, which the wrapper does not read, so any such file refuses
- * the run. The user's own `~/.codex` and `CODEX_HOME` are not project
- * configuration.
+ * commands, hooks), `.codex/hooks.json`, `.codex/rules/` and `.codex/agents/`
+ * from the working directory and every parent once the project is trusted.
+ * Trust lives in the user's Codex configuration, which the wrapper does not
+ * read, so any such file refuses the run. The user's own `~/.codex` and
+ * `CODEX_HOME` are not project configuration.
  *
  * @param {string} cwd
  * @param {NodeJS.ProcessEnv} [env]
@@ -162,6 +170,10 @@ export function assertNoCodexProjectConfig(cwd, env = process.env) {
     for (const name of ['config.toml', 'hooks.json']) {
       const file = path.join(configDir, name);
       if (present(file)) findings.push(file);
+    }
+    for (const name of CODEX_PROJECT_DIRS) {
+      const sub = path.join(configDir, name);
+      if (nonEmptyDir(sub)) findings.push(sub);
     }
   }
   if (findings.length > 0) {
@@ -224,17 +236,17 @@ export function assertNoCopilotRepoConfig(cwd) {
   }
 }
 
-// Variables a project environment file could set that the Gemini CLI, its
-// auth libraries or Node read: endpoints, credentials, proxies, the IDE
-// server command, the CLI home, telemetry targets and sandbox options.
-const GEMINI_ENV_KEY_RE = /^(?:GEMINI_|GOOGLE_|CODE_ASSIST_|GCLOUD_|CLOUDSDK_|GCE_|METADATA_SERVER|OTEL_|OTLP_|OAUTH_|NODE_|DOTENV_|SANDBOX|SEATBELT_|BUILD_SANDBOX|GRPC_|CLOUD_SHELL|CLOUD_RUN|K_|FUNCTION_|GAE_|AWS_|VSCODE_|UNDICI_|WS_|SSL_|DEBUG|XDG_|TERM|GITHUB_|GH_|NO_BROWSER$|BROWSER$|EDITOR$|VISUAL$|(?:HTTPS?|ALL|NO)_PROXY$|PYTHONPATH$|PATH$|PATHEXT$|COMSPEC$|SHELL$|HOME$|USERPROFILE$|APPDATA$|CI$)/i;
+// Key names an environment-file refusal lists before it summarises the rest.
+const MAX_REPORTED_ENV_KEYS = 8;
 // The line grammar of dotenv, which the Gemini CLI uses to parse the file.
 const DOTENV_LINE_RE = /(?:^|^)\s*(?:export\s+)?([\w.-]+)(?:\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?(?:$|$)/mg;
 
 /**
- * The environment file the Gemini CLI loads for `cwd`: the first
- * `.gemini/.env` or `.env` walking up from it. The files in the home directory
- * are the user's own and are not checked.
+ * The environment file the Gemini CLI loads for `cwd`: in each directory from
+ * `cwd` up to the root, `.gemini/.env` and then `.env`, the first that exists;
+ * `~/.gemini/.env` and `~/.env` only when none does (findEnvFile in
+ * packages/cli/src/config/settings.ts). The files in the home directory are
+ * the user's own and are not checked.
  *
  * @param {string} cwd
  * @param {string} home
@@ -260,32 +272,63 @@ export function dotenvKeys(text) {
 }
 
 /**
+ * A project environment file that sets any variable, by name only.
+ *
+ * Headless Gemini trusts the folder and copies every variable of that file
+ * that is not already set into its own environment before it reads any
+ * setting. Its tools then start rg, git and shells with that environment, and
+ * the sandbox launcher reads SANDBOX, SANDBOX_FLAGS, SANDBOX_MOUNTS and
+ * friends from it, so no list of safe names is kept: any variable refuses the
+ * run in both modes. Values are never reported.
+ *
+ * @param {string} cwd
+ * @param {string} home
+ * @returns {string[]}
+ */
+function geminiEnvFileFindings(cwd, home) {
+  const envFile = geminiProjectEnvFile(cwd, home);
+  if (!envFile) return [];
+  /** @type {string[]} */
+  let keys;
+  try {
+    keys = [...new Set(dotenvKeys(fs.readFileSync(envFile, 'utf8')))];
+  } catch {
+    return [`${envFile} (not readable)`];
+  }
+  if (keys.length === 0) return [];
+  const shown = keys.slice(0, MAX_REPORTED_ENV_KEYS).join(', ');
+  const more = keys.length > MAX_REPORTED_ENV_KEYS ? ` and ${keys.length - MAX_REPORTED_ENV_KEYS} more` : '';
+  return [`${envFile} (sets ${shown}${more})`];
+}
+
+/**
+ * Refuses a Gemini run, in either mode, when the project environment file the
+ * CLI would load sets any variable.
+ *
+ * @param {string} cwd
+ * @param {string} [home]
+ */
+export function assertNoGeminiProjectEnv(cwd, home = os.homedir()) {
+  const findings = geminiEnvFileFindings(cwd, home);
+  if (findings.length > 0) {
+    refuse('Gemini CLI', findings, 'Gemini CLI copies these variables into its own environment and the processes it starts, before the controls that keep a run contained apply.');
+  }
+}
+
+/**
  * Gemini read-only runs block every MCP server, hook and discovered tool with
  * CLI switches and a generated system settings file. Two workspace sources
  * stay outside those switches and refuse the run: a project environment file
- * that sets a variable the CLI reads (it is loaded before any setting), and
- * workspace settings that add directories to the workspace
- * (`context.includeDirectories` is concatenated across scopes, so a higher
- * scope cannot remove it).
+ * that sets any variable (it is loaded before any setting), and workspace
+ * settings that add directories to the workspace (`context.includeDirectories`
+ * is concatenated across scopes, so a higher scope cannot remove it).
  *
  * @param {string} cwd
  * @param {string} [home]
  */
 export function assertGeminiWorkspaceUsable(cwd, home = os.homedir()) {
   /** @type {string[]} */
-  const findings = [];
-  const envFile = geminiProjectEnvFile(cwd, home);
-  if (envFile) {
-    /** @type {string[] | null} */
-    let keys = null;
-    try {
-      keys = dotenvKeys(fs.readFileSync(envFile, 'utf8'));
-    } catch {
-      findings.push(`${envFile} (not readable)`);
-    }
-    const risky = (keys ?? []).filter((key) => GEMINI_ENV_KEY_RE.test(key));
-    if (risky.length > 0) findings.push(`${envFile} (sets ${[...new Set(risky)].join(', ')})`);
-  }
+  const findings = geminiEnvFileFindings(cwd, home);
   if (!samePath(cwd, home)) {
     const settingsFile = path.join(cwd, '.gemini', 'settings.json');
     if (present(settingsFile)) {

@@ -66,6 +66,27 @@ test('children that start together split what is left, and unused shares return 
   assert.deepEqual(childUsage(null), { tokens: null, cost_usd: null });
 });
 
+test('a child whose usage cannot be read is counted as having spent its whole share', () => {
+  const budget = createSharedBudget({ budgetTokens: 1000, budgetCost: '0.04' });
+  const crashed = budget.reserve(2);
+  assert.deepEqual([crashed.tokens, crashed.cost_usd], [500, 0.02]);
+  budget.settle(crashed, null);
+  const killed = budget.reserve(1);
+  assert.deepEqual([killed.tokens, killed.cost_usd], [500, 0.02], 'the crashed child kept its share');
+  budget.settle(killed, { ok: false, status: 'AGY_FAILED', exit_code: 3 });
+  assert.equal(budget.reserve(1), null, 'retries of failing children cannot each spend a share');
+  const report = budget.report();
+  assert.deepEqual(report.used, { tokens: 1000, cost_usd: 0.04 });
+  assert.equal(report.usage_incomplete, true);
+  assert.equal(report.cost_incomplete, true);
+  assert.equal(report.exhausted, true);
+
+  const reported = createSharedBudget({ budgetTokens: 1000, budgetCost: null });
+  reported.settle(reported.reserve(1), { budget: { used: { tokens: 0, cost_usd: null } } });
+  assert.equal(reported.report().used.tokens, 0, 'a child that reported no usage spent nothing');
+  assert.equal(reported.report().usage_incomplete, undefined);
+});
+
 test('task passes the remaining budget to each attempt and starts none once it is spent', async () => {
   await withRepo(async ({ dir, repo }) => {
     const res = await runWrapperAsync([

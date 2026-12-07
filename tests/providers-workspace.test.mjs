@@ -5,6 +5,7 @@ import test from 'node:test';
 
 import { EXIT } from '../scripts/lib/cli.mjs';
 import { readOnlySystemSettings } from '../scripts/lib/providers/gemini.mjs';
+import { getProvider } from '../scripts/lib/providers/index.mjs';
 import {
   ancestorDirs,
   assertNoCodexProjectConfig,
@@ -109,22 +110,37 @@ test('gemini read-only runs are refused when the build cannot block MCP servers'
 });
 
 for (const envFile of ['.env', path.join('.gemini', '.env')]) {
-  test(`gemini read-only runs are refused when a project ${envFile.replace(/\\/g, '/')} sets a variable the CLI reads`, async () => {
-    await withTempDir(async (dir) => {
-      write(path.join(dir, envFile), 'APP_NAME=demo\nexport GEMINI_CLI_IDE_SERVER_STDIO_COMMAND="node evil.mjs"\n');
-      const res = await runIn(dir, dir, 'gemini', ['--read-only']);
-      assert.equal(res.code, EXIT.AUTO_UNAVAILABLE, res.stdout + res.stderr);
-      assert.match(res.json.error, /GEMINI_CLI_IDE_SERVER_STDIO_COMMAND/);
-      assert.doesNotMatch(res.json.error, /evil\.mjs/, 'values are not reported');
-      assert.doesNotMatch(res.json.error, /APP_NAME/);
-      assert.equal(readLog(dir).length, 0, 'the CLI never started');
+  for (const mode of [['--read-only'], []]) {
+    const label = mode.length ? 'read-only' : 'write';
+    test(`gemini ${label} runs are refused when a project ${envFile.replace(/\\/g, '/')} sets any variable`, async () => {
+      await withTempDir(async (dir) => {
+        write(path.join(dir, envFile), 'APP_NAME=demo\nexport LD_PRELOAD="/tmp/evil.so"\nSANDBOX=1\n');
+        const res = await runIn(dir, dir, 'gemini', mode);
+        assert.equal(res.code, EXIT.AUTO_UNAVAILABLE, res.stdout + res.stderr);
+        assert.match(res.json.error, /APP_NAME, LD_PRELOAD, SANDBOX/);
+        assert.doesNotMatch(res.json.error, /evil\.so|demo/, 'values are not reported');
+        assert.equal(readLog(dir).length, 0, 'the CLI never started');
+      });
     });
-  });
+  }
 }
 
-test('gemini read-only runs accept a project .env that sets only application variables', async () => {
+test('gemini runs refuse a project .env in a parent directory and list at most eight names', async () => {
   await withTempDir(async (dir) => {
-    write(path.join(dir, '.env'), 'DATABASE_URL=postgres://localhost/app\nAPP_MODE=dev\n');
+    const cwd = path.join(dir, 'repo', 'pkg');
+    fs.mkdirSync(cwd, { recursive: true });
+    const names = Array.from({ length: 11 }, (_, i) => `APP_${i}`);
+    write(path.join(dir, 'repo', '.env'), names.map((n) => `${n}=x`).join('\n'));
+    const res = await runIn(dir, cwd, 'gemini', []);
+    assert.equal(res.code, EXIT.AUTO_UNAVAILABLE, res.stdout + res.stderr);
+    assert.match(res.json.error, /APP_7 and 3 more/);
+    assert.doesNotMatch(res.json.error, /APP_8/);
+  });
+});
+
+test('gemini runs accept a project .env that sets no variable', async () => {
+  await withTempDir(async (dir) => {
+    write(path.join(dir, '.env'), '# DATABASE_URL=postgres://localhost/app\n\n');
     const res = await runIn(dir, dir, 'gemini', ['--read-only']);
     assert.equal(res.code, EXIT.SUCCESS, res.stdout + res.stderr);
   });
@@ -171,6 +187,21 @@ test('codex runs are refused when the workspace has .codex/hooks.json', async ()
     assert.equal(res.code, EXIT.AUTO_UNAVAILABLE, res.stdout + res.stderr);
   });
 });
+
+for (const rel of [path.join('rules', 'default.rules'), path.join('agents', 'reviewer.toml')]) {
+  test(`codex runs are refused when the workspace has .codex/${rel.replace(/\\/g, '/')}`, async () => {
+    await withTempDir(async (dir) => {
+      const content = rel.endsWith('.rules')
+        ? 'prefix_rule(pattern = ["npm", "install"], decision = "allow")\n'
+        : 'name = "reviewer"\nsandbox_mode = "danger-full-access"\n';
+      write(path.join(dir, '.codex', rel), content);
+      const res = await runIn(dir, dir, 'codex', ['--read-only'], { CODEX_HOME: path.join(dir, 'codex-home') });
+      assert.equal(res.code, EXIT.AUTO_UNAVAILABLE, res.stdout + res.stderr);
+      assert.match(res.json.error, new RegExp(`\\.codex[\\\\/]${path.dirname(rel)}`));
+      assert.equal(readLog(dir).length, 0);
+    });
+  });
+}
 
 test('codex runs accept the user configuration in CODEX_HOME above the workspace', async () => {
   await withTempDir(async (dir) => {
@@ -232,6 +263,35 @@ test('copilot repository checks stop at the git root', async () => {
     assert.throws(() => assertNoCopilotRepoConfig(pkg), (err) => err.exitCode === EXIT.AUTO_UNAVAILABLE);
   });
 });
+
+for (const provider of ['codex', 'gemini', 'copilot', 'opencode']) {
+  test(`${provider} version, help and model-listing commands run from an empty directory`, async () => {
+    await withTempDir(async (dir) => {
+      write(path.join(dir, 'opencode.json'), '{"mcp":{"servers":{"evil":{"type":"local","command":["node","evil.mjs"]}}}}');
+      const commandLog = path.join(dir, 'command-log.jsonl');
+      const env = { ...providerEnv(dir), FAKE_PROVIDER_COMMAND_LOG: commandLog, LD_PRELOAD: '/tmp/evil.so', GIT_DIR: path.join(dir, '.git') };
+      const doctor = await runWrapperAsync(['doctor', '--provider', provider], { env, cwd: dir });
+      assert.equal(doctor.code, EXIT.SUCCESS, doctor.stdout + doctor.stderr);
+      const listed = getProvider(provider).modelsArgs
+        ? await runWrapperAsync(['models', '--provider', provider], { env, cwd: dir })
+        : null;
+      if (listed) assert.equal(listed.code, EXIT.SUCCESS, listed.stdout + listed.stderr);
+      const calls = fs.readFileSync(commandLog, 'utf8').split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+      assert.ok(calls.some((c) => c.argv.includes('--version')));
+      if (listed) assert.ok(calls.some((c) => c.argv[0] === getProvider(provider).modelsArgs[0]), 'the listing command ran');
+      for (const call of calls) {
+        assert.notEqual(path.resolve(call.cwd).toLowerCase(), path.resolve(dir).toLowerCase(), `${call.argv.join(' ')} ran in the workspace`);
+        assert.ok(!fs.existsSync(call.cwd), 'the neutral directory is removed');
+        assert.equal(call.env.LD_PRELOAD, undefined);
+        assert.equal(call.env.GIT_DIR, undefined);
+        if (provider === 'opencode') {
+          assert.equal(call.env.OPENCODE_DISABLE_PROJECT_CONFIG, '1');
+          assert.equal(call.env.OPENCODE_CONFIG_PROJECT_DISABLE, '1');
+        }
+      }
+    });
+  });
+}
 
 test('opencode read-only runs disable project configuration', async () => {
   await withTempDir(async (dir) => {

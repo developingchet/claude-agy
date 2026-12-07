@@ -12,6 +12,25 @@ export const EXIT = Object.freeze({
 export const DOCTOR_HINT = 'Run /agy-doctor in Claude Code, or node <plugin-root>/scripts/agy.mjs doctor.';
 export const QUOTA_HINT = 'Run /agy-quota in Claude Code, or node <plugin-root>/scripts/agy.mjs quota.';
 export const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
+// Every C0 control but tab, DEL, the C1 controls, and the Unicode line and
+// paragraph separators.
+const STDERR_CONTROL_RE = /[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029]/g;
+
+/**
+ * Text for one stderr line: line breaks, escape sequences and other control
+ * characters are written as escapes. A reader of the wrapper's stderr (the
+ * run pane) takes any line that starts with `AGY_PROGRESS:` as an event, so
+ * an error message that quotes an argument or file must not start a line.
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function escapeControlChars(value) {
+  return String(value).replace(STDERR_CONTROL_RE, (ch) => {
+    if (ch === '\n') return '\\n';
+    if (ch === '\r') return '\\r';
+    return `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`;
+  });
+}
 
 // `details` holds extra envelope fields (for example the budget of a run
 // refused before launch) that the entry point merges into the error envelope.

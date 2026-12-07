@@ -1,15 +1,17 @@
 // The diff a run's envelope carries in `changed_files.diff`: what the run
 // changed in the files it touched, against the commit checked out before it
 // started, redacted and cut to whole hunks of at most 20 files and about 6000
-// characters. Files a policy refused are left out. Git runs hardened (no
-// hooks, fsmonitor, external diff drivers or textconv, fixed path prefixes)
-// and only through a repository guard recorded before the run: diffing the
-// work tree runs the clean filters .gitattributes selects, so a run that
-// changed git configuration or attributes gets no diff.
+// characters. Files a policy refused are left out: git is never asked for
+// them (paths are passed as literal pathspecs), and the diff text is
+// filtered again by the paths in its headers. Git runs hardened (no hooks,
+// fsmonitor, external diff drivers or textconv, submodules ignored, fixed
+// path prefixes) and only through a repository guard recorded before the
+// run: diffing the work tree runs the clean filters .gitattributes selects,
+// so a run that changed git configuration or attributes gets no diff.
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { boundDiff, refusedTargets } from '../../hooks/run-detail.mjs';
+import { boundDiff, isRefusedDiffPath, refusedTargets } from '../../hooks/run-detail.mjs';
 import { captureRepoGuard, git as hardenedGit, guardChanges } from './orchestrate/git-ops.mjs';
 import { redactSecrets } from './review.mjs';
 
@@ -69,7 +71,7 @@ function changedPaths(changedFiles) {
  */
 function untrackedAmong(runGit, repoRoot, paths) {
   if (paths.length === 0) return new Set();
-  const res = runGit(repoRoot, ['ls-files', '--others', '-z', '--', ...paths], process.env, { timeout: 15000 });
+  const res = runGit(repoRoot, ['--literal-pathspecs', 'ls-files', '--others', '-z', '--', ...paths], process.env, { timeout: 15000 });
   if (res.status !== 0) return new Set();
   return new Set(String(res.stdout).split('\0').filter(Boolean));
 }
@@ -87,7 +89,7 @@ function untrackedAmong(runGit, repoRoot, paths) {
 function rawDiff(runGit, repoRoot, baseHead, paths, added) {
   const parts = [];
   if (baseHead) {
-    const res = runGit(repoRoot, ['diff', ...DIFF_FLAGS, baseHead, '--', ...paths], process.env, { timeout: 30000 });
+    const res = runGit(repoRoot, ['--literal-pathspecs', 'diff', ...DIFF_FLAGS, baseHead, '--', ...paths], process.env, { timeout: 30000 });
     if (res.status === 0 && res.stdout) parts.push(String(res.stdout));
   }
   const untracked = untrackedAmong(runGit, repoRoot, added);
@@ -129,8 +131,8 @@ export function withRunDiff(changedFiles, envelope, { repoRoot = null, baseHead 
   const cf = changedFiles;
   if (!cf || typeof cf !== 'object' || !cf.is_git_repo || cf.isolated || cf.skipped || cf.error || !repoRoot) return cf;
   if (!Array.isArray(cf.added) || !Array.isArray(cf.modified) || !Array.isArray(cf.deleted)) return cf;
-  const paths = changedPaths(cf).slice(0, RUN_DIFF_LIMITS.paths);
-  if (paths.length === 0) return cf;
+  const changedList = changedPaths(cf).slice(0, RUN_DIFF_LIMITS.paths);
+  if (changedList.length === 0) return cf;
   let runner = runGit;
   if (!runner) {
     if (!guard) return cf;
@@ -140,20 +142,27 @@ export function withRunDiff(changedFiles, envelope, { repoRoot = null, baseHead 
     }
     runner = guardedRunner(guard);
   }
+  const refused = refusedTargets(envelope);
+  if (refused.all) return { ...cf, diff_files_omitted: changedList.length };
+  const paths = changedList.filter((p) => !isRefusedDiffPath(p, refused));
+  const refusedCount = changedList.length - paths.length;
+  const withOmitted = refusedCount > 0 ? { ...cf, diff_files_omitted: refusedCount } : cf;
+  if (paths.length === 0) return withOmitted;
   const added = cf.added.filter((/** @type {string} */ p) => paths.includes(p));
   let text;
   try {
     text = rawDiff(runner, repoRoot, baseHead, paths, added);
   } catch {
-    return cf;
+    return withOmitted;
   }
-  if (!text) return cf;
-  const bounded = boundDiff(redactSecrets(text).text, refusedTargets(envelope));
-  if (!bounded.text) return bounded.omitted > 0 ? { ...cf, diff_files_omitted: bounded.omitted } : cf;
+  if (!text) return withOmitted;
+  const bounded = boundDiff(redactSecrets(text).text, refused);
+  const omitted = bounded.omitted + refusedCount;
+  if (!bounded.text) return omitted > 0 ? { ...cf, diff_files_omitted: omitted } : cf;
   return {
     ...cf,
     diff: bounded.text,
     ...(bounded.truncated ? { diff_truncated: true } : {}),
-    ...(bounded.omitted > 0 ? { diff_files_omitted: bounded.omitted } : {}),
+    ...(omitted > 0 ? { diff_files_omitted: omitted } : {}),
   };
 }

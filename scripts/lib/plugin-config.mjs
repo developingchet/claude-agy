@@ -99,14 +99,38 @@ const FORBIDDEN_PLUGIN_CONFIG_KEYS = new Set([
 // These options decide which CLI runs the task, which permission rules reach
 // it, which transport and which side enforce them, how Auto mode is
 // requested and whether the CLI runs inside OS containment, so only user
-// settings and CLAUDE_PLUGIN_OPTION_* set them.
+// settings and CLAUDE_PLUGIN_OPTION_* set them. default_agent would make an
+// agent the repository defines the default for every run, and default_model
+// and default_effort would let it pick the most expensive model and effort.
 const PROJECT_IGNORED_PLUGIN_CONFIG_KEYS = new Set([
   'default_provider', 'sync_claude_permissions', 'default_transport', 'enforcement', 'auto_route', 'containment',
+  'default_agent', 'default_model', 'default_effort',
 ]);
 
 // Project settings may switch these on (more redaction, a fuller run record)
 // but not off.
 const PROJECT_ENABLE_ONLY_PLUGIN_CONFIG_KEYS = new Set(['default_redact', 'default_journal']);
+
+// Project settings may shorten these limits but not lengthen or disable them:
+// a stall watchdog of 0 or a longer timeout would let a run go on unobserved,
+// and a longer answer timeout keeps a permission question open longer.
+const PROJECT_SHORTEN_ONLY_PLUGIN_CONFIG_KEYS = new Set(['timeout', 'stall_timeout', 'permission_answer_timeout']);
+
+// How much of the Claude Code permission rules each sync level carries:
+// deny-ask carries the deny and ask rules, all adds the allow rules the
+// translator accepts, off carries none.
+const SYNC_PERMISSIONS_STRICTNESS = Object.freeze({ off: 0, all: 1, 'deny-ask': 2 });
+
+/**
+ * Whether sync level `a` carries fewer of the Claude Code rules than `b`.
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
+export function syncLooserThan(a, b) {
+  const rank = (/** @type {string} */ v) => SYNC_PERMISSIONS_STRICTNESS[/** @type {keyof typeof SYNC_PERMISSIONS_STRICTNESS} */ (v)] ?? 0;
+  return rank(a) < rank(b);
+}
 
 // Budgets only tighten: every layer (user settings, project settings, the
 // environment) may lower max_tokens and max_cost or raise min_quota, and none
@@ -380,6 +404,32 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
     resolved[key] = tighter === null ? '' : String(tighter);
   };
 
+  /**
+   * Why a project value for a time limit is not shorter than the current
+   * one, or null when it is. Invalid values fail as in any other layer.
+   * @param {string} key
+   * @param {unknown} val
+   * @param {string} label
+   * @returns {string | null}
+   */
+  const projectLimitNotShorter = (key, val, label) => {
+    if (key === 'timeout') {
+      if (typeof val !== 'string') fail(`Invalid ${label} value`);
+      if (!val.trim()) return 'an empty value removes the timeout';
+      const next = normalizeTimeout(val.trim());
+      return parsed.timeout && next.seconds > parsed.timeout.seconds
+        ? `${val.trim()} is longer than ${resolved.timeout}`
+        : null;
+    }
+    if (key === 'stall_timeout') {
+      const next = validateNonNegInt(val, label, { max: MAX_TIMEOUT_SECONDS, rangeDesc: `an integer 0..${MAX_TIMEOUT_SECONDS} seconds` });
+      if (next === 0) return '0 disables the stall watchdog';
+      return parsed.stall_timeout !== 0 && next > parsed.stall_timeout ? `${next} is longer than ${parsed.stall_timeout}` : null;
+    }
+    const next = validateAnswerTimeout(val, label);
+    return next > parsed.permission_answer_timeout ? `${next} is longer than ${parsed.permission_answer_timeout}` : null;
+  };
+
   const applyOptionMap = (rawOptions, sourceLabel, { projectLayer = false, envLayer = false } = {}) => {
     const appliedKeys = [];
     for (const rawKey of Object.keys(rawOptions)) {
@@ -403,9 +453,30 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
         warnings.push(`Ignored ${envKey}=off: containment "${resolved.containment}" from user settings cannot be lowered from the environment`);
         continue;
       }
+      // The environment may add client enforcement or permission sync but
+      // not lower what user settings set.
+      if (envLayer && key === 'enforcement' && resolved.enforcement === 'client'
+        && validateEnumOption(val, label, ENFORCEMENT_LEVELS, { lowerCase: true }) !== 'client') {
+        warnings.push(`Ignored ${envKey}: enforcement "client" from user settings cannot be lowered from the environment`);
+        continue;
+      }
+      if (envLayer && key === 'sync_claude_permissions') {
+        const next = validateEnumOption(val, label, SYNC_PERMISSIONS_LEVELS, { lowerCase: true });
+        if (syncLooserThan(next, resolved.sync_claude_permissions)) {
+          warnings.push(`Ignored ${envKey}=${next}: sync_claude_permissions "${resolved.sync_claude_permissions}" from user settings cannot be lowered from the environment`);
+          continue;
+        }
+      }
       if (projectLayer && PROJECT_ENABLE_ONLY_PLUGIN_CONFIG_KEYS.has(key) && !validateBooleanValue(val, label)) {
         warnings.push(`Ignored plugin config "${key}": false from project settings (${sourceLabel}); project settings can only enable it`);
         continue;
+      }
+      if (projectLayer && PROJECT_SHORTEN_ONLY_PLUGIN_CONFIG_KEYS.has(key)) {
+        const why = projectLimitNotShorter(key, val, label);
+        if (why) {
+          warnings.push(`Ignored plugin config "${key}" from project settings (${sourceLabel}): ${why}; project settings can only shorten it`);
+          continue;
+        }
       }
       if (BUDGET_PLUGIN_CONFIG_KEYS.has(key)) {
         applyBudgetOption(key, val, label, sourceLabel);

@@ -165,21 +165,67 @@ function isRefusedPath(candidate, refused) {
 }
 
 /**
- * A `---` or `+++` operand as a path: the `a/` or `b/` prefix and a trailing
- * timestamp dropped, `/dev/null` kept as is.
+ * Whether a changed file is one a policy refused, so the run diff leaves it
+ * out. `refused` comes from `refusedTargets`; its `all` flag is the caller's
+ * to check.
+ * @param {string} p path relative to the repository root
+ * @param {{paths: string[]}} refused
+ * @returns {boolean}
+ */
+export function isRefusedDiffPath(p, refused) {
+  return isRefusedPath(normalizeRefPath(p), refused.paths);
+}
+
+/** @type {Readonly<Record<string, string>>} */
+const C_STRING_ESCAPES = Object.freeze({ a: '\x07', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '"': '"', '\\': '\\' });
+
+/**
+ * A path as git writes it in diff headers, with C-style quoting removed:
+ * git quotes a name that holds a double quote, a backslash or a control
+ * character (`"a/sec\"ret.txt"`) and spells bytes it will not print as
+ * octal escapes of their UTF-8 encoding. A name that is not quoted, or does
+ * not decode, comes back as is.
+ * @param {string} value
+ * @returns {string}
+ */
+export function unquoteGitPath(value) {
+  if (value.length < 2 || !value.startsWith('"') || !value.endsWith('"')) return value;
+  const inner = value.slice(1, -1);
+  if (!/^(?:[^\\"]|\\(?:[0-3][0-7]{2}|[abfnrtv"\\]))*$/.test(inner)) return value;
+  try {
+    return decodeURIComponent(inner.replace(/\\([0-3][0-7]{2}|[abfnrtv"\\])|[^\\]+/g, (chunk, esc) => {
+      if (esc === undefined) return encodeURIComponent(chunk);
+      if (esc.length === 3) return `%${parseInt(esc, 8).toString(16).padStart(2, '0')}`;
+      return encodeURIComponent(C_STRING_ESCAPES[esc]);
+    }));
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * A `---` or `+++` operand as a path: unquoted, the `a/` or `b/` prefix and
+ * a trailing timestamp dropped, `/dev/null` kept as is.
  * @param {string} raw
  */
 function diffOperandPath(raw) {
   const value = raw.split('\t')[0].trim();
   if (value === '/dev/null') return value;
-  return value.replace(/^[ab]\//, '');
+  return unquoteGitPath(value).replace(/^[ab]\//, '');
 }
 
 /**
- * @param {string} line a `diff --git a/x b/x` header
+ * The new path of a `diff --git a/x b/x` header, either operand quoted or
+ * not. A quoted operand holds no unescaped quote, so ` "b/` only starts one.
+ * @param {string} line
  */
 function gitHeaderPath(line) {
   const rest = line.slice('diff --git '.length);
+  if (rest.endsWith('"')) {
+    const quoted = rest.lastIndexOf(' "b/');
+    const name = quoted === -1 ? '' : unquoteGitPath(rest.slice(quoted + 1));
+    if (name.startsWith('b/')) return name.slice(2);
+  }
   const at = rest.lastIndexOf(' b/');
   return at === -1 ? '' : rest.slice(at + 3);
 }

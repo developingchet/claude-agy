@@ -709,12 +709,28 @@ function formatCommandOutput(subcmd, stdout, stderr, exitCode, wantsJson = false
   return JSON.stringify(parsed, null, 2);
 }
 
-// Control, bidirectional and zero-width characters become visible escapes, so
-// a request cannot forge lines or hide text in the approval question.
+// Characters that render as nothing or as blank space without being
+// whitespace: control and format characters (bidirectional marks, zero-width
+// characters, the Arabic letter mark U+061C, tag characters U+E0000-E007F),
+// line and paragraph separators, variation selectors, combining marks that
+// show nothing, and the Hangul and Braille blanks. Characters above U+FFFF
+// are matched as surrogate pairs.
+const HIDDEN_CHAR_RE = /[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb]|\udb40[\udc00-\udc7f\udd00-\uddef]|\ud804[\udcbd\udccd]|\ud80d[\udc30-\udc3f]|\ud82f[\udca0-\udca3]|\ud834[\udd73-\udd7a]/g;
+// Runs of more than three blanks are shown as a count, so a long run cannot
+// push the rest of a command out of view.
+const BLANK_RUN_RE = /[ \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]{4,}/g;
+
+// Invisible characters become visible escapes and long blank runs a marked
+// count, so a request cannot forge lines or hide text in the approval
+// question.
 function visibleText(text) {
   return String(text)
     .replace(/\r\n|\r|\n/g, ' \u23CE ')
-    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+    .replace(HIDDEN_CHAR_RE, (c) => {
+      const cp = c.codePointAt(0) ?? 0;
+      return cp > 0xffff ? `\\u{${cp.toString(16)}}` : `\\u${cp.toString(16).padStart(4, '0')}`;
+    })
+    .replace(BLANK_RUN_RE, (run) => ` [${run.length} blanks] `);
 }
 
 function approvalTarget(approval) {
@@ -1398,10 +1414,19 @@ async function resolveActiveCwd($, run) {
 }
 
 // One permission question from a client-enforced run: the person answers in
-// Claude Code's own dialog and the wrapper reads the answer file. A dismissed
-// dialog, a -p session or a failed write is a deny.
+// Claude Code's own dialog and the wrapper reads the answer file. The file
+// holds the token the wrapper sent for that decision on its stderr, not a
+// decision word, so a program the agent started that rewrites the file cannot
+// turn a deny into an allow. A dismissed dialog, a -p session, a request
+// without tokens or a failed write is a deny.
+const ANSWER_TOKEN_RE = /^[0-9a-f]{32,128}$/;
+
 async function answerPermissionRequest($, run, ev, answerDir) {
   if (!answerDir || typeof ev.id !== 'string' || !/^perm-[A-Za-z0-9-]{8,80}$/.test(ev.id)) return 'deny';
+  const tokens = ev.answer_tokens && typeof ev.answer_tokens === 'object' ? ev.answer_tokens : {};
+  const allowToken = typeof tokens.allow === 'string' && ANSWER_TOKEN_RE.test(tokens.allow) ? tokens.allow : '';
+  const denyToken = typeof tokens.deny === 'string' && ANSWER_TOKEN_RE.test(tokens.deny) ? tokens.deny : '';
+  if (!allowToken || !denyToken || allowToken === denyToken) return 'deny';
   const role = run.role || 'worker';
   const target = approvalTarget(ev);
   const rule = ev.rule ? ` Matched rule: ${visibleText(ev.rule)}.` : '';
@@ -1416,7 +1441,7 @@ async function answerPermissionRequest($, run, ev, answerDir) {
     decision = 'deny';
   }
   try {
-    await $.fs.write(joinPath(answerDir, `${ev.id}.json`), `${JSON.stringify({ decision })}\n`);
+    await $.fs.write(joinPath(answerDir, `${ev.id}.answer`), `${decision === 'allow' ? allowToken : denyToken}\n`);
   } catch {
     return 'deny';
   }

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { fail } from './cli.mjs';
+import { assertNotPrivateFile } from './context/workspace-fs.mjs';
 import { validateFilePath } from './host-env.mjs';
 import {
   AUTO_ROUTE_LEVELS,
@@ -329,7 +330,7 @@ export function parseRunArgs(argv) {
     if (stripped.includes('\0')) fail('Prompt contains NUL (\\0) byte');
     if (!stripped.trim()) fail('Prompt is empty');
   }
-  if (opts.promptFile !== null) validateFilePath(opts.promptFile, '--prompt-file');
+  if (opts.promptFile !== null) assertNotPrivateFile(validateFilePath(opts.promptFile, '--prompt-file'), '--prompt-file');
   if (opts.explicitAuto && opts.readOnly) fail('Cannot combine --mode auto and --read-only');
   if (opts.isolated && opts.addDirs.length > 0) fail('Cannot combine --isolated with --add-dir');
   if (opts.allowUrl && !opts.readOnly) fail('--allow-url requires --read-only');
@@ -414,7 +415,7 @@ export async function loadPromptText(opts) {
   if (opts.prompt !== null) {
     raw = opts.prompt;
   } else if (opts.promptFile !== null) {
-    const absPrompt = validateFilePath(opts.promptFile, '--prompt-file');
+    const absPrompt = assertNotPrivateFile(validateFilePath(opts.promptFile, '--prompt-file'), '--prompt-file');
     try { raw = fs.readFileSync(absPrompt, 'utf8'); }
     catch (err) { fail(`Failed to read --prompt-file: ${err.message}`); }
   } else if (opts.stdin) {

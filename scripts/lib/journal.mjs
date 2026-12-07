@@ -9,6 +9,31 @@ const LOCK_STALE_MS = 24 * 60 * 60 * 1000;
 const ORPHAN_LOCK_DIR_GRACE_MS = 5000;
 const RETRYABLE_WIN_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
+// The ids a conversation can be resumed with: the same rule as the Mod's
+// resume link (hooks/run-detail.mjs), which also satisfies `--resume` (no
+// leading "-", no whitespace or NUL). An id is passed to a provider CLI as an
+// argument, so one read back from runs.jsonl must never parse as a flag.
+export const CONVERSATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+/**
+ * @param {unknown} value
+ * @returns {value is string}
+ */
+export function isConversationId(value) {
+  return typeof value === 'string' && CONVERSATION_ID_RE.test(value);
+}
+
+// A conversation id that does not pass isConversationId is journaled as null,
+// so a later --resume-last cannot pick it up.
+function withCheckedConversationId(record) {
+  if (!record || typeof record !== 'object') return record;
+  const out = { ...record };
+  for (const key of ['conversation_id', 'conversationId']) {
+    if (Object.hasOwn(out, key) && out[key] !== null && !isConversationId(out[key])) out[key] = null;
+  }
+  return out;
+}
+
 const SLEEP_ARRAY = typeof SharedArrayBuffer === 'function'
   ? new Int32Array(new SharedArrayBuffer(4))
   : null;
@@ -222,11 +247,11 @@ export function appendRunEntry(cacheDir, entry) {
   const runsFile = path.join(cacheDir, 'runs.jsonl');
   return withRunsLock(runsFile, () => {
     const entries = readRunsFile(runsFile, { strict: true });
-    const record = {
+    const record = withCheckedConversationId({
       started_at: new Date().toISOString(),
       ...entry,
       ...(entry.cwd ? { cwd: normalizeCwd(entry.cwd) } : {}),
-    };
+    });
     entries.push(record);
     writeRunsFile(runsFile, entries);
     return record;
@@ -247,11 +272,11 @@ export function updateRunEntry(cacheDir, runId, patch) {
       }
     }
     if (idx === -1) return null;
-    const updated = {
+    const updated = withCheckedConversationId({
       ...entries[idx],
       ...patch,
       updated_at: patch?.updated_at ?? new Date().toISOString(),
-    };
+    });
     entries[idx] = updated;
     writeRunsFile(runsFile, entries);
     return updated;
@@ -387,10 +412,7 @@ export function journalResultFields(envelope) {
 export function findLastRun(cacheDir, cwd) {
   const runs = listRuns(cacheDir, { cwd, limit: Infinity });
   for (const entry of runs) {
-    const cid = entry.conversation_id ?? entry.conversationId;
-    if (typeof cid === 'string' && cid.trim().length > 0) {
-      return entry;
-    }
+    if (isConversationId(entry.conversation_id ?? entry.conversationId)) return entry;
   }
   return null;
 }

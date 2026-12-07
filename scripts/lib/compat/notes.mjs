@@ -49,19 +49,29 @@ export const KNOWN_ISSUES = Object.freeze({
     {
       title: 'Commands run unsandboxed on native Windows unless the Windows sandbox is configured',
       versions: '0.124',
-      detail: 'Write runs set `windows.sandbox="unelevated"` and fail when that sandbox cannot start, rather than running commands outside it.',
+      detail: '`--sandbox read-only` alone does not sandbox commands there. Read-only and write runs set `windows.sandbox="unelevated"` and fail when that sandbox cannot start, rather than running commands outside it.',
+    },
+    {
+      title: 'Exec-policy `allow` rules run matching commands outside the sandbox',
+      versions: '0.124',
+      detail: 'Rules come from `~/.codex/rules/` and the `.codex/rules/` of a trusted project. Read-only runs pass `--ignore-rules` and are refused with exit `17` by a build without it; write runs keep the rules of the user.',
     },
     {
       title: 'Project `.codex/` configuration loads in trusted folders',
       versions: '0.124',
-      detail: 'Folder trust lives in user configuration the wrapper does not read, so a `.codex/config.toml` or `.codex/hooks.json` in the workspace or a parent refuses the run with exit `17`.',
+      detail: 'Folder trust lives in user configuration the wrapper does not read, so a `.codex/config.toml`, `.codex/hooks.json`, `.codex/rules/` or `.codex/agents/` (agent roles that can add MCP servers or change the sandbox) in the workspace or a parent refuses the run with exit `17`.',
     },
   ]),
   gemini: Object.freeze([
     {
       title: 'Headless runs always trust the folder',
       versions: '0.39',
-      detail: 'A workspace `.gemini/settings.json` loads, with its MCP servers, hooks and tool discovery commands. Read-only runs block every MCP server and point the CLI at generated system settings that turn hooks and discovery off; a project `.env` that sets CLI variables, or workspace include directories, refuse the run.',
+      detail: 'A workspace `.gemini/settings.json` loads, with its MCP servers, hooks and tool discovery commands. Read-only runs block every MCP server and point the CLI at generated system settings that turn hooks and discovery off; workspace include directories refuse the run.',
+    },
+    {
+      title: 'A project `.env` is loaded into the environment of the CLI',
+      versions: '0.39',
+      detail: 'The nearest `.gemini/.env` or `.env` above the workspace sets every variable not already set, before any setting, and reaches the shell, rg and git; `SANDBOX=1` from it skips the sandbox. A project environment file that sets any variable refuses read-only and write runs with exit `17`.',
     },
     {
       title: 'Headless plan mode can switch the session to YOLO',

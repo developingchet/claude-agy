@@ -9,6 +9,7 @@ import { createAcpPolicyBroker } from './acp-policy.mjs';
 import { CliError, EXIT } from './cli.mjs';
 import { loadClientRules } from './client-rules.mjs';
 import { validateFilePath } from './host-env.mjs';
+import { ANSWER_FILE_SUFFIX } from './permission-answers.mjs';
 import { writeProgressLine } from './progress.mjs';
 import { createWorkspaceGuard } from './workspace-guard.mjs';
 
@@ -126,7 +127,7 @@ function openAnswerDir(dir) {
 function closeAnswerDir(dir) {
   try {
     for (const name of fs.readdirSync(dir)) {
-      if (/^perm-[A-Za-z0-9-]+\.json$/.test(name)) fs.rmSync(path.join(dir, name), { force: true });
+      if (name.startsWith('perm-') && name.endsWith(ANSWER_FILE_SUFFIX)) fs.rmSync(path.join(dir, name), { force: true });
     }
     fs.rmdirSync(dir);
   } catch {}

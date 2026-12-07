@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CliError, EXIT, emitJson, fail, getPluginMetadata } from './lib/cli.mjs';
+import { CliError, EXIT, emitJson, escapeControlChars, fail, getPluginMetadata } from './lib/cli.mjs';
 import { cmdAgents, cmdConversations } from './lib/cmd-agents.mjs';
 import { cmdKillPid, cmdKillPids } from './lib/cmd-kill.mjs';
 import { cmdModels, cmdQuota } from './lib/cmd-models.mjs';
@@ -313,7 +313,7 @@ export async function main(argv = process.argv.slice(2)) {
     const exitCode = err instanceof CliError ? err.exitCode : EXIT.AGY_FAILED;
     const status = err instanceof CliError ? err.status : 'AGY_FAILED';
     if (sub === 'run' && !argv.includes('--json') && explicitPretty === null && Boolean(process.stdout.isTTY)) {
-      process.stderr.write(`agy.mjs run: ${err?.message || String(err)}\n`);
+      process.stderr.write(`agy.mjs run: ${escapeControlChars(err?.message || String(err))}\n`);
       return exitCode;
     }
     let errPretty = explicitPretty !== null

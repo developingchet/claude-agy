@@ -39,6 +39,7 @@ import {
   withTempDir,
   writePromptFile,
 } from './helpers/agy-harness.mjs';
+import { initRepoWithSubmodule, markerFilterCommand, plantSubmoduleFilter, submoduleFileToucher } from './helpers/git-submodule.mjs';
 
 const PLAN = Object.freeze({
   mode: /** @type {const} */ ('bwrap'),
@@ -485,6 +486,41 @@ test('an unchanged repository still reports changed files through the hardened g
     assert.deepEqual(res.added, ['b.txt']);
     assert.ok(gitProtectPaths(guard).some((p) => p.endsWith(path.join('.git', 'config'))));
     assert.ok(gitProtectPaths(guard).some((p) => p.endsWith(path.join('.git', 'hooks'))));
+  });
+});
+
+test('a filter planted in a submodule during a contained run is reported and never runs from the post-run git calls', () => {
+  withTempDirSync((dir) => {
+    const { repo } = initRepoWithSubmodule(dir);
+    const marker = path.join(dir, 'filter-ran');
+    const captured = captureRunRepoGuard(repo);
+    assert.ok(captured.guard, captured.error ?? 'guard');
+    const gitCtx = { guard: captured.guard, runGit: hardenedGitRunner(captured.guard), changedControls: changedGitControls };
+    const preGit = snapshotGitWorkspace(repo, process.env, { runGit: gitCtx.runGit });
+
+    const protect = gitProtectPaths(captured.guard).map((p) => path.relative(captured.guard.root, p).replace(/\\/g, '/'));
+    assert.ok(protect.includes('.git/modules/sub/config'), JSON.stringify(protect));
+    assert.ok(protect.includes('sub/.git'), 'the submodule .git pointer file is read-only');
+
+    // What a contained agent can write: the submodule's config under
+    // .git/modules/ and its attributes, then a file the filter would clean.
+    plantSubmoduleFilter(repo, markerFilterCommand(dir, marker));
+    const touch = submoduleFileToucher(repo);
+    touch();
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'changed\n');
+    const res = collectChangedFiles(null, preGit, repo, false, gitCtx);
+    assert.equal(res.skipped, true);
+    const changed = res.git_config_changed.map((p) => path.relative(captured.guard.root, p).replace(/\\/g, '/')).sort();
+    assert.deepEqual(changed, ['.git/modules/sub/config', 'sub/.gitattributes']);
+
+    // Even through a runner that skips the guard, status leaves the submodule alone.
+    touch();
+    const post = snapshotGitWorkspace(repo, process.env, { runGit: gitCtx.runGit });
+    assert.deepEqual([...post.entries.keys()], ['a.txt']);
+    assert.equal(fs.existsSync(marker), false, 'the planted clean filter did not run');
+    const next = captureRunRepoGuard(repo).guard;
+    assert.ok(next && gitProtectPaths(next).some((p) => p === path.resolve(next.root, 'sub', '.gitattributes')),
+      'a submodule .gitattributes that exists is read-only in the next run');
   });
 });
 

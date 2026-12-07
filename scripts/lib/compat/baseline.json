@@ -186,6 +186,7 @@
         "--add-dir": true,
         "--cd": true,
         "--config": true,
+        "--ignore-rules": true,
         "--json": true,
         "--model": true,
         "--sandbox": true,
@@ -213,7 +214,8 @@
             "--config",
             "--add-dir",
             "--skip-git-repo-check",
-            "--cd"
+            "--cd",
+            "--ignore-rules"
           ],
           "missing": []
         },

@@ -1,9 +1,10 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runQuickSync, hasHelpFlagToken, parseSemver } from '../binary.mjs';
+import { hasHelpFlagToken, parseSemver } from '../binary.mjs';
 import { DOCTOR_HINT, EXIT, fail } from '../cli.mjs';
-import { filterEnv, isWsl, isWslWindowsMount, validateFilePath } from '../host-env.mjs';
+import { filterEnv, isWsl, isWslWindowsMount, resolveCacheDirForIo, validateFilePath } from '../host-env.mjs';
 import { atomicWriteFile } from '../journal.mjs';
 import { SCRUB_ENV_KEYS, isDangerousPath, isInsideRoot, readJsonSafe, realPathSafe } from '../util.mjs';
 
@@ -167,12 +168,24 @@ export function resolveProviderBinary(spec, opts = {}) {
   return missing('was not found on PATH');
 }
 
+// Variables that change what a provider CLI's own child processes load or
+// where they look, whichever provider it is: the dynamic loader (LD_PRELOAD,
+// DYLD_INSERT_LIBRARIES), git (GIT_DIR, GIT_CONFIG_*, GIT_SSH_COMMAND), the
+// ripgrep configuration file the search tools read, shell start-up files
+// (BASH_ENV, ENV) and the sandbox switches the Gemini CLI reads (SANDBOX marks
+// the process as already sandboxed, SANDBOX_FLAGS and SANDBOX_MOUNTS widen
+// the container, SEATBELT_PROFILE picks the macOS profile). The wrapper sets
+// none of them for a provider run.
+export const PROVIDER_PROCESS_ENV_KEYS = Object.freeze([
+  'LD_*', 'DYLD_*', 'RIPGREP_*', 'GIT_*', 'BASH_ENV', 'ENV', 'SANDBOX*', 'SEATBELT_*',
+]);
+
 /**
  * @param {readonly string[]} extraKeys
  * @returns {(upper: string) => boolean}
  */
 function scrubPredicate(extraKeys) {
-  const all = [...SCRUB_ENV_KEYS, ...extraKeys].map((k) => k.toUpperCase());
+  const all = [...SCRUB_ENV_KEYS, ...PROVIDER_PROCESS_ENV_KEYS, ...extraKeys].map((k) => k.toUpperCase());
   const exact = new Set(all.filter((k) => !k.endsWith('*')));
   const prefixes = all.filter((k) => k.endsWith('*')).map((k) => k.slice(0, -1));
   return (upper) => exact.has(upper) || prefixes.some((p) => upper.startsWith(p));
@@ -180,7 +193,8 @@ function scrubPredicate(extraKeys) {
 
 /**
  * The scrubbed child environment for a provider: the variables every
- * delegation removes plus the provider's own credential and bypass switches.
+ * delegation removes, the process-loading variables above, and the
+ * provider's own credential and bypass switches.
  *
  * @param {readonly string[]} extraKeys
  * @param {Record<string, string | undefined>} [env]
@@ -219,6 +233,62 @@ function binaryFingerprint(resolved) {
 }
 
 /**
+ * The environment for a provider's version, help and model-listing commands:
+ * the scrubbed run environment plus the adapter's `commandEnv`, which turns
+ * project configuration off the way a run does.
+ *
+ * @param {import('./interface.mjs').ProviderAdapter} adapter
+ * @param {Record<string, string>} cleanEnv
+ * @returns {Record<string, string>}
+ */
+export function providerCommandEnv(adapter, cleanEnv) {
+  return { ...cleanEnv, ...(adapter.commandEnv ?? {}) };
+}
+
+/**
+ * Creates a new empty working directory: under the wrapper's cache directory,
+ * whose parents are the user's own, or in the system temporary directory when
+ * no cache directory is configured or usable. On a shared /tmp another user
+ * could plant a `.env` that the Gemini CLI would find walking up.
+ */
+function makeNeutralDir() {
+  try {
+    const cacheDir = resolveCacheDirForIo();
+    if (cacheDir) {
+      const base = path.join(cacheDir, 'neutral-cwd');
+      fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+      return fs.mkdtempSync(path.join(base, 'claude-agy-cmd-'));
+    }
+  } catch {}
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'claude-agy-cmd-'));
+}
+
+/**
+ * Runs a provider's version, help or model-listing command from a new empty
+ * directory that is removed afterwards. These commands load configuration
+ * from their working directory like a run does (opencode project files, a
+ * Gemini project `.env`, Codex and Copilot project folders), and the
+ * directory the wrapper was started in is usually a repository.
+ *
+ * @param {import('./interface.mjs').ResolvedBinary} resolved
+ * @param {string[]} args
+ * @param {Record<string, string>} env
+ * @param {number} [timeoutMs]
+ * @returns {import('node:child_process').SpawnSyncReturns<string>}
+ */
+export function runProviderCommandSync(resolved, args, env, timeoutMs = PROBE_TIMEOUT_MS) {
+  const cwd = makeNeutralDir();
+  try {
+    return spawnSync(resolved.command, [...resolved.prefixArgs, ...args], {
+      cwd, env, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8', timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024,
+    });
+  } finally {
+    try { fs.rmSync(cwd, { recursive: true, force: true }); } catch {}
+  }
+}
+
+/**
  * Runs `<cli> --version` and parses the first semantic version it prints.
  *
  * @param {import('./interface.mjs').ResolvedBinary} resolved
@@ -227,7 +297,7 @@ function binaryFingerprint(resolved) {
  * @returns {{ version: string | null, verRes: import('node:child_process').SpawnSyncReturns<string> }}
  */
 export function readProviderVersion(resolved, cleanEnv, timeoutMs = PROBE_TIMEOUT_MS) {
-  const verRes = runQuickSync(resolved, ['--version'], cleanEnv, timeoutMs);
+  const verRes = runProviderCommandSync(resolved, ['--version'], cleanEnv, timeoutMs);
   // A sentence-final period ("GitHub Copilot CLI 1.0.91.") is not part of the version.
   const verText = `${verRes.stdout || ''}\n${verRes.stderr || ''}`.replace(/(\d)\.(?=\s|$)/g, '$1');
   return { version: parseSemver(verText)?.raw ?? null, verRes };
@@ -251,15 +321,19 @@ export function probeProvider(adapter, resolved, cleanEnv, cacheDir, mode = null
   if (cacheFile && fingerprint) {
     const cached = readJsonSafe(cacheFile, { requireObject: true });
     const data = cached.ok && cached.exists && !cached.empty ? /** @type {Record<string, any>} */ (cached.data) : null;
-    if (data && data.fingerprint === fingerprint && Date.now() - Number(data.savedAt) < CAPABILITY_TTL_MS && data.probe?.help_ok) {
+    // A cached probe counts only for the flags it checked; an adapter that
+    // now needs another flag probes again.
+    const sameFlags = Array.isArray(data?.required) && data.required.join(' ') === required.join(' ');
+    if (data && sameFlags && data.fingerprint === fingerprint && Date.now() - Number(data.savedAt) < CAPABILITY_TTL_MS && data.probe?.help_ok) {
       return { ...data.probe, cached: true };
     }
   }
-  const { version, verRes } = readProviderVersion(resolved, cleanEnv);
+  const commandEnv = providerCommandEnv(adapter, cleanEnv);
+  const { version, verRes } = readProviderVersion(resolved, commandEnv);
   if (verRes.error && /** @type {NodeJS.ErrnoException} */ (verRes.error).code === 'ENOENT') {
     fail(verRes.error.message, EXIT.AGY_MISSING, 'AGY_MISSING');
   }
-  const helpRes = runQuickSync(resolved, [...adapter.helpArgs], cleanEnv, PROBE_TIMEOUT_MS);
+  const helpRes = runProviderCommandSync(resolved, [...adapter.helpArgs], commandEnv, PROBE_TIMEOUT_MS);
   const helpText = `${helpRes.stdout || ''}\n${helpRes.stderr || ''}`;
   const helpOk = helpRes.status === 0;
   const missing = required.filter((flag) => !hasHelpFlagToken(helpText, flag));
@@ -271,7 +345,7 @@ export function probeProvider(adapter, resolved, cleanEnv, cacheDir, mode = null
   };
   if (cacheFile && fingerprint && helpOk && missing.length === 0) {
     try {
-      atomicWriteFile(cacheFile, `${JSON.stringify({ fingerprint, savedAt: Date.now(), probe }, null, 2)}\n`, { mode: 0o600 });
+      atomicWriteFile(cacheFile, `${JSON.stringify({ fingerprint, required, savedAt: Date.now(), probe }, null, 2)}\n`, { mode: 0o600 });
     } catch {}
   }
   return { ...probe, cached: false };
@@ -294,7 +368,7 @@ export function assertProbeUsable(adapter, probe, mode = null) {
   const missingModeFlags = probe.missing_flags.filter((flag) => modeFlags.includes(flag));
   if (probe.help_ok && missingModeFlags.length > 0) {
     fail(
-      `This ${adapter.displayName} CLI build (${probe.version ?? 'unknown version'}) does not expose ${missingModeFlags.join(', ')}, so a ${mode} run cannot be enforced and is refused. Hint: Upgrade the CLI or use --read-only.`,
+      `This ${adapter.displayName} CLI build (${probe.version ?? 'unknown version'}) does not expose ${missingModeFlags.join(', ')}, so a ${mode} run cannot be enforced and is refused. Hint: ${mode === 'read-only' ? 'Upgrade the CLI.' : 'Upgrade the CLI or use --read-only.'}`,
       EXIT.AUTO_UNAVAILABLE,
       'AUTO_UNAVAILABLE',
     );
@@ -312,6 +386,20 @@ export function assertProbeUsable(adapter, probe, mode = null) {
       EXIT.CLI_FLAG_ERROR,
       'CLI_FLAG_ERROR',
     );
+  }
+}
+
+/**
+ * Refuses a resume id that a CLI could read as a flag. Adapters also pass the
+ * id after `--` or as `--flag=value`; this check keeps an id from the journal
+ * or a caller from reaching argv at all when it looks like an option.
+ *
+ * @param {string} displayName
+ * @param {string} id
+ */
+export function assertResumeId(displayName, id) {
+  if (typeof id !== 'string' || id === '' || id.startsWith('-') || /[\s\0]/.test(id)) {
+    fail(`Invalid conversation ID for ${displayName}: it is empty, starts with "-" or contains whitespace.`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
   }
 }
 

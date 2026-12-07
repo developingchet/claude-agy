@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { filterEnv } from './host-env.mjs';
+import { SUBMODULE_ISOLATION_CONFIG, withSubmodulesIgnored } from './git-isolation.mjs';
 
 const MAX_HASH_BYTES = 10 * 1024 * 1024;
 
@@ -64,7 +65,12 @@ function fingerprintFile(repoRoot, relPath) {
  */
 export function runGitSync(cwd, args, env, opts = {}) {
   const gitEnv = filterEnv(env, (upper) => upper.startsWith('GIT_'));
-  return spawnSync('git', ['-c', 'core.fsmonitor=false', '--no-optional-locks', ...args], {
+  return spawnSync('git', [
+    '-c', 'core.fsmonitor=false',
+    ...SUBMODULE_ISOLATION_CONFIG,
+    '--no-optional-locks',
+    ...withSubmodulesIgnored(args),
+  ], {
     cwd, env: gitEnv, shell: false, windowsHide: true,
     encoding: opts.encoding ?? 'utf8',
     timeout: opts.timeout ?? 15000,

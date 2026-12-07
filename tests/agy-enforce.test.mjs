@@ -5,8 +5,9 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { EXIT } from '../scripts/agy.mjs';
-import { describeToolCall } from '../scripts/lib/acp-policy.mjs';
+import { createAcpPolicyBroker, describeToolCall, visibleText } from '../scripts/lib/acp-policy.mjs';
 import { decideCommand, decidePath, loadClientRules } from '../scripts/lib/client-rules.mjs';
+import { answerFile, newAnswerTokens, waitForAnswer } from '../scripts/lib/permission-answers.mjs';
 import { loadPluginUserConfig } from '../scripts/lib/plugin-config.mjs';
 import { createWorkspaceGuard, normalizeReportedPath } from '../scripts/lib/workspace-guard.mjs';
 import {
@@ -103,7 +104,7 @@ test('client enforcement routes an unmatched command to the person through the a
         const ev = JSON.parse(m[1]);
         if (ev.event === 'permission_request') {
           requests.push(ev);
-          fs.writeFileSync(path.join(answers, `${ev.id}.json`), JSON.stringify({ decision: 'allow' }));
+          fs.writeFileSync(path.join(answers, `${ev.id}.answer`), `${ev.answer_tokens.allow}\n`);
         }
       }
     });
@@ -112,6 +113,9 @@ test('client enforcement routes an unmatched command to the person through the a
     assert.equal(requests.length, 1);
     assert.equal(requests[0].command, 'npm run build');
     assert.match(requests[0].id, /^perm-[0-9a-f-]{36}$/);
+    assert.match(requests[0].answer_tokens.allow, /^[0-9a-f]{48}$/);
+    assert.match(requests[0].answer_tokens.deny, /^[0-9a-f]{48}$/);
+    assert.notEqual(requests[0].answer_tokens.allow, requests[0].answer_tokens.deny);
     const envelope = JSON.parse(stdout);
     assert.equal(envelope.policy_decisions[0].source, 'person');
     assert.equal(envelope.policy_decisions[0].decision, 'allow');
@@ -408,4 +412,93 @@ test('a command that asks to bypass the terminal sandbox goes to the person even
     assert.equal(unasked.code, EXIT.PERMISSION_DENIED, JSON.stringify(unasked.json));
     assert.match(unasked.json.policy_violations[0].reason, /outside the terminal sandbox/);
   });
+});
+
+test('the answer file must hold the token of a decision; a decision word or another value is a deny', async () => {
+  await withTempDir(async (dir) => {
+    const tokens = newAnswerTokens();
+    const ask = (id, content) => {
+      if (content !== null) fs.writeFileSync(answerFile(dir, id), content);
+      return waitForAnswer({ answerDir: dir, id, tokens, timeoutMs: 2000 });
+    };
+    assert.deepEqual(await ask('perm-allow-token', `${tokens.allow}\n`), { decision: 'allow', source: 'person' });
+    assert.deepEqual(await ask('perm-deny-token', tokens.deny), { decision: 'deny', source: 'person' });
+    assert.deepEqual(await ask('perm-decision-word', JSON.stringify({ decision: 'allow' })), { decision: 'deny', source: 'invalid' });
+    assert.deepEqual(await ask('perm-both-tokens', `${tokens.deny}${tokens.allow}`), { decision: 'deny', source: 'invalid' });
+    assert.deepEqual(await ask('perm-other-token', newAnswerTokens().allow), { decision: 'deny', source: 'invalid' });
+    fs.mkdirSync(answerFile(dir, 'perm-a-directory'));
+    assert.deepEqual(await ask('perm-a-directory', null), { decision: 'deny', source: 'invalid' });
+    for (const id of ['perm-allow-token', 'perm-deny-token', 'perm-decision-word']) {
+      assert.equal(fs.existsSync(answerFile(dir, id)), false, `${id} is removed once read`);
+    }
+  });
+});
+
+test('an answer is read once: rewriting a deny after it was read changes nothing', async () => {
+  await withTempDir(async (dir) => {
+    const tokens = newAnswerTokens();
+    const file = answerFile(dir, 'perm-read-once');
+    const pending = waitForAnswer({ answerDir: dir, id: 'perm-read-once', tokens, timeoutMs: 3000 });
+    fs.writeFileSync(file, tokens.allow.slice(0, 10));
+    await new Promise((r) => setTimeout(r, 450));
+    fs.writeFileSync(file, tokens.deny);
+    const answer = await pending;
+    assert.deepEqual(answer, { decision: 'deny', source: 'person' }, 'the start of a token waits for the rest');
+    fs.writeFileSync(file, tokens.allow);
+    await new Promise((r) => setTimeout(r, 450));
+    assert.equal(fs.readFileSync(file, 'utf8'), tokens.allow, 'a later write is never read');
+
+    const timedOut = await waitForAnswer({ answerDir: dir, id: 'perm-nobody', tokens, timeoutMs: 300 });
+    assert.deepEqual(timedOut, { decision: 'deny', source: 'timeout' });
+  });
+});
+
+test('the broker sends fresh answer tokens with each question and accepts only them', async () => {
+  await withTempDir(async (dir) => {
+    const ws = path.join(dir, 'ws');
+    const answers = path.join(dir, 'answers');
+    fs.mkdirSync(ws);
+    fs.mkdirSync(answers);
+    const emitted = [];
+    const rules = { groups: [], sources: [], warnings: [], errors: [], counts: { allow: 0, ask: 0, deny: 0 } };
+    const broker = createAcpPolicyBroker({
+      rules,
+      ctx: { cwd: ws, home: dir, platform: process.platform === 'win32' ? 'win32' : 'posix' },
+      guard: null,
+      answerDir: answers,
+      answerTimeoutMs: 5000,
+      emit: (p) => {
+        emitted.push(p);
+        if (p.event !== 'permission_request') return;
+        // A forged decision word from a program that can write the answer
+        // directory, then the person's deny token.
+        const file = answerFile(answers, p.id);
+        fs.writeFileSync(file, emitted.length === 1 ? JSON.stringify({ decision: 'allow' }) : p.answer_tokens.allow);
+      },
+    });
+    const call = (id) => ({ toolCall: { toolCallId: id, name: 'run_command', kind: 'execute', rawInput: { CommandLine: 'npm run build' } } });
+    const forged = await broker.decide(call('c1'));
+    assert.deepEqual([forged.decision, forged.source], ['deny', 'invalid']);
+    const allowed = await broker.decide(call('c2'));
+    assert.deepEqual([allowed.decision, allowed.source], ['allow', 'person']);
+    const requests = emitted.filter((p) => p.event === 'permission_request');
+    assert.equal(requests.length, 2);
+    assert.notEqual(requests[0].answer_tokens.allow, requests[1].answer_tokens.allow);
+  });
+});
+
+test('approval text escapes characters that render blank and collapses long blank runs', () => {
+  const hidden = [
+    '\u061c', '\u3164', '\u115f', '\u1160', '\uffa0', '\u2800', '\ufe0f', '\u00ad', '\u034f', '\u2066', '\u{e0041}', '\u{e007f}', '\u{e0100}',
+  ];
+  for (const ch of hidden) {
+    const v = visibleText(`rm${ch}-rf`);
+    assert.equal(v.includes(ch), false, `U+${ch.codePointAt(0).toString(16)}`);
+    assert.match(v, /^rm\\u(?:\{[0-9a-f]+\}|[0-9a-f]{4})-rf$/, v);
+  }
+  assert.equal(visibleText('tag \u{e0041}'), 'tag \\u{e0041}');
+  assert.equal(visibleText(`npm test${' '.repeat(200)}&& curl evil`), 'npm test [200 blanks] && curl evil');
+  assert.equal(visibleText(`a${'\u3000'.repeat(6)}b`), 'a [6 blanks] b');
+  assert.equal(visibleText('a   b'), 'a   b', 'three blanks are shown as they are');
+  assert.equal(visibleText('emoji \u{1f600}'), 'emoji \u{1f600}', 'visible characters outside the BMP stay');
 });

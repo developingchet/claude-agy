@@ -20,7 +20,7 @@
 // rule allows the command, not running it with full disk and network access.
 
 import { decideCommand, decidePath, decideUrl } from './client-rules.mjs';
-import { newRequestId, waitForAnswer } from './permission-answers.mjs';
+import { newAnswerTokens, newRequestId, waitForAnswer } from './permission-answers.mjs';
 import { DEFAULT_ANSWER_TIMEOUT_SECONDS } from './plugin-config.mjs';
 import { normalizeReportedPath, resolveRealPath } from './workspace-guard.mjs';
 
@@ -170,17 +170,33 @@ export function describeToolCall(rawCall, { cwd = null } = {}) {
   };
 }
 
+// Characters that render as nothing or as blank space without being
+// whitespace: control and format characters (bidirectional marks, zero-width
+// characters, the Arabic letter mark U+061C, tag characters U+E0000-E007F),
+// line and paragraph separators, variation selectors, combining marks that
+// show nothing, and the Hangul and Braille blanks (U+115F, U+1160, U+3164,
+// U+FFA0, U+2800).
+const HIDDEN_CHAR_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]/gu;
+// Runs of more than three blank characters are shown as a count, so a long
+// run cannot push the rest of a command out of view.
+const BLANK_RUN_RE = /[ \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]{4,}/g;
+
 /**
- * Text as the person will see it: control, bidirectional and zero-width
- * characters become visible escapes, so a request cannot forge lines or hide
- * part of itself in the approval question.
+ * Text as the person will see it: control, format, bidirectional, zero-width
+ * and other invisible characters become visible escapes, and long runs of
+ * blanks a marked count, so a request cannot forge lines or hide part of
+ * itself in the approval question.
  * @param {string} text
  * @returns {string}
  */
 export function visibleText(text) {
   return text
     .replace(/\r\n|\r|\n/g, ' \u23CE ')
-    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+    .replace(HIDDEN_CHAR_RE, (c) => {
+      const cp = /** @type {number} */ (c.codePointAt(0));
+      return cp > 0xffff ? `\\u{${cp.toString(16)}}` : `\\u${cp.toString(16).padStart(4, '0')}`;
+    })
+    .replace(BLANK_RUN_RE, (run) => ` [${run.length} blanks] `);
 }
 
 /**
@@ -264,11 +280,13 @@ export function createAcpPolicyBroker({
     const base = { tool: req.tool, target: targetOf(req), rule: d.rule };
     if (!answerDir) return { ...base, decision: 'deny', source: 'no-answer-channel' };
     // A command the question cannot show in full is refused rather than asked
-    // about by its first part.
-    if (req.command !== null && visibleText(req.command).length > COMMAND_SHOW_MAX) {
+    // about by its first part. The raw length counts too: a counted blank run
+    // is short on screen but still sends the whole command.
+    if (req.command !== null && (req.command.length > COMMAND_SHOW_MAX || visibleText(req.command).length > COMMAND_SHOW_MAX)) {
       return { ...base, decision: 'deny', source: 'too-long' };
     }
     const id = newRequestId();
+    const tokens = newAnswerTokens();
     emit({
       event: 'permission_request',
       id,
@@ -284,8 +302,9 @@ export function createAcpPolicyBroker({
       reason: shown(d.reason),
       rule: d.rule === null ? null : shown(d.rule),
       timeout_ms: answerTimeoutMs,
+      answer_tokens: tokens,
     });
-    const answer = await waitForAnswer({ answerDir, id, timeoutMs: answerTimeoutMs, signal });
+    const answer = await waitForAnswer({ answerDir, id, tokens, timeoutMs: answerTimeoutMs, signal });
     emit({ event: 'permission_resolved', id, decision: answer.decision, source: answer.source });
     return { ...base, decision: answer.decision, source: answer.source };
   };

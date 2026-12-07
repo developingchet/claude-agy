@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { SUBMODULE_ISOLATION_CONFIG, withSubmodulesIgnored } from './git-isolation.mjs';
 import { filterEnv } from './host-env.mjs';
 import { normPath, realPathSafe } from './util.mjs';
 
@@ -47,7 +48,12 @@ const SKIP_DIRS = new Set(['.git', 'node_modules']);
  * @param {NodeJS.ProcessEnv} env
  */
 function git(cwd, args, env) {
-  return spawnSync('git', ['-c', 'core.fsmonitor=false', '--no-optional-locks', ...args], {
+  return spawnSync('git', [
+    '-c', 'core.fsmonitor=false',
+    ...SUBMODULE_ISOLATION_CONFIG,
+    '--no-optional-locks',
+    ...withSubmodulesIgnored(args),
+  ], {
     cwd,
     env: filterEnv(env, (upper) => upper.startsWith('GIT_')),
     shell: false,

@@ -8,12 +8,18 @@ import {
   GitIntegrityError,
   captureRepoGuard,
   createSnapshot,
+  git,
   guardChanges,
   headOf,
+  repoState,
   restoreSnapshot,
   workTreeTree,
 } from '../scripts/lib/orchestrate/git-ops.mjs';
+import { runGitSync } from '../scripts/lib/git-snapshot.mjs';
+import { collectGitDiffContext } from '../scripts/lib/review.mjs';
+import { createWorkspaceGuard } from '../scripts/lib/workspace-guard.mjs';
 import { initGitRepo, makeTempDir, removeTempDir, runGit, runWrapperAsync } from './helpers/agy-harness.mjs';
+import { initRepoWithSubmodule, markerFilterCommand, plantSubmoduleFilter, submoduleFileToucher } from './helpers/git-submodule.mjs';
 
 const fwd = (p) => p.replace(/\\/g, '/');
 
@@ -167,6 +173,106 @@ test('task reports git configuration planted by the run and does not roll back t
     assert.deepEqual(res.json.git_config_changed.map((p) => path.basename(p)).sort(), ['.gitattributes', 'config']);
     assert.match(res.json.review_request.instructions, /git_config_changed/);
     assert.deepEqual(fired(), []);
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+test('wrapper git never enters a submodule, so a filter planted in one does not run and the guard reports it', () => {
+  const dir = makeTempDir('claude-agy-gitguard-sub-');
+  try {
+    const { repo } = initRepoWithSubmodule(dir);
+    const marker = path.join(dir, 'filter-ran');
+    const guard = captureRepoGuard(repo);
+    const head = headOf(guard);
+    plantSubmoduleFilter(repo, markerFilterCommand(dir, marker));
+    const touch = submoduleFileToucher(repo);
+
+    touch();
+    repoState(repo, { repo: guard });
+    touch();
+    git(repo, ['diff', 'HEAD', '--'], { repo: guard });
+    touch();
+    workTreeTree(guard.root, head);
+    touch();
+    runGitSync(repo, ['status', '--porcelain=v1', '-z', '-uall'], process.env);
+    touch();
+    runGitSync(repo, ['diff', 'HEAD', '--'], process.env);
+    assert.equal(fs.existsSync(marker), false, 'no git call ran the planted filter');
+
+    const changed = guardChanges(guard).map((p) => fwd(path.relative(guard.root, p)));
+    assert.deepEqual(changed.sort(), ['.git/modules/sub/config', 'sub/.gitattributes']);
+    assert.throws(() => workTreeTree(guard.root, head, { repo: guard }), GitIntegrityError);
+
+    touch();
+    plainGit(repo, ['status', '--porcelain']);
+    assert.equal(fs.existsSync(marker), true, 'the planted filter runs under plain git status');
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+test('review diff collection and the workspace copy never run a filter planted in a submodule', () => {
+  const dir = makeTempDir('claude-agy-gitguard-sub-');
+  try {
+    const { repo } = initRepoWithSubmodule(dir);
+    const marker = path.join(dir, 'filter-ran');
+    plantSubmoduleFilter(repo, markerFilterCommand(dir, marker));
+    const touch = submoduleFileToucher(repo);
+
+    touch();
+    collectGitDiffContext({ cwd: repo, gitEnv: process.env });
+    touch();
+    const copy = createWorkspaceGuard({ roots: [repo] });
+    copy.cleanup();
+    assert.equal(fs.existsSync(marker), false, 'no git call ran the planted filter');
+
+    touch();
+    plainGit(repo, ['status', '--porcelain']);
+    assert.equal(fs.existsSync(marker), true, 'the planted filter runs under plain git status');
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+test('the work-tree tree records the commit checked out in a submodule and a submodule that was removed', () => {
+  const dir = makeTempDir('claude-agy-gitguard-sub-');
+  try {
+    const { repo, sub } = initRepoWithSubmodule(dir);
+    fs.writeFileSync(path.join(sub, 't.txt'), 't\n');
+    runGit(sub, ['add', '-A']);
+    runGit(sub, ['commit', '-q', '-m', 'move the submodule']);
+    const subHead = runGit(sub, ['rev-parse', 'HEAD']).trim();
+    fs.writeFileSync(path.join(repo, 'b.txt'), 'b\n');
+
+    const guard = captureRepoGuard(repo);
+    const tree = workTreeTree(guard.root, headOf(guard), { repo: guard });
+    const entries = runGit(repo, ['ls-tree', tree]);
+    assert.match(entries, new RegExp(`^160000 commit ${subHead}\tsub$`, 'm'));
+    assert.match(entries, /\tb\.txt$/m);
+
+    fs.rmSync(sub, { recursive: true, force: true });
+    const after = captureRepoGuard(repo);
+    const removed = runGit(repo, ['ls-tree', workTreeTree(after.root, headOf(after), { repo: after })]);
+    assert.doesNotMatch(removed, /\tsub$/m);
+    assert.match(removed, /\tb\.txt$/m);
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+test('a config file included through another included file is guarded', () => {
+  const { dir, repo } = setup();
+  try {
+    const second = path.join(dir, 'second.gitconfig');
+    const first = path.join(dir, 'first.gitconfig');
+    fs.writeFileSync(second, '[user]\n\tname = x\n');
+    fs.writeFileSync(first, `[include]\n\tpath = ${fwd(second)}\n`);
+    runGit(repo, ['config', 'include.path', fwd(first)]);
+    const guard = captureRepoGuard(repo);
+    assert.deepEqual(guardChanges(guard), []);
+    fs.appendFileSync(second, '[core]\n\tfsmonitor = true\n');
+    assert.deepEqual(guardChanges(guard), [path.resolve(second)]);
   } finally {
     removeTempDir(dir);
   }

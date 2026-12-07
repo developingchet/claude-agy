@@ -9,20 +9,28 @@
 //   the real one's line-ending settings (GIT_CONFIG_SYSTEM), no inherited
 //   GIT_* variables, no auto gc or maintenance, and --no-textconv
 //   --no-ext-diff on diffs;
+// - git never descends into a submodule: status and diff run with
+//   --ignore-submodules=all, submodule recursion is off, and the work-tree
+//   tree leaves gitlinks out of `git add -A` (which checks a submodule for
+//   changes by running `git status` inside it, under the submodule's own
+//   config and attributes) and reads each submodule's HEAD instead;
 // - filter, diff and merge drivers cannot be switched off as a class, so a
 //   RepoGuard records, at a moment the tree is trusted, the git directory and
 //   hashes of everything that can define or select one (the repository and
 //   worktree config and the files they include, info/attributes, every
-//   .gitattributes, the worktree's .git pointer and commondir). Commands that
-//   read or write the agent-touched work tree check the guard first, refuse
-//   when anything changed, and locate the repository through the recorded
-//   git directory instead of the tree's own .git.
+//   .gitattributes, the worktree's .git pointer and commondir, and the same
+//   files of every submodule: its config, config.worktree and info/attributes
+//   under modules/, its .git pointer and the .gitattributes in its work
+//   tree). Commands that read or write the agent-touched work tree check the
+//   guard first, refuse when anything changed, and locate the repository
+//   through the recorded git directory instead of the tree's own .git.
 
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { SUBMODULE_ISOLATION_CONFIG, withSubmodulesIgnored } from '../git-isolation.mjs';
 import { filterEnv } from '../host-env.mjs';
 import { redactSecrets } from '../review.mjs';
 import { isInsideRoot } from '../util.mjs';
@@ -30,6 +38,12 @@ import { isInsideRoot } from '../util.mjs';
 export const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const REF_RE = /^[A-Za-z0-9._/@~^-]+$/;
 const CARRIED_SYSTEM_KEYS = ['core.autocrlf', 'core.eol', 'core.longpaths', 'core.symlinks'];
+const GITLINK_MODE = '160000';
+// Directories of a submodule's git directory that hold no configuration and
+// can be large; the walk for submodule config files does not enter them.
+const MODULE_DATA_DIRS = new Set(['objects', 'refs', 'logs', 'hooks', 'lfs', 'rr-cache']);
+
+export { SUBMODULE_ISOLATION_CONFIG, withSubmodulesIgnored };
 
 /**
  * @typedef {object} GitResult
@@ -43,6 +57,7 @@ const CARRIED_SYSTEM_KEYS = ['core.autocrlf', 'core.eol', 'core.longpaths', 'cor
  * @property {string} gitDir absolute git directory of this work tree
  * @property {string} commonDir absolute common git directory
  * @property {Record<string, string>} files hash per guarded path
+ * @property {string[]} [submoduleFiles] guarded paths that belong to submodules
  *
  * @typedef {object} RepoState
  * @property {string} root
@@ -132,9 +147,10 @@ export function git(cwd, args, { env = process.env, extraEnv = {}, timeout = 600
     '-c', 'core.untrackedCache=false',
     '-c', 'gc.auto=0',
     '-c', 'maintenance.auto=false',
+    ...SUBMODULE_ISOLATION_CONFIG,
     '--no-optional-locks',
     ...(repo ? [`--git-dir=${repo.gitDir}`, `--work-tree=${repo.root}`] : []),
-    ...args,
+    ...withSubmodulesIgnored(args),
   ], {
     cwd: repo ? repo.root : cwd,
     env: { ...filterEnv(env, (upper) => upper.startsWith('GIT_')), GIT_CONFIG_SYSTEM: g.systemConfig, ...extraEnv },
@@ -193,7 +209,18 @@ function fileHash(file) {
 }
 
 /**
- * Config files that the repository and worktree config include.
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
+function samePath(a, b) {
+  return isInsideRoot(a, b) && isInsideRoot(b, a);
+}
+
+/**
+ * Config files that the repository and worktree config include, directly or
+ * through another included file. Includes of the user's global config are
+ * not followed.
  * @param {string} root
  * @param {string} gitDir
  * @param {string} commonDir
@@ -207,12 +234,16 @@ function includedConfigFiles(root, gitDir, commonDir) {
   /** @type {string[]} */
   const out = [];
   const parts = res.stdout.split('\0');
+  // Git lists an included file's entries right after the include that read
+  // it, so one pass in order sees every nested include of a repository file.
   for (let i = 0; i + 1 < parts.length; i += 2) {
     const origin = parts[i].startsWith('file:') ? path.resolve(root, parts[i].slice(5)) : null;
     const nl = parts[i + 1].indexOf('\n');
     const value = nl === -1 ? '' : parts[i + 1].slice(nl + 1);
     if (!origin || !value) continue;
-    if (!isInsideRoot(origin, commonDir) && !isInsideRoot(origin, gitDir)) continue;
+    const fromRepository = isInsideRoot(origin, commonDir) || isInsideRoot(origin, gitDir)
+      || out.some((included) => samePath(origin, included));
+    if (!fromRepository) continue;
     const target = value.startsWith('~/') ? path.join(os.homedir(), value.slice(2)) : path.resolve(path.dirname(origin), value);
     out.push(target);
   }
@@ -220,11 +251,108 @@ function includedConfigFiles(root, gitDir, commonDir) {
 }
 
 /**
- * Hashes of every file that can make git run a program in this work tree.
+ * @param {string} dir
+ * @returns {fs.Dirent[]}
+ */
+function listDir(dir) {
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Config and attributes files under a modules/ directory, where git keeps
+ * the git directories of submodules (nested submodules under their parent's
+ * modules/). Only files that exist are listed: one created later shows up as
+ * a new guarded path. Symbolic links are listed by their target and not
+ * followed.
+ * @param {string} modulesDir
+ * @param {string[]} out
+ */
+function moduleControlFiles(modulesDir, out) {
+  for (const entry of listDir(modulesDir)) {
+    const full = path.join(modulesDir, entry.name);
+    if (entry.isSymbolicLink()) out.push(full);
+    else if (entry.isFile() && (entry.name === 'config' || entry.name === 'config.worktree')) out.push(full);
+    else if (entry.isDirectory() && entry.name === 'info') {
+      if (fs.existsSync(path.join(full, 'attributes'))) out.push(path.join(full, 'attributes'));
+    } else if (entry.isDirectory() && !MODULE_DATA_DIRS.has(entry.name)) moduleControlFiles(full, out);
+  }
+}
+
+/**
+ * The .git entries and .gitattributes files in a submodule's work tree, its
+ * nested submodules included. A .git directory (a submodule cloned before
+ * git absorbed them into modules/) adds its own config and attributes.
+ * Symbolic links are not followed.
+ * @param {string} dir
+ * @param {string[]} out
+ */
+function submoduleTreeControlFiles(dir, out) {
+  for (const entry of listDir(dir)) {
+    const full = path.join(dir, entry.name);
+    if (entry.name === '.git') {
+      out.push(full);
+      if (entry.isDirectory()) {
+        for (const rel of ['config', 'config.worktree', path.join('info', 'attributes')]) {
+          if (fs.existsSync(path.join(full, rel))) out.push(path.join(full, rel));
+        }
+      }
+    } else if (entry.name === '.gitattributes' && !entry.isDirectory()) {
+      out.push(full);
+    } else if (entry.isDirectory()) {
+      submoduleTreeControlFiles(full, out);
+    }
+  }
+}
+
+/**
+ * Submodule gitlinks in an index (the repository's own, or the private one
+ * in `extraEnv.GIT_INDEX_FILE`): path and recorded commit.
+ * @param {string} root
+ * @param {GitOptions} opts
+ * @returns {{path: string, oid: string}[]}
+ */
+function gitlinks(root, opts) {
+  const ls = gitOk(root, ['ls-files', '-z', '--stage'], { ...opts, timeout: 300000 });
+  /** @type {{path: string, oid: string}[]} */
+  const out = [];
+  for (const rec of ls.split('\0')) {
+    const tab = rec.indexOf('\t');
+    if (tab !== -1 && rec.startsWith(`${GITLINK_MODE} `)) out.push({ path: rec.slice(tab + 1), oid: rec.split(' ')[1] });
+  }
+  return out;
+}
+
+/**
+ * Files in submodules that can make git run a program there: config and
+ * attributes under modules/ in the git directory, and the .git pointer and
+ * .gitattributes files in each submodule's work tree.
+ * @param {RepoGuard} repo
+ * @returns {string[]}
+ */
+function submoduleControlPaths(repo) {
+  /** @type {string[]} */
+  const out = [];
+  const modulesDirs = new Set([path.join(repo.commonDir, 'modules'), path.join(repo.gitDir, 'modules')]);
+  for (const dir of modulesDirs) moduleControlFiles(dir, out);
+  for (const link of gitlinks(repo.root, { repo })) {
+    const subRoot = path.join(repo.root, link.path);
+    out.push(path.join(subRoot, '.git'));
+    submoduleTreeControlFiles(subRoot, out);
+  }
+  return [...new Set(out.map((p) => path.resolve(p)))];
+}
+
+/**
+ * Hashes of every file that can make git run a program in this work tree,
+ * and the submodule files among them.
  * @param {string} root
  * @param {string} gitDir
  * @param {string} commonDir
- * @returns {Record<string, string>}
+ * @returns {{files: Record<string, string>, submoduleFiles: string[]}}
  */
 function guardedFileHashes(root, gitDir, commonDir) {
   const repo = { root, gitDir, commonDir, files: {} };
@@ -239,7 +367,9 @@ function guardedFileHashes(root, gitDir, commonDir) {
   for (const p of includedConfigFiles(root, gitDir, commonDir)) add(p);
   const ls = gitOk(root, ['ls-files', '-z', '--cached', '--others', '--', ':(glob)**/.gitattributes'], { repo, timeout: 300000 });
   for (const rel of new Set(ls.split('\0').filter(Boolean))) add(path.join(root, rel));
-  return files;
+  const submoduleFiles = submoduleControlPaths(repo);
+  for (const p of submoduleFiles) add(p);
+  return { files, submoduleFiles };
 }
 
 /**
@@ -254,7 +384,8 @@ export function captureRepoGuard(cwd) {
   const root = path.resolve(top.stdout.trim());
   const gitDir = path.resolve(gitOk(root, ['rev-parse', '--absolute-git-dir']).trim());
   const commonDir = path.resolve(gitOk(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim());
-  return { root, gitDir, commonDir, files: guardedFileHashes(root, gitDir, commonDir) };
+  const { files, submoduleFiles } = guardedFileHashes(root, gitDir, commonDir);
+  return { root, gitDir, commonDir, files, submoduleFiles };
 }
 
 /**
@@ -265,7 +396,7 @@ export function captureRepoGuard(cwd) {
 export function guardChanges(guard) {
   let now;
   try {
-    now = guardedFileHashes(guard.root, guard.gitDir, guard.commonDir);
+    ({ files: now } = guardedFileHashes(guard.root, guard.gitDir, guard.commonDir));
   } catch (err) {
     return [`(cannot list attributes files: ${err?.message || err})`];
   }
@@ -324,9 +455,57 @@ export function headOf(repo) {
 }
 
 /**
+ * Commit checked out in a submodule's work tree, read without running
+ * anything there; null when it has no repository or no commit.
+ * @param {string} subRoot
+ * @returns {string|null}
+ */
+function submoduleHead(subRoot) {
+  if (!fs.existsSync(path.join(subRoot, '.git'))) return null;
+  const res = git(subRoot, [`--git-dir=${path.join(subRoot, '.git')}`, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], { timeout: 15000 });
+  const oid = res.stdout.trim();
+  return res.status === 0 && /^[0-9a-f]{40,64}$/.test(oid) ? oid : null;
+}
+
+/**
+ * Stages the gitlinks `git add -A` left out: a submodule gone from the work
+ * tree is removed, one replaced by a file is added as that file, and one
+ * whose checked-out commit moved records the new commit.
+ * @param {string} root
+ * @param {{path: string, oid: string}[]} links
+ * @param {GitOptions} opts
+ */
+function stageGitlinks(root, links, opts) {
+  for (const { path: rel, oid: recorded } of links) {
+    const full = path.join(root, rel);
+    let st;
+    try { st = fs.lstatSync(full); } catch { st = null; }
+    if (!st) {
+      gitOk(root, ['update-index', '--force-remove', '--', rel], opts);
+    } else if (!st.isDirectory()) {
+      // A gitlink whose path is now a file differs by type, so git adds it
+      // without checking the submodule.
+      gitOk(root, ['add', '-A', '--', literalPathspec(rel)], opts);
+    } else {
+      const oid = submoduleHead(full);
+      if (oid && oid !== recorded) gitOk(root, ['update-index', '--cacheinfo', `${GITLINK_MODE},${oid},${rel}`], opts);
+    }
+  }
+}
+
+/**
+ * @param {string} rel
+ * @returns {string}
+ */
+function literalPathspec(rel) {
+  return `:(top,literal)${rel}`;
+}
+
+/**
  * Tree of the work tree as `git add -A` would stage it, built in a private
- * index so the real index stays as it is. With a guard, the guard is checked
- * first.
+ * index so the real index stays as it is. Submodules are recorded by the
+ * commit checked out in them, never by asking git whether they changed. With
+ * a guard, the guard is checked first.
  * @param {string} root
  * @param {string|null} head
  * @param {{repo?: RepoGuard|null}} [opts]
@@ -338,7 +517,10 @@ export function workTreeTree(root, head, { repo = null } = {}) {
   const extraEnv = { GIT_INDEX_FILE: path.join(tmpDir, 'index') };
   try {
     gitOk(root, ['read-tree', head || EMPTY_TREE], { extraEnv, repo });
-    gitOk(root, ['add', '-A', '--', '.'], { extraEnv, repo, timeout: 300000 });
+    const links = gitlinks(root, { extraEnv, repo });
+    const excluded = links.map((link) => `:(top,literal,exclude)${link.path}`);
+    gitOk(root, ['add', '-A', '--', '.', ...excluded], { extraEnv, repo, timeout: 300000 });
+    if (links.length > 0) stageGitlinks(root, links, { extraEnv, repo, timeout: 300000 });
     return gitOk(root, ['write-tree'], { extraEnv, repo }).trim();
   } finally {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}

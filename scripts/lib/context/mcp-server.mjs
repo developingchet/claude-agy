@@ -7,13 +7,19 @@
 //
 // Tools: get_project_rules, get_diff, read_file, search_files and
 // get_task_context. None of them writes, runs a program other than git, or
-// reads outside the workspace; credential files are refused.
+// reads outside the workspace, apart from the task context file named at
+// start and bound to its SHA-256; credential files are refused.
+//
+// search_files matches a literal string. The server answers one request at
+// a time, so a regular expression with catastrophic backtracking would stall
+// every later call; there is no regular expression mode.
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { collectGitDiffContext, redactSecrets } from '../review.mjs';
-import { hasNestedQuantifier } from '../util.mjs';
 import { captureRepoGuard, git, guardChanges, isSafeRef } from '../orchestrate/git-ops.mjs';
+import { MAX_TASK_CONTEXT_FILE_BYTES } from './mcp-launch.mjs';
 import { readProjectRules } from './project-rules.mjs';
 import {
   WorkspacePathError,
@@ -92,12 +98,11 @@ export const TOOLS = [
   {
     name: 'search_files',
     title: 'Search files',
-    description: `Search workspace text files for a literal string (or a regular expression with regex: true). Returns at most ${MCP_LIMITS.maxSearchResults} matching lines.`,
+    description: `Search workspace text files for a literal string. Returns at most ${MCP_LIMITS.maxSearchResults} matching lines.`,
     inputSchema: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: 'Text to find.' },
-        regex: { type: 'boolean', description: 'Treat query as a JavaScript regular expression.' },
+        query: { type: 'string', description: 'Text to find, matched literally.' },
         case_sensitive: { type: 'boolean' },
         path: { type: 'string', description: 'Limit the search to this workspace subdirectory.' },
         max_results: { type: 'integer', minimum: 1, maximum: MCP_LIMITS.maxSearchResults },
@@ -183,10 +188,11 @@ function listSearchFiles(ws, subRel) {
 }
 
 /**
- * Create a server bound to one workspace.
- * @param {{workspace: Workspace, taskContextFile?: string|null, version?: string, env?: NodeJS.ProcessEnv}} opts
+ * Create a server bound to one workspace. A task context file is served only
+ * while its content still hashes to `taskContextSha256`.
+ * @param {{workspace: Workspace, taskContextFile?: string|null, taskContextSha256?: string|null, version?: string, env?: NodeJS.ProcessEnv}} opts
  */
-export function createContextServer({ workspace, taskContextFile = null, version = '0.0.0', env = process.env }) {
+export function createContextServer({ workspace, taskContextFile = null, taskContextSha256 = null, version = '0.0.0', env = process.env }) {
   const serverInfo = { name: SERVER_NAME, title: 'claude-agy workspace context', version };
   /** @type {string|null} */
   let legacyVersion = null;
@@ -243,14 +249,12 @@ export function createContextServer({ workspace, taskContextFile = null, version
       if (typeof query !== 'string' || !query || query.length > MCP_LIMITS.maxPatternChars) {
         throw new ToolError(`query must be 1 to ${MCP_LIMITS.maxPatternChars} characters`);
       }
-      const flags = args?.case_sensitive ? '' : 'i';
-      let re;
-      if (args?.regex) {
-        if (hasNestedQuantifier(query)) throw new ToolError('regular expression has nested quantifiers');
-        try { re = new RegExp(query, flags); } catch (err) { throw new ToolError(`invalid regular expression: ${err.message}`); }
-      } else {
-        re = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags);
+      if (args?.regex !== undefined && args?.regex !== false) {
+        throw new ToolError('regular expression search is not supported; query is matched as literal text');
       }
+      const caseSensitive = Boolean(args?.case_sensitive);
+      const needle = caseSensitive ? query : query.toLowerCase();
+      const matchesLine = (/** @type {string} */ line) => (caseSensitive ? line : line.toLowerCase()).includes(needle);
       const sub = args?.path ? resolveWorkspacePath(workspace, args.path) : null;
       const subRel = sub ? sub.rel : '.';
       const max = Number.isInteger(args?.max_results)
@@ -275,7 +279,7 @@ export function createContextServer({ workspace, taskContextFile = null, version
         filesSearched += 1;
         const lines = bytes.buf.toString('utf8').split(/\r?\n/);
         for (let i = 0; i < lines.length && matches.length < max; i += 1) {
-          if (!re.test(lines[i])) continue;
+          if (!matchesLine(lines[i])) continue;
           const line = lines[i].length > MCP_LIMITS.maxLineChars ? `${lines[i].slice(0, MCP_LIMITS.maxLineChars)}...` : lines[i];
           matches.push({ path: resolved.rel, line: i + 1, text: redactSecrets(line).text });
         }
@@ -289,11 +293,16 @@ export function createContextServer({ workspace, taskContextFile = null, version
     get_task_context() {
       if (!taskContextFile) return { text: 'No task context was supplied for this session.', structured: {} };
       let res;
-      try { res = readBoundedBytes(taskContextFile, MCP_LIMITS.maxTaskContextBytes); } catch {
+      try { res = readBoundedBytes(taskContextFile, MAX_TASK_CONTEXT_FILE_BYTES); } catch {
         throw new ToolError('the task context file cannot be read');
       }
-      const red = redactSecrets(res.buf.toString('utf8'));
-      return { text: `${red.text}${res.truncated ? '\n...[task context truncated]...' : ''}` };
+      const sha256 = crypto.createHash('sha256').update(res.buf).digest('hex');
+      if (res.truncated || !taskContextSha256 || sha256 !== taskContextSha256) {
+        throw new ToolError('the task context file changed since the task wrote it, so it is not served');
+      }
+      const text = res.buf.toString('utf8');
+      const red = redactSecrets(text.length > MCP_LIMITS.maxTaskContextBytes ? text.slice(0, MCP_LIMITS.maxTaskContextBytes) : text);
+      return { text: `${red.text}${text.length > MCP_LIMITS.maxTaskContextBytes ? '\n...[task context truncated]...' : ''}` };
     },
   };
 

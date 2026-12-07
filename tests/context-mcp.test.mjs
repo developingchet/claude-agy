@@ -2,23 +2,29 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 
 import {
   CONTEXT_MCP_ENV,
   CONTEXT_MCP_SCRIPT,
   encodeContextMcpEnv,
+  hashTaskContextFile,
   isContextMcpToolCall,
   sessionMcpServers,
 } from '../scripts/lib/context/mcp-launch.mjs';
 import { SUPPORTED_VERSIONS, TOOLS, createContextServer } from '../scripts/lib/context/mcp-server.mjs';
-import { openWorkspace } from '../scripts/lib/context/workspace-fs.mjs';
+import { isPrivateFilePath, openWorkspace } from '../scripts/lib/context/workspace-fs.mjs';
+import { runTask } from '../scripts/lib/orchestrate/task.mjs';
+import { parseRunArgs } from '../scripts/lib/run-args.mjs';
 import { FAKE_GH_TOKEN, initGitRepo, makeTempDir, removeTempDir } from './helpers/agy-harness.mjs';
 
 const MODERN_META = {
   'io.modelcontextprotocol/protocolVersion': '2026-07-28',
   'io.modelcontextprotocol/clientCapabilities': {},
 };
+
+const taskDirs = [];
+after(() => taskDirs.forEach((d) => removeTempDir(d)));
 
 function setup() {
   const dir = makeTempDir('claude-agy-mcp-');
@@ -30,9 +36,18 @@ function setup() {
   });
   fs.writeFileSync(path.join(dir, 'outside.txt'), 'outside secret\n');
   fs.writeFileSync(path.join(repo, '.env'), 'API_KEY=1\n');
-  const taskContext = path.join(dir, 'task-context.json');
+  // The task context lives where `task` writes it: its own claude-agy-task-*
+  // directory in the temporary folder.
+  const taskDir = makeTempDir('claude-agy-task-');
+  taskDirs.push(taskDir);
+  const taskContext = path.join(taskDir, 'task-context.json');
   fs.writeFileSync(taskContext, JSON.stringify({ codeword: 'VIOLET-OTTER-7', token: FAKE_GH_TOKEN }));
-  return { dir, repo, taskContext };
+  return { dir, repo, taskDir, taskContext };
+}
+
+function cleanup({ dir, taskDir }) {
+  removeTempDir(dir);
+  removeTempDir(taskDir);
 }
 
 /** Start the stdio server and exchange newline-delimited JSON-RPC messages. */
@@ -70,8 +85,9 @@ function startServer(args) {
 }
 
 test('stdio server answers the legacy initialize handshake, tools/list and tools/call', async () => {
-  const { dir, repo, taskContext } = setup();
-  const server = startServer(['--workspace', repo, '--task-context', taskContext]);
+  const ctx0 = setup();
+  const { repo, taskContext } = ctx0;
+  const server = startServer(['--workspace', repo, '--task-context', taskContext, '--task-context-sha256', hashTaskContextFile(taskContext)]);
   try {
     const init = await server.request({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } } });
     assert.equal(init.result.protocolVersion, '2025-06-18');
@@ -98,7 +114,7 @@ test('stdio server answers the legacy initialize handshake, tools/list and tools
     assert.deepEqual(ping.result, {});
   } finally {
     await server.close();
-    removeTempDir(dir);
+    cleanup(ctx0);
   }
 });
 
@@ -179,12 +195,24 @@ test('modern requests carry their version in _meta and get resultType complete',
   }
 });
 
-test('search_files refuses nested-quantifier regular expressions and skips private files', () => {
+test('search_files matches literal text only and skips private files', () => {
   const { dir, repo } = setup();
   try {
+    fs.writeFileSync(path.join(repo, 'pattern.txt'), `${'a'.repeat(38)}!\nliteral (a|aa)+$ here\n`);
     const server = createContextServer({ workspace: openWorkspace(repo) });
     const call = (args) => server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'search_files', arguments: args, _meta: MODERN_META } }).result;
-    assert.equal(call({ query: '(a+)+$', regex: true }).isError, true);
+    for (const query of ['(a+)+$', '(a|aa)+$', '(a|a)*b']) {
+      const refused = call({ query, regex: true });
+      assert.equal(refused.isError, true, query);
+      assert.match(refused.content[0].text, /regular expression search is not supported/);
+    }
+    assert.equal(TOOLS.find((t) => t.name === 'search_files').inputSchema.properties.regex, undefined);
+    const started = Date.now();
+    const literal = call({ query: '(a|aa)+$' });
+    assert.ok(Date.now() - started < 2000, 'a pattern-like query is matched as text');
+    assert.deepEqual(literal.structuredContent.matches.map((m) => [m.path, m.line]), [['pattern.txt', 2]]);
+    assert.equal(call({ query: 'LITERAL', case_sensitive: true }).structuredContent.matches.length, 0);
+    assert.equal(call({ query: 'LITERAL' }).structuredContent.matches.length, 1);
     const res = call({ query: 'API_KEY' });
     assert.equal(res.isError, false);
     assert.equal(res.structuredContent.matches.length, 0);
@@ -210,7 +238,8 @@ test('get_diff returns the redacted working-tree diff and refuses unsafe base re
 });
 
 test('sessionMcpServers attaches the server only for the run workspace', () => {
-  const { dir, repo, taskContext } = setup();
+  const ctx0 = setup();
+  const { dir, repo, taskContext } = ctx0;
   try {
     const value = encodeContextMcpEnv({ workspace: repo, taskContextFile: taskContext });
     const env = { [CONTEXT_MCP_ENV]: value };
@@ -218,12 +247,94 @@ test('sessionMcpServers attaches the server only for the run workspace', () => {
     assert.equal(servers.length, 1);
     assert.match(servers[0].name, /^claude-agy-context-[0-9a-f]{8}$/);
     assert.equal(servers[0].command, process.execPath);
-    assert.deepEqual(servers[0].args, [CONTEXT_MCP_SCRIPT, '--workspace', repo, '--task-context', taskContext]);
+    assert.deepEqual(servers[0].args, [CONTEXT_MCP_SCRIPT, '--workspace', repo, '--task-context', taskContext, '--task-context-sha256', hashTaskContextFile(taskContext)]);
     assert.deepEqual(servers[0].env, []);
     assert.deepEqual(sessionMcpServers({ cwd: dir, env }), []);
     assert.deepEqual(sessionMcpServers({ cwd: repo, env: {} }), []);
     assert.deepEqual(sessionMcpServers({ cwd: repo, env: { [CONTEXT_MCP_ENV]: '{broken' } }), []);
     assert.deepEqual(sessionMcpServers({ cwd: repo, env: { [CONTEXT_MCP_ENV]: encodeContextMcpEnv({ workspace: repo, taskContextFile: path.join(dir, 'missing.json') }) } }), []);
+  } finally {
+    cleanup(ctx0);
+  }
+});
+
+test('the task context must be the file task wrote, unchanged, in its own temporary directory', () => {
+  const ctx0 = setup();
+  const { dir, repo, taskDir, taskContext } = ctx0;
+  const other = makeTempDir('claude-agy-task-');
+  try {
+    const attach = (spec) => sessionMcpServers({ cwd: repo, env: { [CONTEXT_MCP_ENV]: JSON.stringify({ workspace: repo, ...spec }) } });
+    const sha = hashTaskContextFile(taskContext);
+    assert.equal(attach({ task_context: taskContext, task_context_sha256: sha }).length, 1);
+    assert.deepEqual(attach({ task_context: taskContext }), [], 'no hash, no server');
+
+    // Any other file the variable names, with its correct hash, is refused.
+    const secret = path.join(dir, 'outside.txt');
+    assert.deepEqual(attach({ task_context: secret, task_context_sha256: hashTaskContextFile(secret) }), []);
+    const renamed = path.join(taskDir, 'notes.json');
+    fs.copyFileSync(taskContext, renamed);
+    assert.deepEqual(attach({ task_context: renamed, task_context_sha256: sha }), [], 'only task-context.json');
+    const nested = path.join(dir, 'claude-agy-task-nested');
+    fs.mkdirSync(nested);
+    fs.copyFileSync(taskContext, path.join(nested, 'task-context.json'));
+    assert.deepEqual(attach({ task_context: path.join(nested, 'task-context.json'), task_context_sha256: sha }), [], 'the directory must sit in the temporary folder itself');
+    const linked = path.join(other, 'task-context.json');
+    let linkMade = true;
+    try { fs.symlinkSync(secret, linked); } catch { linkMade = false; }
+    if (linkMade) assert.deepEqual(attach({ task_context: linked, task_context_sha256: hashTaskContextFile(secret) ?? sha }), [], 'a link is refused');
+
+    // A file rewritten after task hashed it is refused, by the run and by the server.
+    const value = encodeContextMcpEnv({ workspace: repo, taskContextFile: taskContext });
+    fs.writeFileSync(taskContext, JSON.stringify({ codeword: 'SWAPPED' }));
+    assert.deepEqual(sessionMcpServers({ cwd: repo, env: { [CONTEXT_MCP_ENV]: value } }), []);
+  } finally {
+    removeTempDir(other);
+    cleanup(ctx0);
+  }
+});
+
+test('get_task_context refuses a task context that changed after the server started', () => {
+  const ctx0 = setup();
+  const { repo, taskContext } = ctx0;
+  try {
+    const server = createContextServer({ workspace: openWorkspace(repo), taskContextFile: taskContext, taskContextSha256: hashTaskContextFile(taskContext) });
+    const call = () => server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_task_context', arguments: {}, _meta: MODERN_META } }).result;
+    assert.match(call().content[0].text, /VIOLET-OTTER-7/);
+    fs.writeFileSync(taskContext, JSON.stringify({ codeword: 'SWAPPED' }));
+    const changed = call();
+    assert.equal(changed.isError, true);
+    assert.match(changed.content[0].text, /changed since the task wrote it/);
+    assert.ok(!changed.content[0].text.includes('SWAPPED'));
+    const unbound = createContextServer({ workspace: openWorkspace(repo), taskContextFile: taskContext });
+    assert.equal(unbound.handle({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get_task_context', arguments: {}, _meta: MODERN_META } }).result.isError, true);
+  } finally {
+    cleanup(ctx0);
+  }
+});
+
+test('credential files are refused as prompt and summary files', async () => {
+  const dir = makeTempDir('claude-agy-private-');
+  try {
+    const files = {
+      ssh: path.join(dir, '.ssh', 'notes.md'),
+      creds: path.join(dir, 'home', '.claude', '.credentials.json'),
+      env: path.join(dir, '.env'),
+      gh: path.join(dir, '.config', 'gh', 'hosts.yml'),
+    };
+    for (const file of Object.values(files)) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, 'secret\n');
+      assert.equal(isPrivateFilePath(file), true, file);
+    }
+    assert.equal(isPrivateFilePath(path.join(dir, 'prompt.md')), false);
+    assert.throws(() => parseRunArgs(['--prompt-file', files.ssh]), /Refused --prompt-file .*credential store or private file/);
+    await assert.rejects(runTask({ prompt: null, promptFile: files.creds, summaryFile: null }, []), /Refused --prompt-file/);
+    await assert.rejects(runTask({ prompt: 'Fix it', promptFile: null, summaryFile: files.env }, []), /Refused --summary-file/);
+    await assert.rejects(runTask({ prompt: 'Fix it', promptFile: null, summaryFile: files.gh }, []), /Refused --summary-file/);
+    let linkMade = true;
+    const link = path.join(dir, 'innocent.md');
+    try { fs.symlinkSync(files.ssh, link); } catch { linkMade = false; }
+    if (linkMade) assert.equal(isPrivateFilePath(link), true, 'judged where the link leads');
   } finally {
     removeTempDir(dir);
   }

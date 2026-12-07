@@ -10,7 +10,9 @@ import {
   acquireConversationLock,
   appendRunEntry,
   findLastRun,
+  isConversationId,
   listRuns,
+  updateRunEntry,
 } from '../scripts/lib/journal.mjs';
 import {
   baseEnv,
@@ -37,6 +39,26 @@ test('journal preserves an active lock and resumes through a workspace alias', a
     appendRunEntry(dir, run);
     assert.equal(findLastRun(dir, real)?.conversation_id, run.conversation_id);
     assert.equal(findLastRun(dir, alias)?.conversation_id, run.conversation_id);
+  });
+});
+
+test('journal stores and returns only conversation ids that cannot read as a flag', async () => {
+  await withTempDir(async (dir) => {
+    const cwd = path.join(dir, 'workspace');
+    fs.mkdirSync(cwd);
+    assert.equal(isConversationId('0f8fad5b-d9cb-469f-a165-70867728950e'), true);
+    assert.equal(isConversationId('ses_fake01'), true);
+    for (const bad of ['--dangerously-bypass-approvals-and-sandbox', '-x', 'a b', '', 'x'.repeat(129), 42, null]) {
+      assert.equal(isConversationId(bad), false, JSON.stringify(bad));
+    }
+    appendRunEntry(dir, { run_id: 'good', cwd, conversation_id: 'conv-good' });
+    const appended = appendRunEntry(dir, { run_id: 'bad', cwd, conversation_id: '--dangerously-bypass-approvals-and-sandbox' });
+    assert.equal(appended.conversation_id, null);
+    assert.equal(updateRunEntry(dir, 'good', { conversation_id: '-c' }).conversation_id, null);
+    appendRunEntry(dir, { run_id: 'later', cwd, conversation_id: 'conv-later' });
+    const lines = fs.readFileSync(path.join(dir, 'runs.jsonl'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'runs.jsonl'), lines.replace('"conv-later"', '"--yolo"'));
+    assert.equal(findLastRun(dir, cwd), null, 'an edited entry is not returned and no invalid id is resumed');
   });
 });
 

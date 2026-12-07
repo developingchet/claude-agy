@@ -169,16 +169,18 @@ test('a quota minimum is checked against the cached quota of the model\'s group'
     const env = { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_AGY_CACHE_DIR: cacheDir };
     const opts = (extra) => ({ model: 'gemini-4-hydrogen-low', maxTokens: null, maxCost: null, minQuota: 25, requireQuota: false, ...extra });
 
-    const unknown = [];
-    const noCache = resolveBudgetPlan({ opts: opts(), providerId: 'agy', env, warnings: unknown });
-    assert.equal(noCache.quota.source, 'unknown');
-    assert.match(unknown[0], /Quota is unknown \(no quota has been cached yet\)/);
-    assert.throws(() => resolveBudgetPlan({ opts: opts({ requireQuota: true }), providerId: 'agy', env, warnings: [] }), (err) => {
-      assert.ok(err instanceof CliError);
-      assert.equal(err.exitCode, EXIT.BUDGET_EXCEEDED);
-      assert.equal(err.details.budget.exceeded, 'min_quota');
-      return true;
-    });
+    for (const requireQuota of [false, true]) {
+      assert.throws(() => resolveBudgetPlan({ opts: opts({ requireQuota }), providerId: 'agy', env, warnings: [] }), (err) => {
+        assert.ok(err instanceof CliError);
+        assert.equal(err.exitCode, EXIT.BUDGET_EXCEEDED);
+        assert.equal(err.details.budget.exceeded, 'min_quota');
+        assert.equal(err.details.budget.quota.source, 'unknown');
+        assert.match(err.message, /Quota is unknown \(no quota has been cached yet\)/);
+        assert.match(err.message, /agy\.mjs quota/);
+        assert.match(err.message, /clear min_quota/);
+        return true;
+      }, `unknown quota refuses the run (requireQuota: ${requireQuota})`);
+    }
 
     writeQuotaCache(cacheDir, { gemini: { name: 'Gemini Models', remaining: 0.1 }, claude: { name: 'Claude', remaining: 0.9 } });
     assert.throws(() => resolveBudgetPlan({ opts: opts(), providerId: 'agy', env, warnings: [] }), (err) => {
@@ -191,9 +193,37 @@ test('a quota minimum is checked against the cached quota of the model\'s group'
     assert.deepEqual({ ...claude.quota, age_seconds: 0 }, { group: 'claude', remaining_percent: 90, source: 'cache', age_seconds: 0 });
 
     writeQuotaCache(cacheDir, { gemini: { name: 'Gemini Models', remaining: 0.1 } }, Date.now() - 2 * 3600 * 1000);
-    const stale = [];
-    assert.equal(resolveBudgetPlan({ opts: opts(), providerId: 'agy', env, warnings: stale }).quota.source, 'unknown');
-    assert.match(stale[0], /cached quota is 120 minutes old/);
+    assert.throws(() => resolveBudgetPlan({ opts: opts(), providerId: 'agy', env, warnings: [] }), /cached quota is 120 minutes old/);
+  });
+});
+
+test('without a model a quota minimum covers every quota group the provider\'s default model could use', async () => {
+  await withTempDir(async (dir) => {
+    const cacheDir = path.join(dir, 'cache');
+    const env = { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_AGY_CACHE_DIR: cacheDir };
+    const opts = { model: null, maxTokens: null, maxCost: null, minQuota: 25, requireQuota: false };
+
+    writeQuotaCache(cacheDir, { gemini: { name: 'Gemini Models', remaining: 0.6 } });
+    assert.throws(() => resolveBudgetPlan({ opts, providerId: 'agy', env, warnings: [] }), (err) => {
+      assert.equal(err.exitCode, EXIT.BUDGET_EXCEEDED);
+      assert.match(err.message, /no figure for the claude group/);
+      assert.match(err.message, /pass --model with a model of a known quota group/);
+      assert.deepEqual(err.details.budget.quota.groups_checked, ['gemini', 'claude']);
+      return true;
+    });
+
+    writeQuotaCache(cacheDir, { gemini: { name: 'Gemini Models', remaining: 0.6 }, claude: { name: 'Claude', remaining: 0.1 } });
+    assert.throws(() => resolveBudgetPlan({ opts, providerId: 'agy', env, warnings: [] }), (err) => {
+      assert.match(err.message, /The claude quota has 10% left, below the --min-quota minimum of 25%/);
+      assert.match(err.message, /every quota group of provider agy was checked/);
+      return true;
+    });
+
+    writeQuotaCache(cacheDir, { gemini: { name: 'Gemini Models', remaining: 0.6 }, claude: { name: 'Claude', remaining: 0.4 } });
+    const plan = resolveBudgetPlan({ opts, providerId: 'agy', env, warnings: [] });
+    assert.deepEqual({ ...plan.quota, age_seconds: 0 }, { group: 'claude', remaining_percent: 40, source: 'cache', age_seconds: 0, groups_checked: ['gemini', 'claude'] });
+
+    assert.throws(() => resolveBudgetPlan({ opts, providerId: 'codex', env, warnings: [] }), /provider codex has no quota group in the cost table/);
   });
 });
 
@@ -324,10 +354,12 @@ test('ACP runs refuse token and cost budgets, which AGY could only check after t
     assert.equal(client.code, EXIT.USAGE_ERROR, client.stdout + client.stderr);
     assert.match(client.json.error, /Client enforcement runs over ACP/);
 
-    const quotaOnly = await runWrapperAsync([...acp, '--min-quota', '10']);
+    const cacheDir = path.join(dir, 'cache');
+    writeQuotaCache(cacheDir, { gemini: { name: 'Gemini Models', remaining: 0.5 }, claude: { name: 'Claude', remaining: 0.5 } });
+    const quotaOnly = await runWrapperAsync([...acp, '--min-quota', '10'], { env: { CLAUDE_AGY_CACHE_DIR: cacheDir } });
     assert.equal(quotaOnly.code, EXIT.SUCCESS, quotaOnly.stdout + quotaOnly.stderr);
     assert.equal(quotaOnly.json.budget.used.tokens, 22, 'the final ACP usage is still reported');
-    assert.equal(quotaOnly.json.budget.quota.source, 'unknown');
+    assert.equal(quotaOnly.json.budget.quota.source, 'cache');
   });
 });
 
@@ -385,7 +417,7 @@ test('a flag cannot raise a configured budget', async () => {
   });
 });
 
-test('--min-quota refuses to start below the cached quota and warns when quota is unknown', async () => {
+test('--min-quota refuses to start below the cached quota and when quota is unknown', async () => {
   await withTempDir(async (dir) => {
     const promptPath = writePromptFile(dir, 'Task');
     const cacheDir = path.join(dir, 'cache');
@@ -406,14 +438,19 @@ test('--min-quota refuses to start below the cached quota and warns when quota i
     assert.equal(ok.code, EXIT.SUCCESS, ok.stdout);
     assert.deepEqual({ ...ok.json.budget.quota, age_seconds: 0 }, { group: 'gemini', remaining_percent: 60, source: 'cache', age_seconds: 0 });
 
+    fs.rmSync(record, { force: true });
     const unknown = await runWrapperAsync(args, { env });
-    assert.equal(unknown.code, EXIT.SUCCESS, unknown.stdout);
+    assert.equal(unknown.code, EXIT.BUDGET_EXCEEDED, unknown.stdout);
     assert.equal(unknown.json.budget.quota.source, 'unknown');
-    assert.ok(unknown.json.warnings.some((w) => /Quota is unknown .*--min-quota 25% was not checked/.test(w)));
+    assert.match(unknown.json.error, /Quota is unknown \(the cached quota has no figure for the claude group\)/);
+    assert.equal(fs.existsSync(record), false, 'the CLI never received the task');
+
+    const configured = await runWrapperAsync(args.filter((a) => a !== '--min-quota' && a !== '25'), { env: { ...env, CLAUDE_PLUGIN_OPTION_MIN_QUOTA: '25' } });
+    assert.equal(configured.code, EXIT.BUDGET_EXCEEDED, 'a configured minimum refuses unknown quota too');
 
     const required = await runWrapperAsync([...args, '--require-quota'], { env });
     assert.equal(required.code, EXIT.BUDGET_EXCEEDED, required.stdout);
-    assert.match(required.json.error, /--require-quota refuses to start/);
+    assert.match(required.json.error, /Quota is unknown/);
   });
 });
 
@@ -439,6 +476,7 @@ test('the meter marks usage live only when it arrives during the turn', () => {
   let changes = 0;
   meter.onChange(() => { changes += 1; });
   assert.equal(meter.observeDelta({ used: 10, size: 100 }), null);
+  assert.equal(meter.observeStep('s1', { used: 10, size: 100 }), null);
   assert.equal(changes, 0, 'a report without token counters changes nothing');
   assert.equal(meter.snapshot().live, false);
   meter.observeTotal({ input_tokens: 5 }, { final: true });

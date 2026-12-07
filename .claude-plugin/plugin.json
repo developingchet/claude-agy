@@ -41,13 +41,13 @@
     "default_model": {
       "type": "string",
       "title": "Default AGY model",
-      "description": "Default AGY model slug, display name, or family alias when --model is omitted. Run `/agy-models` to list available models (e.g., `neon`, `hydrogen`, or a full display name). Leave empty for AGY's default.",
+      "description": "Default AGY model slug, display name, or family alias when --model is omitted. Run `/agy-models` to list available models (e.g., `neon`, `hydrogen`, or a full display name). Leave empty for AGY's default. Project settings cannot set it.",
       "default": ""
     },
     "default_effort": {
       "type": "string",
       "title": "Default reasoning effort",
-      "description": "Default reasoning effort when --effort is omitted: low, medium, high, xhigh, or max (model-dependent). Leave empty for AGY defaults.",
+      "description": "Default reasoning effort when --effort is omitted: low, medium, high, xhigh, or max (model-dependent). Leave empty for AGY defaults. Project settings cannot set it.",
       "default": ""
     },
     "default_transport": {
@@ -63,13 +63,13 @@
     "timeout": {
       "type": "string",
       "title": "Default turn timeout",
-      "description": "Optional hard turn ceiling when --timeout is omitted (e.g., 10m, 30m, 900s; max 86400s). Leave empty for turns guarded only by stall_timeout.",
+      "description": "Optional hard turn ceiling when --timeout is omitted (e.g., 10m, 30m, 900s; max 86400s). Leave empty for turns guarded only by stall_timeout. Project settings can only shorten it.",
       "default": ""
     },
     "stall_timeout": {
       "type": "number",
       "title": "Default stall watchdog (seconds)",
-      "description": "Stop an unresponsive turn after this many seconds without progress when --stall-timeout is omitted (default 900, 0 to disable, max 86400).",
+      "description": "Stop an unresponsive turn after this many seconds without progress when --stall-timeout is omitted (default 900, 0 to disable, max 86400). Project settings can only shorten it, never to 0.",
       "default": 900
     },
     "digest_warn_chars": {
@@ -93,7 +93,7 @@
     "default_agent": {
       "type": "string",
       "title": "Default AGY agent",
-      "description": "Default native AGY agent name (from `/agy-agents`) when --agent is omitted. Leave empty for AGY's default agent.",
+      "description": "Default native AGY agent name (from `/agy-agents`) when --agent is omitted. Leave empty for AGY's default agent. Project settings cannot set it.",
       "default": ""
     },
     "native_turn_limit": {
@@ -105,7 +105,7 @@
     "sync_claude_permissions": {
       "type": "string",
       "title": "Sync Claude Code permissions live",
-      "description": "Sync Claude Code permission rules into AGY's session-only --settings: off (default), deny-ask (tightening-only), or all (adds scoped allow rules; never widens --read-only).",
+      "description": "Sync Claude Code permission rules into AGY's session-only --settings: off (default), deny-ask (tightening-only), or all (adds scoped allow rules; never widens --read-only). --sync-claude-permissions and CLAUDE_PLUGIN_OPTION_SYNC_CLAUDE_PERMISSIONS cannot lower it for AGY runs (all counts as lower than deny-ask); --sync-claude-permissions off is accepted only with another --provider, which cannot apply synced rules.",
       "options": [
         "off",
         "deny-ask",
@@ -116,7 +116,7 @@
     "enforcement": {
       "type": "string",
       "title": "Permission enforcement for Auto roles",
-      "description": "agy (default): AGY enforces its own policy in native Auto mode. client: run over ACP in AGY's default mode and decide every command and read AGY asks about with your Claude Code permission rules; writes are audited after the fact, stopped and reverted when a rule refuses them, and unmatched requests are asked in Claude Code. Read-only roles are unaffected.",
+      "description": "agy (default): AGY enforces its own policy in native Auto mode. client: run over ACP in AGY's default mode and decide every command and read AGY asks about with your Claude Code permission rules; writes are audited after the fact, stopped and reverted when a rule refuses them, and unmatched requests are asked in Claude Code. Read-only roles are unaffected. --enforce agy and CLAUDE_PLUGIN_OPTION_ENFORCEMENT=agy cannot lower it.",
       "options": [
         "agy",
         "client"
@@ -146,7 +146,7 @@
     "permission_answer_timeout": {
       "type": "number",
       "title": "Permission question timeout (seconds)",
-      "description": "Under client enforcement, how long a permission question waits for your answer before it is denied (default 120, 1-3600).",
+      "description": "Under client enforcement, how long a permission question waits for your answer before it is denied (default 120, 1-3600). Project settings can only shorten it.",
       "default": 120
     },
     "max_tokens": {
@@ -164,7 +164,7 @@
     "min_quota": {
       "type": "number",
       "title": "Minimum remaining quota (percent)",
-      "description": "Refuse to start an AGY run when the cached quota of the model's group (from /agy-quota or route, at most an hour old) is below this percentage (0 disables, max 100). Unknown quota is a warning unless --require-quota is passed. --min-quota and project settings can only raise it.",
+      "description": "Refuse to start an AGY run when the cached quota of the model's group (from /agy-quota or route, at most an hour old) is below this percentage (0 disables, max 100). Without a model, every quota group of the provider is checked. Unknown quota (no cache, a stale cache, or a model or provider without a quota group) refuses the run; refresh it with /agy-quota. --min-quota and project settings can only raise it.",
       "default": 0
     }
   }

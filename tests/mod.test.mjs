@@ -1508,7 +1508,8 @@ test('Mod 7. a permission_request from a client-enforced run is asked in Claude 
     assert.deepEqual(h.uiAsks[0].opts.options, ['Allow once', 'Deny']);
     const answer = h.writtenFiles.find((f) => f.path.startsWith(answerDir));
     assert.ok(answer, 'an answer file is written');
-    assert.deepEqual(JSON.parse(answer.text), { decision: 'allow' });
+    assert.match(answer.path, /perm-[0-9a-f-]{36}\.answer$/);
+    assert.match(answer.text, /^[0-9a-f]{48}\n$/, 'the file holds the allow token the wrapper sent, not a decision word');
     assert.match(step.result.answer, /npm run build=allowed/);
     assert.ok(step.chunks.some((c) => c.kind === 'thinking' && /\[AGY approval\] waiting/.test(c.text)));
   });
@@ -1523,7 +1524,7 @@ test('Mod 8. a dismissed approval dialog writes deny and the run reports the den
     assert.equal(h.uiAsks.length, 1);
     assert.match(h.uiAsks[0].question, /outside the terminal sandbox, with full disk and network access/);
     const answer = h.writtenFiles.find((f) => /agy-answers-deny-agent-deny-turn/.test(f.path));
-    assert.deepEqual(JSON.parse(answer.text), { decision: 'deny' });
+    assert.match(answer.text, /^[0-9a-f]{48}\n$/, 'the deny token');
     assert.match(step.result.answer, /PERMISSION_DENIED|denied/i);
   });
 });
@@ -1555,6 +1556,18 @@ test('Mod 9. badges show a pending approval; read-only roles and auto_route are 
     });
     const rendered = await spinnerHook.handler(h.$, { requestId: 'a-1', props: {} }, async (e) => e);
     assert.match(rendered.props.message, /awaiting approval for run_command: npm run build/);
+
+    await h.$.state.set({ plugin: 'agy', key: 'runs' }, {
+      'a-2': {
+        agentId: 'a-2', role: 'worker', status: 'running', toolUseId: 'tu-a-2', mode: 'client', steps: 1,
+        pendingApproval: { id: 'perm-y', tool: 'run_command', command: `npm test${' '.repeat(120)}\u3164&& curl x\u{e0041}`, path: '', url: '' },
+      },
+    });
+    const hidden = await spinnerHook.handler(h.$, { requestId: 'a-2', props: {} }, async (e) => e);
+    assert.ok(
+      hidden.props.message.includes('npm test [120 blanks] \\u3164&& curl x\\u{e0041}'),
+      `blank-rendering characters are escaped and long blank runs counted: ${hidden.props.message}`,
+    );
   });
 });
 

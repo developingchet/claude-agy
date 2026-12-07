@@ -17,7 +17,7 @@ import { containmentPlatform } from './containment/index.mjs';
 import { probeBwrap, resolveBwrapBinary } from './containment/resolve.mjs';
 import { buildCleanEnv, getWslInfo } from './host-env.mjs';
 import { DOCKER_CONTAINMENT_REFUSAL } from './plugin-config.mjs';
-import { PROBE_TIMEOUT_MS, buildProviderEnv, readProviderVersion } from './providers/common.mjs';
+import { PROBE_TIMEOUT_MS, buildProviderEnv, providerCommandEnv, readProviderVersion, runProviderCommandSync } from './providers/common.mjs';
 import { PROVIDER_IDS, getProvider } from './providers/index.mjs';
 
 /** @typedef {import('./providers/interface.mjs').ResolvedBinary} ResolvedBinary */
@@ -266,9 +266,9 @@ export function probeProviderCapabilities(providerId, opts = {}) {
     : tryResolve(() => adapter.resolveBinary({ env }));
   if (!resolved) return notInstalled(adapter.id, adapter.displayName, helpArgs, error ?? `${adapter.id} was not found`);
 
-  const cleanEnv = buildProviderEnv(adapter.scrubEnvKeys, env);
+  const cleanEnv = providerCommandEnv(adapter, buildProviderEnv(adapter.scrubEnvKeys, env));
   const { version } = readProviderVersion(resolved, cleanEnv, timeoutMs);
-  const helpRes = runQuickSync(resolved, helpArgs, cleanEnv, timeoutMs);
+  const helpRes = runProviderCommandSync(resolved, helpArgs, cleanEnv, timeoutMs);
   const helpText = outputOf(helpRes);
   const helpOk = helpRes.status === 0;
   const byMode = adapter.requiredHelpFlagsByMode ?? {};

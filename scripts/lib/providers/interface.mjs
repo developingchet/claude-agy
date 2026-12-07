@@ -110,6 +110,7 @@
  * @property {Readonly<ProviderFeatures>} features
  * @property {readonly string[]} forbiddenFlags CLI flags that bypass the provider's approvals or sandbox.
  * @property {readonly string[]} scrubEnvKeys  Ambient variables removed before launch; a trailing `*` removes every variable with that prefix.
+ * @property {Readonly<Record<string, string>>} [commandEnv] Variables added to the version, help and model-listing commands, which switch project configuration off as a run does.
  * @property {readonly string[]} helpArgs      Arguments that print the help text checked for required flags.
  * @property {readonly string[]} requiredHelpFlags
  * @property {Readonly<Partial<Record<RunMode, readonly string[]>>>} [requiredHelpFlagsByMode] Extra flags a mode depends on.

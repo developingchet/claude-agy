@@ -1,6 +1,7 @@
 // Per-run budgets: --max-tokens, --max-cost and --min-quota. The plan is
 // settled before the CLI starts (a cost budget needs a priced model, a quota
-// minimum is checked against the cached quota); the meter then follows the
+// minimum is checked against the cached quota and refuses the run when that
+// quota is unknown); the meter then follows the
 // usage the CLI reports and the turn stops the process tree once a limit is
 // passed. Usage is reported after the tokens are spent, so a run can end
 // above its limit by up to one step.
@@ -15,7 +16,7 @@ export const BUDGET_STATUS = 'BUDGET_EXCEEDED';
 /**
  * @typedef {import('./usage.mjs').BudgetLimits} BudgetLimits
  * @typedef {import('./usage.mjs').BudgetMeter} BudgetMeter
- * @typedef {{group: string | null, remaining_percent: number | null, source: 'cache' | 'unknown', age_seconds?: number, reason?: string}} QuotaCheck
+ * @typedef {{group: string | null, remaining_percent: number | null, source: 'cache' | 'unknown', age_seconds?: number, reason?: string, groups_checked?: string[]}} QuotaCheck
  * @typedef {{model: string | null, family: string, usd_per_mtok: import('./usage.mjs').PriceRates, source: string}} PriceInfo
  * @typedef {{limits: BudgetLimits, meter: BudgetMeter, price: PriceInfo | null, quota: QuotaCheck | null}} BudgetPlan
  */
@@ -49,39 +50,63 @@ function percent(n) {
 }
 
 /**
- * Checks --min-quota against the cached quota of the model's quota group.
- * Unknown quota is a warning, or a refusal under --require-quota.
- * @param {BudgetPlan} plan
- * @param {{family: import('./pricing.mjs').Family | null, model: string | null, maxAgeSeconds: number, requireQuota: boolean, env: NodeJS.ProcessEnv, warnings: string[]}} ctx
+ * The quota groups a run may draw on: the group of the model's family, or,
+ * when no model is selected, every group of the provider's families, since
+ * the CLI's default model is not known before the turn starts.
+ * @param {import('./pricing.mjs').RouterConfig} config
+ * @param {import('./pricing.mjs').Family | null} family
+ * @param {string | null} model
+ * @param {string} providerId
+ * @returns {{groups: string[], reason: string | null}}
  */
-function checkMinQuota(plan, { family, model, maxAgeSeconds, requireQuota, env, warnings }) {
+function quotaGroupsForRun(config, family, model, providerId) {
+  if (model) {
+    return family?.quota_group
+      ? { groups: [family.quota_group], reason: null }
+      : { groups: [], reason: `model "${model}" is not in the cost table, so its quota group is unknown` };
+  }
+  const groups = [...new Set(config.families
+    .filter((f) => (f.provider || config.default_provider) === providerId && typeof f.quota_group === 'string' && f.quota_group)
+    .map((f) => f.quota_group))];
+  return groups.length > 0
+    ? { groups, reason: null }
+    : { groups, reason: `no model was selected and provider ${providerId} has no quota group in the cost table` };
+}
+
+/**
+ * Checks --min-quota against the cached quota of every group the run may
+ * draw on. Unknown quota refuses the run: the minimum was configured or
+ * passed to protect that quota, and an unchecked run could spend it.
+ * @param {BudgetPlan} plan
+ * @param {{config: import('./pricing.mjs').RouterConfig, family: import('./pricing.mjs').Family | null, model: string | null, providerId: string, maxAgeSeconds: number, env: NodeJS.ProcessEnv}} ctx
+ */
+function checkMinQuota(plan, { config, family, model, providerId, maxAgeSeconds, env }) {
   const minimum = /** @type {number} */ (plan.limits.min_quota_percent);
-  const group = family?.quota_group ?? null;
-  const cache = group ? readQuotaCache(env) : null;
+  const { groups, reason: groupReason } = quotaGroupsForRun(config, family, model, providerId);
+  const cache = groups.length > 0 ? readQuotaCache(env) : null;
   /** @type {string | null} */
-  let reason = null;
-  if (!family) {
-    reason = model ? `model "${model}" is not in the cost table, so its quota group is unknown` : 'no model was selected, so the quota group is unknown';
-  } else if (!cache) {
+  let reason = groupReason;
+  if (reason === null && !cache) {
     reason = 'no quota has been cached yet';
-  } else if (cache.ageSeconds > maxAgeSeconds) {
+  } else if (reason === null && cache && cache.ageSeconds > maxAgeSeconds) {
     reason = `the cached quota is ${Math.round(cache.ageSeconds / 60)} minutes old (limit ${Math.round(maxAgeSeconds / 60)})`;
-  } else if (!cache.groups[/** @type {string} */ (group)]) {
-    reason = `the cached quota has no figure for the ${group} group`;
+  } else if (reason === null && cache) {
+    const missing = groups.filter((g) => !cache.groups[g]);
+    if (missing.length > 0) reason = `the cached quota has no figure for the ${missing.join(' and ')} group${missing.length > 1 ? 's' : ''}`;
   }
-  if (reason !== null) {
-    plan.quota = { group, remaining_percent: null, source: 'unknown', reason };
-    if (requireQuota) {
-      refuseForQuota(plan, `Quota is unknown (${reason}) and --require-quota refuses to start without it. Hint: Run /agy-quota (node <plugin-root>/scripts/agy.mjs quota) to refresh the cached quota.`);
-    }
-    warnings.push(`Quota is unknown (${reason}); --min-quota ${minimum}% was not checked. Hint: Run /agy-quota to refresh the cached quota, or pass --require-quota to refuse runs when quota is unknown.`);
-    return;
+  const checked = groups.length > 1 ? { groups_checked: groups } : {};
+  if (reason !== null || !cache) {
+    plan.quota = { group: groups.length === 1 ? groups[0] : null, remaining_percent: null, source: 'unknown', reason: reason ?? 'unknown', ...checked };
+    refuseForQuota(plan, `Quota is unknown (${reason}), so the ${minimum}% quota minimum cannot be checked and the run was not started. Hint: Refresh the cached quota with /agy-quota (node <plugin-root>/scripts/agy.mjs quota)${model ? '' : ', pass --model with a model of a known quota group'}, or lower the minimum: clear min_quota in user settings or CLAUDE_PLUGIN_OPTION_MIN_QUOTA, or drop --min-quota.`);
   }
-  const entry = /** @type {NonNullable<typeof cache>} */ (cache).groups[/** @type {string} */ (group)];
-  const remaining = percent(entry.remaining);
-  plan.quota = { group, remaining_percent: remaining, source: 'cache', age_seconds: /** @type {NonNullable<typeof cache>} */ (cache).ageSeconds };
-  if (remaining < minimum) {
-    refuseForQuota(plan, `The ${group} quota has ${remaining}% left, below the --min-quota minimum of ${minimum}%. The run was not started. Hint: Wait for the quota window to reset, pick a model from another quota group, or lower --min-quota.`);
+  // The group with the least quota left decides.
+  const lowest = groups
+    .map((g) => ({ group: g, remaining: percent(cache.groups[g].remaining) }))
+    .reduce((a, b) => (b.remaining < a.remaining ? b : a));
+  plan.quota = { group: lowest.group, remaining_percent: lowest.remaining, source: 'cache', age_seconds: cache.ageSeconds, ...checked };
+  if (lowest.remaining < minimum) {
+    const scope = groups.length > 1 ? ` No model was selected, so every quota group of provider ${providerId} was checked.` : '';
+    refuseForQuota(plan, `The ${lowest.group} quota has ${lowest.remaining}% left, below the --min-quota minimum of ${minimum}%. The run was not started.${scope} Hint: Wait for the quota window to reset, pick a model from another quota group, or lower --min-quota.`);
   }
 }
 
@@ -125,12 +150,12 @@ export function resolveBudgetPlan({ opts, providerId, env = process.env, warning
   const plan = { limits, meter: createBudgetMeter({ limits, rates }), price, quota: null };
   if (limits.min_quota_percent !== null && config) {
     checkMinQuota(plan, {
+      config,
       family,
       model,
+      providerId,
       maxAgeSeconds: config.quota.budget_cache_seconds,
-      requireQuota: Boolean(opts.requireQuota),
       env,
-      warnings,
     });
   }
   return plan;

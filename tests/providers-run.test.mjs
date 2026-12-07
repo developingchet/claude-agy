@@ -199,7 +199,23 @@ test('--resume-last only resumes sessions of the same provider', async () => {
     assert.equal(again.code, EXIT.SUCCESS, again.stdout + again.stderr);
     const calls = readLog(dir);
     assert.deepEqual(calls.map((c) => c.provider), ['codex', 'codex']);
-    assert.equal(calls[1].argv[calls[1].argv.indexOf('resume') + 1], first.json.conversation_id);
+    assert.deepEqual(calls[1].argv.slice(-3), ['--', first.json.conversation_id, '-']);
+  });
+});
+
+test('--resume-last refuses a journaled conversation id that would read as a flag', async () => {
+  await withTempDir(async (dir) => {
+    const first = await runProvider(dir, 'codex', ['--read-only']);
+    assert.equal(first.code, EXIT.SUCCESS, first.stdout);
+    const runsFile = path.join(dir, 'cache', 'runs.jsonl');
+    const entries = fs.readFileSync(runsFile, 'utf8').split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+    entries[entries.length - 1].conversation_id = '--dangerously-bypass-approvals-and-sandbox';
+    fs.writeFileSync(runsFile, `${entries.map((e) => JSON.stringify(e)).join('\n')}\n`);
+    const res = await runProvider(dir, 'codex', ['--read-only', '--resume-last']);
+    assert.equal(res.code, EXIT.USAGE_ERROR, res.stdout + res.stderr);
+    assert.match(res.json.error, /not a valid conversation id/);
+    assert.doesNotMatch(res.json.error, /dangerously/);
+    assert.equal(readLog(dir).length, 1, 'the CLI was not started again');
   });
 });
 

@@ -17,6 +17,9 @@
 // FAKE_PROVIDER_LOG names a file that receives one JSON line per invocation:
 // argv, stdin, the environment variables a test asserts on and the content of
 // the Gemini system settings file the run points at.
+// FAKE_PROVIDER_COMMAND_LOG names a file that receives one JSON line per
+// version, help or model-listing invocation: argv, working directory and the
+// same environment subset.
 // FAKE_PROVIDER_HELP_OMIT drops comma-separated flags from the help text.
 
 import fs from 'node:fs';
@@ -26,10 +29,21 @@ const LOGGED_ENV = [
   'GH_TOKEN', 'GITHUB_TOKEN', 'COPILOT_GITHUB_TOKEN', 'COPILOT_ALLOW_ALL',
   'OPENCODE_CONFIG_CONTENT', 'OPENCODE_DISABLE_PROJECT_CONFIG', 'OPENCODE_CONFIG_PROJECT_DISABLE', 'OPENCODE_PERMISSION',
   'NO_COLOR', 'NO_BROWSER', 'GEMINI_CLI_SYSTEM_SETTINGS_PATH', 'GEMINI_CLI_SYSTEM_DEFAULTS_PATH',
+  'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES', 'RIPGREP_CONFIG_PATH', 'GIT_DIR', 'GIT_CONFIG_GLOBAL', 'BASH_ENV', 'ENV',
+  'SANDBOX', 'SANDBOX_FLAGS', 'SEATBELT_PROFILE', 'BUILD_SANDBOX', 'GEMINI_SANDBOX_PROXY_COMMAND',
 ];
 
+function loggedEnv() {
+  return Object.fromEntries(LOGGED_ENV.filter((k) => k in process.env).map((k) => [k, process.env[k]]));
+}
+
+function logCommand(argv) {
+  const file = process.env.FAKE_PROVIDER_COMMAND_LOG;
+  if (file) fs.appendFileSync(file, `${JSON.stringify({ argv, cwd: process.cwd(), env: loggedEnv() })}\n`);
+}
+
 const HELP_FLAGS = {
-  codex: ['--sandbox', '--json', '--model', '--config', '--add-dir', '--skip-git-repo-check', '--cd', '--color'],
+  codex: ['--sandbox', '--json', '--model', '--config', '--add-dir', '--skip-git-repo-check', '--cd', '--color', '--ignore-rules'],
   gemini: ['--approval-mode', '--output-format', '--admin-policy', '--allowed-mcp-server-names', '--model', '--resume', '--include-directories', '--sandbox', '--yolo'],
   copilot: ['--prompt', '--output-format', '--available-tools', '--deny-tool', '--session-id', '--resume', '--disallow-temp-dir', '--no-ask-user', '--allow-tool', '--sandbox', '--add-dir', '--model', '--disable-builtin-mcps', '--no-color'],
   opencode: ['--standalone', '--format', '--session', '--model', '--auto'],
@@ -70,9 +84,17 @@ function hang() {
   setInterval(() => {}, 1000);
 }
 
-function codexRun(argv, scenario) {
+// `exec [opts] resume [opts] -- <id> -`, as clap reads it: the id is the
+// first positional after `resume`.
+function codexResumeId(argv) {
   const resumeIdx = argv.indexOf('resume');
-  const requested = resumeIdx === -1 ? null : argv[resumeIdx + 1];
+  if (resumeIdx === -1) return null;
+  const dashes = argv.indexOf('--', resumeIdx);
+  return dashes === -1 ? argv[resumeIdx + 1] : argv[dashes + 1];
+}
+
+function codexRun(argv, scenario) {
+  const requested = codexResumeId(argv);
   const thread = requested && scenario !== 'new-session' ? requested : (requested ? OTHER_SESSION : SESSION);
   if (scenario === 'auth') {
     out({ type: 'thread.started', thread_id: thread });
@@ -241,19 +263,24 @@ function listModels(id, argv) {
 export function runFake(id) {
   const argv = process.argv.slice(2);
   if (argv.length === 1 && (argv[0] === '--version' || argv[0] === '-V')) {
+    logCommand(argv);
     process.stdout.write(`${VERSIONS[id]}\n`);
     return;
   }
   if (isHelp(id, argv)) {
+    logCommand(argv);
     process.stdout.write(helpText(id));
     return;
   }
-  if (listModels(id, argv)) return;
+  if (listModels(id, argv)) {
+    logCommand(argv);
+    return;
+  }
   const usesStdin = id === 'codex' || id === 'gemini';
   const stdin = usesStdin ? readStdin() : '';
   const logFile = process.env.FAKE_PROVIDER_LOG;
   if (logFile) {
-    const env = Object.fromEntries(LOGGED_ENV.filter((k) => k in process.env).map((k) => [k, process.env[k]]));
+    const env = loggedEnv();
     const settingsPath = process.env.GEMINI_CLI_SYSTEM_SETTINGS_PATH;
     let systemSettings = null;
     if (settingsPath) {

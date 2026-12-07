@@ -8,6 +8,9 @@
 //   https://github.com/google-gemini/gemini-cli/blob/v0.39.0/docs/cli/plan-mode.md
 //   https://github.com/google-gemini/gemini-cli/blob/v0.39.0/packages/core/src/output/types.ts
 //   https://github.com/google-gemini/gemini-cli/blob/v0.39.0/packages/core/src/policy/policies/write.toml
+//   https://github.com/google-gemini/gemini-cli/blob/v0.39.0/packages/cli/src/config/settings.ts (findEnvFile, loadEnvironment)
+//   https://github.com/google-gemini/gemini-cli/blob/v0.39.0/packages/cli/src/config/sandboxConfig.ts
+//   https://github.com/google-gemini/gemini-cli/blob/v0.39.0/packages/cli/src/utils/sandbox.ts
 //
 // Plan mode is not used: headless, exit_plan_mode is allowed and switches the
 // session to YOLO. Read-only runs use the default approval mode (ask becomes
@@ -16,6 +19,13 @@
 // (GEMINI_SANDBOX, which wins over project .env files), and fail with exit 44
 // where no sandbox can start; the whole CLI, with its MCP servers and hooks,
 // then runs inside the sandbox.
+//
+// The CLI copies every variable of the nearest project `.env` (or
+// `.gemini/.env`) that is not already set into its environment before it
+// reads settings. SANDBOX=1 from that file makes it skip the sandbox, and
+// SANDBOX_FLAGS, SANDBOX_MOUNTS or BUILD_SANDBOX widen it, so a project
+// environment file that sets any variable refuses the run in both modes, and
+// those variables are removed from the ambient environment.
 //
 // Headless runs always trust the folder, so a workspace's .gemini/settings.json
 // loads, and with it MCP servers (stdio commands start at launch), hooks and
@@ -26,8 +36,8 @@
 //   - points GEMINI_CLI_SYSTEM_SETTINGS_PATH at a generated copy of the system
 //     settings, the highest-precedence scope for single values, that turns
 //     hooks, tool discovery and call commands, IDE mode and telemetry off;
-//   - refuses a project .env that sets a variable the CLI reads, and workspace
-//     settings that add include directories (workspace-config.mjs).
+//   - refuses workspace settings that add include directories
+//     (workspace-config.mjs).
 // The local system file's `admin` block is ignored by the CLI (only remote
 // admin controls set it), so these controls use ordinary settings keys.
 
@@ -35,10 +45,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { EXIT, fail } from '../cli.mjs';
-import { COMMON_USAGE_RE, asObject, resolveProviderBinary, textOf } from './common.mjs';
+import { COMMON_USAGE_RE, asObject, assertResumeId, resolveProviderBinary, textOf } from './common.mjs';
 import { PROVIDER_FORBIDDEN_FLAGS } from './forbidden-flags.mjs';
 import { defineProvider } from './interface.mjs';
-import { assertGeminiWorkspaceUsable, readJsonObject } from './workspace-config.mjs';
+import { assertGeminiWorkspaceUsable, assertNoGeminiProjectEnv, readJsonObject } from './workspace-config.mjs';
 
 const READ_TOOLS = ['glob', 'grep_search', 'list_directory', 'read_file', 'read_many_files', 'codebase_investigator', 'cli_help', 'get_internal_docs', 'complete_task', 'update_topic'];
 const URL_TOOLS = ['web_fetch', 'google_web_search'];
@@ -154,11 +164,11 @@ export default defineProvider({
   modes: {
     'read-only': {
       supported: true,
-      enforcement: 'default approval mode (headless denies ask) plus an admin-tier policy that denies every tool except the read tools; MCP servers, hooks and tool discovery commands blocked; a project .env that sets CLI variables or workspace include directories refuse the run',
+      enforcement: 'default approval mode (headless denies ask) plus an admin-tier policy that denies every tool except the read tools; MCP servers, hooks and tool discovery commands blocked; a project .env that sets any variable or workspace include directories refuse the run',
     },
     'workspace-write': {
       supported: true,
-      enforcement: 'auto_edit approval mode inside the CLI sandbox (GEMINI_SANDBOX=true: Docker, Podman or macOS Seatbelt); refused by the CLI when no sandbox can start',
+      enforcement: 'auto_edit approval mode inside the CLI sandbox (GEMINI_SANDBOX=true: Docker, Podman or macOS Seatbelt); refused by the CLI when no sandbox can start; a project .env that sets any variable refuses the run',
     },
   },
   features: {
@@ -170,6 +180,7 @@ export default defineProvider({
     'GOOGLE_GENAI_USE_GCA', 'GEMINI_CLI_USE_COMPUTE_ADC', 'GEMINI_SANDBOX', 'SEATBELT_PROFILE',
     'GEMINI_SYSTEM_MD', 'GEMINI_CLI_SYSTEM_SETTINGS_PATH', 'GEMINI_CLI_SYSTEM_DEFAULTS_PATH',
     'GEMINI_CLI_TRUSTED_FOLDERS_PATH', 'GEMINI_CLI_INTEGRATION_TEST',
+    'BUILD_SANDBOX', 'GEMINI_SANDBOX_IMAGE', 'GEMINI_SANDBOX_IMAGE_DEFAULT', 'GEMINI_SANDBOX_PROXY_COMMAND',
   ],
   helpArgs: ['--help'],
   requiredHelpFlags: ['--approval-mode', '--output-format', '--admin-policy', '--model', '--resume', '--include-directories'],
@@ -179,6 +190,9 @@ export default defineProvider({
   }, opts),
   buildArgs(input) {
     const readOnly = input.mode === 'read-only';
+    if (readOnly) assertGeminiWorkspaceUsable(input.cwd);
+    else assertNoGeminiProjectEnv(input.cwd);
+    if (input.resume) assertResumeId('Gemini CLI', input.resume);
     const args = ['--output-format', 'stream-json'];
     // A project .env never overwrites a variable that is already set, so the
     // credential switches are pinned empty and the sandbox choice explicit.
@@ -194,7 +208,6 @@ export default defineProvider({
       NO_BROWSER: 'true',
     };
     if (readOnly) {
-      assertGeminiWorkspaceUsable(input.cwd);
       const policyDir = path.join(input.scratchDir, 'gemini-admin-policy');
       fs.mkdirSync(policyDir, { recursive: true });
       fs.writeFileSync(path.join(policyDir, 'read-only.toml'), readOnlyPolicy(input.allowUrl ? [...READ_TOOLS, ...URL_TOOLS] : READ_TOOLS), { mode: 0o600 });
@@ -207,7 +220,7 @@ export default defineProvider({
     }
     for (const dir of input.addDirs) args.push('--include-directories', dir);
     if (input.model) args.push('--model', input.model);
-    if (input.resume) args.push('--resume', input.resume);
+    if (input.resume) args.push(`--resume=${input.resume}`);
     return { args, stdin: input.prompt, env, expectConversationId: input.resume };
   },
   createStreamParser() {

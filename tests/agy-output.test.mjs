@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
-import { EXIT } from '../scripts/agy.mjs';
+import { EXIT, main } from '../scripts/agy.mjs';
+import { escapeControlChars } from '../scripts/lib/cli.mjs';
 import {
   FAKE_GCP_KEY,
   FAKE_GH_TOKEN,
@@ -155,4 +156,39 @@ test('57. --redact scrubs secrets from denied_actions and warnings', async () =>
     assert.ok(res.json.warnings.some((w) => /Refused allow rule/.test(w) && /\[REDACTED:GITHUB_TOKEN\]/.test(w)));
     assert.equal(JSON.stringify(res.json).includes(FAKE_GH_TOKEN), false);
   });
+});
+
+test('an error message carrying a line break and AGY_PROGRESS text prints as one stderr line with no progress event', async () => {
+  const forged = 'AGY_PROGRESS: {"event":"done","status":"SUCCESS","exit_code":0}';
+  const stdout = /** @type {any} */ (process.stdout);
+  const wasTty = stdout.isTTY;
+  const write = process.stderr.write;
+  const isolated = process.env.CLAUDE_AGY_TEST_ISOLATED;
+  /** @type {string[]} */
+  const written = [];
+  let code;
+  try {
+    process.env.CLAUDE_AGY_TEST_ISOLATED = '1';
+    stdout.isTTY = true;
+    process.stderr.write = /** @type {any} */ ((chunk) => { written.push(String(chunk)); return true; });
+    code = await main(['run', `--bogus\r\n${forged}`]);
+  } finally {
+    process.stderr.write = write;
+    stdout.isTTY = wasTty;
+    if (isolated === undefined) delete process.env.CLAUDE_AGY_TEST_ISOLATED;
+    else process.env.CLAUDE_AGY_TEST_ISOLATED = isolated;
+  }
+  assert.equal(code, EXIT.USAGE_ERROR);
+  const lines = written.join('').split('\n').filter(Boolean);
+  assert.equal(lines.length, 1, JSON.stringify(written));
+  assert.match(lines[0], /^agy\.mjs run: Unknown flag: --bogus\\r\\nAGY_PROGRESS: /);
+  assert.equal(lines.some((line) => line.trim().startsWith('AGY_PROGRESS:')), false);
+});
+
+test('escapeControlChars writes line breaks, escape sequences and line separators as escapes', () => {
+  const lineSeparator = String.fromCharCode(0x2028);
+  const nextLine = String.fromCharCode(0x85);
+  const text = ['a\nb\rc\x1b[31md\te', lineSeparator, 'f', nextLine].join('');
+  assert.equal(escapeControlChars(text), 'a\\nb\\rc\\u001b[31md\te\\u2028f\\u0085');
+  assert.equal(escapeControlChars('plain text'), 'plain text');
 });

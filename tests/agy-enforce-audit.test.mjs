@@ -4,9 +4,9 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { createAcpPolicyBroker, describeToolCall, isProtectedPath, visibleText } from '../scripts/lib/acp-policy.mjs';
-import { decidePath, loadClientRules } from '../scripts/lib/client-rules.mjs';
-import { createWorkspaceGuard, resolveRealPath } from '../scripts/lib/workspace-guard.mjs';
-import { withTempDir } from './helpers/agy-harness.mjs';
+import { decideCommand, decidePath, loadClientRules } from '../scripts/lib/client-rules.mjs';
+import { GUARD_LIMITS, createWorkspaceGuard, resolveRealPath } from '../scripts/lib/workspace-guard.mjs';
+import { initGitRepo, withTempDir } from './helpers/agy-harness.mjs';
 
 const PLATFORM = process.platform === 'win32' ? 'win32' : 'posix';
 
@@ -193,5 +193,177 @@ test('client rules: an unreadable settings file is an error, and case-insensitiv
     const ctx = { cwd: '/mnt/c/proj', home: '/home/u', platform: /** @type {'posix'} */ ('posix'), hostPlatform: /** @type {NodeJS.Platform} */ ('linux') };
     assert.equal(decidePath('Edit', '/mnt/c/proj/SECRET.TXT', rules, ctx).decision, 'deny');
     assert.notEqual(decidePath('Edit', '/home/u/SECRET.TXT', rulesOf(dir, { deny: ['Edit(//home/u/secret.txt)'] }), ctx).decision, 'deny');
+  });
+});
+
+test('protected paths cover agent, editor and hook directories and agent instruction files', () => {
+  for (const name of ['.git', '.claude', '.gemini', '.agents', '.vscode', '.idea', '.husky', '.githooks']) {
+    assert.equal(isProtectedPath(`/w/${name}/x`), true, `${name}/x`);
+    assert.equal(isProtectedPath(`/w/${name}`), true, name);
+  }
+  for (const name of ['.mcp.json', '.envrc', 'CLAUDE.md', 'claude.local.md', 'AGENTS.md', 'GEMINI.md']) {
+    assert.equal(isProtectedPath(`/w/sub/${name}`), true, name);
+  }
+  assert.equal(isProtectedPath('/w/src/app.js'), false);
+  assert.equal(isProtectedPath(''), false);
+});
+
+test('a read or write request is decided by the rules for every path it names', async () => {
+  await withTempDir(async (dir) => {
+    const ws = path.join(dir, 'ws');
+    fs.mkdirSync(ws);
+    const broker = brokerFor(dir, ws, { allow: ['Read(open/**)'], deny: ['Read(secret.txt)', 'Edit(locked.txt)'] }, { isInside: () => true, restore: () => ({ reverted: false }) });
+    const request = (id, name, kind, rawInput) => broker.decide({ toolCall: { toolCallId: id, name, kind, rawInput } });
+
+    const read = await request('r1', 'view_file', 'read', { AbsolutePath: path.join(ws, 'secret.txt') });
+    assert.deepEqual([read.decision, read.source, read.rule], ['deny', 'rule', 'Read(secret.txt)']);
+    const write = await request('w1', 'write_to_file', 'edit', { TargetFile: path.join(ws, 'locked.txt') });
+    assert.deepEqual([write.decision, write.source, write.rule], ['deny', 'rule', 'Edit(locked.txt)']);
+    const mixed = await request('r2', 'view_file', 'read', { Paths: [path.join(ws, 'open', 'a.txt'), path.join(ws, 'other.txt')] });
+    assert.deepEqual([mixed.decision, mixed.source], ['deny', 'no-answer-channel'], 'one path no rule covers goes to the person');
+    const opened = await request('r3', 'view_file', 'read', { AbsolutePath: path.join(ws, 'open', 'a.txt') });
+    assert.deepEqual([opened.decision, opened.source], ['allow', 'rule']);
+    const pathless = await request('r4', 'list_dir', 'read', {});
+    assert.deepEqual([pathless.decision, pathless.source], ['deny', 'no-answer-channel']);
+    const created = await request('w2', 'write_to_file', 'edit', { TargetFile: path.join(ws, 'new.txt') });
+    assert.deepEqual([created.decision, created.source], ['allow', 'default']);
+  });
+});
+
+test('a person is shown at most 600 characters of a path', async () => {
+  await withTempDir(async (dir) => {
+    const ws = path.join(dir, 'ws');
+    const answers = path.join(dir, 'answers');
+    fs.mkdirSync(ws);
+    fs.mkdirSync(answers);
+    const emitted = [];
+    const broker = createAcpPolicyBroker({
+      rules: rulesOf(dir), ctx: { cwd: ws, home: dir, platform: PLATFORM }, guard: null, answerDir: answers, answerTimeoutMs: 50, emit: (p) => emitted.push(p),
+    });
+    await broker.decide({ toolCall: { toolCallId: 'r1', name: 'view_file', kind: 'read', rawInput: { AbsolutePath: path.join(ws, 'x'.repeat(1000)) } } });
+    const asked = emitted.find((p) => p.event === 'permission_request');
+    assert.equal(asked.path.length, 600);
+    assert.ok(asked.path.endsWith('...'));
+  });
+});
+
+test('unasked reads, fetches and commands are reported with the decision of the rule that covers them', async () => {
+  await withTempDir(async (dir) => {
+    const ws = path.join(dir, 'ws');
+    fs.mkdirSync(ws);
+    const broker = brokerFor(dir, ws, { deny: ['Read(secret.txt)', 'WebFetch'] });
+    const finished = (id, name, kind, rawInput) => broker.audit({ toolCallId: id, name, kind, status: 'completed', rawInput });
+    assert.equal(finished('m1', 'save_memory', 'other', { Url: 'https://example.com/' }).kill, false, 'a URL argument does not make another tool a fetch');
+    assert.equal(finished('r1', 'view_file', 'read', { AbsolutePath: path.join(ws, 'secret.txt') }).kill, true);
+    assert.equal(finished('f1', 'read_url_content', 'fetch', { Url: 'https://example.com/' }).kill, true);
+    assert.equal(finished('c1', 'run_command', 'execute', { CommandLine: 'ls' }).kill, true);
+    const violations = broker.finalize();
+    assert.deepEqual(violations.map((v) => [v.access, v.decision, v.reverted, v.revert_detail]), [
+      ['read', 'deny', false, 'a disclosure cannot be undone'],
+      ['fetch', 'deny', false, 'a disclosure cannot be undone'],
+      ['command', 'ask', false, 'a command cannot be undone'],
+    ]);
+  });
+});
+
+test('refused writes are never reported reverted without a workspace copy or a path', async () => {
+  await withTempDir(async (dir) => {
+    const ws = path.join(dir, 'ws');
+    fs.mkdirSync(ws);
+    const broker = brokerFor(dir, ws, {});
+    assert.equal(broker.audit(writeCall('w1', path.join(dir, 'outside.txt'))).kill, true);
+    assert.equal(broker.audit({ toolCallId: 'w2', name: 'write_to_file', kind: 'edit', status: 'completed', rawInput: {} }).kill, true);
+    assert.deepEqual(broker.finalize().map((v) => [v.reverted, v.revert_detail]), [
+      [false, 'no workspace copy was taken'],
+      [false, 'no path was reported, so nothing could be restored'],
+    ]);
+  });
+});
+
+test('client rules: managed settings on Windows come from ProgramData', async () => {
+  await withTempDir(async (dir) => {
+    const managed = path.join(dir, 'ClaudeCode', 'managed-settings.json');
+    fs.mkdirSync(path.dirname(managed), { recursive: true });
+    fs.writeFileSync(managed, JSON.stringify({ permissions: { deny: ['Bash(curl *)'] } }));
+    const rules = loadClientRules({ cwd: dir, env: { CLAUDE_CONFIG_DIR: path.join(dir, 'cfg'), ProgramData: dir }, platform: 'win32', includeProjectSettings: false });
+    assert.deepEqual(rules.groups.map((g) => [g.kind, g.source, g.deny]), [['managed', path.resolve(managed), ['Bash(curl *)']]]);
+  });
+});
+
+test('client rules: command decisions name the rule as written and the first reason nothing matched', () => {
+  const rules = { groups: [{ source: 's', kind: 'user', settingsDir: '/w', allow: ['Bash(npm test)'], ask: [], deny: ['Bash(git push *)'] }] };
+  const win = { cwd: 'C:\\w', home: 'C:\\h', platform: /** @type {const} */ ('win32') };
+  const posix = { cwd: '/w', home: '/h', platform: /** @type {const} */ ('posix') };
+  assert.equal(decideCommand('git push origin', rules, win).reason, 'deny rule Bash(git push *) matches', 'a PowerShell restatement reports the Bash rule');
+  assert.equal(decideCommand('npm test', rules, posix).decision, 'allow');
+  assert.equal(decideCommand('foo', rules, posix).reason, 'no allow rule names foo and what it runs');
+});
+
+test('the workspace copy keeps files up to 4 MiB each and 128 MiB in all', () => {
+  assert.deepEqual({ ...GUARD_LIMITS }, { maxFileBytes: 4 * 1024 * 1024, maxTotalBytes: 128 * 1024 * 1024, maxFiles: 20000 });
+});
+
+test('the workspace copy lists files without .git, node_modules or git-ignored paths', async () => {
+  await withTempDir(async (dir) => {
+    const plain = path.join(dir, 'plain');
+    fs.mkdirSync(path.join(plain, 'node_modules'), { recursive: true });
+    fs.mkdirSync(path.join(plain, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(plain, 'node_modules', 'dep.js'), 'x');
+    fs.writeFileSync(path.join(plain, 'src', 'app.js'), 'x');
+    const plainGuard = createWorkspaceGuard({ roots: [plain] });
+    plainGuard.cleanup();
+    assert.deepEqual({ ...plainGuard.stats }, { files: 1, copied: 1, bytes: 1, truncated: false });
+
+    const repo = path.join(dir, 'repo');
+    fs.mkdirSync(repo);
+    initGitRepo(repo, { '.gitignore': 'build/\n', 'a.txt': 'a' });
+    fs.mkdirSync(path.join(repo, 'build'));
+    fs.writeFileSync(path.join(repo, 'build', 'out.txt'), 'before');
+    const guard = createWorkspaceGuard({ roots: [repo] });
+    try {
+      assert.equal(guard.stats.files, 2);
+      fs.writeFileSync(path.join(repo, 'build', 'new.txt'), 'new');
+      assert.deepEqual(guard.restore(path.join(repo, 'build', 'new.txt')), {
+        reverted: false, action: 'none', detail: 'no copy from before the run (ignored or uncopied path)',
+      });
+      assert.deepEqual(guard.restore(path.join(repo, 'build')), { reverted: false, action: 'none', detail: 'not a regular file' });
+    } finally {
+      guard.cleanup();
+    }
+  });
+});
+
+test('the workspace copy past its file limit deletes nothing it did not list', async () => {
+  await withTempDir(async (dir) => {
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'a');
+    fs.writeFileSync(path.join(dir, 'b.txt'), 'b');
+    const guard = createWorkspaceGuard({ roots: [dir], limits: { maxFiles: 1 } });
+    try {
+      assert.equal(guard.stats.truncated, true);
+      fs.writeFileSync(path.join(dir, 'c.txt'), 'c');
+      assert.equal(guard.restore(path.join(dir, 'c.txt')).reverted, false);
+      assert.equal(fs.existsSync(path.join(dir, 'c.txt')), true);
+    } finally {
+      guard.cleanup();
+    }
+  });
+});
+
+test('the workspace copy keeps files apart whose names differ only by a separator', async () => {
+  await withTempDir(async (dir) => {
+    fs.mkdirSync(path.join(dir, 'a'));
+    fs.writeFileSync(path.join(dir, 'a', 'b'), 'nested');
+    fs.writeFileSync(path.join(dir, 'ab'), 'flat');
+    const guard = createWorkspaceGuard({ roots: [dir] });
+    try {
+      fs.writeFileSync(path.join(dir, 'a', 'b'), 'changed');
+      fs.writeFileSync(path.join(dir, 'ab'), 'changed');
+      guard.restore(path.join(dir, 'a', 'b'));
+      guard.restore(path.join(dir, 'ab'));
+      assert.equal(fs.readFileSync(path.join(dir, 'a', 'b'), 'utf8'), 'nested');
+      assert.equal(fs.readFileSync(path.join(dir, 'ab'), 'utf8'), 'flat');
+    } finally {
+      guard.cleanup();
+    }
   });
 });
