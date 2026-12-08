@@ -28,9 +28,10 @@ test('32. --transport acp: Auto turn launched in the workspace, fail-closed acp_
 
     const recAuto = JSON.parse(fs.readFileSync(recAutoFile, 'utf8'));
     // AGY resolves relative tool paths against its own working directory.
+    // process.cwd() in the fake reports the real path (macOS /private/var).
     assert.equal(
-      path.resolve(recAuto.acp.launchCwd).toLowerCase(),
-      path.resolve(dir).toLowerCase(),
+      fs.realpathSync.native(recAuto.acp.launchCwd).toLowerCase(),
+      fs.realpathSync.native(dir).toLowerCase(),
       'the ACP process starts in the workspace',
     );
     assert.equal(
