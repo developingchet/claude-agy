@@ -9,7 +9,7 @@ import { runWrapperAsync, withTempDir, writePromptFile } from './helpers/agy-har
 // ---------------------------------------------------------------------------
 // 32. --transport acp end-to-end tests
 // ---------------------------------------------------------------------------
-test('32. --transport acp: Auto turn with empty launch cwd, fail-closed acp_no_auto (17), read-only reject_once (15), session/resume re-apply, and session/cancel', async () => {
+test('32. --transport acp: Auto turn launched in the workspace, fail-closed acp_no_auto (17), read-only reject_once (15), session/resume re-apply, and session/cancel', async () => {
   await withTempDir(async (dir) => {
     const promptPath = writePromptFile(dir, 'Run via ACP transport.');
 
@@ -27,10 +27,11 @@ test('32. --transport acp: Auto turn with empty launch cwd, fail-closed acp_no_a
     assert.deepEqual(autoRes.json?.usage, { input_tokens: 15, output_tokens: 7 });
 
     const recAuto = JSON.parse(fs.readFileSync(recAutoFile, 'utf8'));
-    assert.notEqual(
+    // AGY resolves relative tool paths against its own working directory.
+    assert.equal(
       path.resolve(recAuto.acp.launchCwd).toLowerCase(),
       path.resolve(dir).toLowerCase(),
-      'ACP process launch cwd must be an isolated empty temp dir != session cwd',
+      'the ACP process starts in the workspace',
     );
     assert.equal(
       path.resolve(recAuto.acp.sessionCwd).toLowerCase(),

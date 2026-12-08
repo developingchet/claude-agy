@@ -341,7 +341,7 @@ async function runAcpServer() {
         sessionUpdate(sessionId, { sessionUpdate: 'tool_call_update', ...toolCall, status: 'completed' });
         outcomes.push(`${step.command}=ran`);
       } else if (step.type === 'write') {
-        const target = path.resolve(acpState.sessionCwd || process.cwd(), step.path);
+        const target = path.resolve(process.cwd(), step.path);
         fs.mkdirSync(path.dirname(target), { recursive: true });
         fs.writeFileSync(target, step.content ?? '', 'utf8');
         acpState.writes = [...(acpState.writes ?? []), target];

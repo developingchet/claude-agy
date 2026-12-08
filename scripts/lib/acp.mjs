@@ -1,6 +1,5 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
@@ -211,7 +210,6 @@ export async function runAgyAcpTurn({
   const brokerAbort = new AbortController();
   let brokerPending = 0;
   const killFn = typeof killProcessTree === 'function' ? killProcessTree : defaultKillProcessTree;
-  const emptyLaunchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-agy-acp-'));
 
   /** @type {string[]} */
   const warnings = [];
@@ -674,6 +672,9 @@ export async function runAgyAcpTurn({
     process.on('SIGINT', onSignal);
     process.on('SIGTERM', onSignal);
 
+    // AGY resolves a relative file path in a tool call against its own
+    // working directory, not the session's, so it starts in the workspace as
+    // a stream-json run does.
     const acpLaunchArgs = ['acp'];
     for (const dir of addDirs) acpLaunchArgs.push('--add-dir', dir);
     if (agent) acpLaunchArgs.push('--agent', agent);
@@ -686,7 +687,7 @@ export async function runAgyAcpTurn({
         command: agyInvocation.command,
         prefixArgs: agyInvocation.prefixArgs || [],
         args: acpLaunchArgs,
-        cwd: emptyLaunchDir,
+        cwd,
         env,
         runtimePaths: attachedMcpServers.flatMap((server) => [server.command, ...server.args]),
       })
@@ -695,7 +696,7 @@ export async function runAgyAcpTurn({
       launch.command,
       launch.args,
       {
-        cwd: emptyLaunchDir,
+        cwd,
         env: launch.env ?? env,
         shell: false,
         windowsHide: true,
@@ -1055,7 +1056,6 @@ export async function runAgyAcpTurn({
     try { child?.stdin?.destroy(); } catch {}
     try { child?.stdout?.destroy(); } catch {}
     try { child?.stderr?.destroy(); } catch {}
-    try { fs.rmSync(emptyLaunchDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
   }
 
   return finalizeResult();
