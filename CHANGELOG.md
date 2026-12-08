@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.1
+
+### Changed
+
+- Permission sync expands a deny or ask file rule written as a pattern (`Read(//**/*.pem)`), which AGY cannot match, into literal `read_file`/`write_file` targets for the matching files and directories that exist when the run starts in `--cwd` and the `--add-dir` directories, and for a pattern whose wildcards are all in its last segment (`Read(~/.ssh/id_*)`) in the one directory it names. Only names are read, the walk is bounded and never enters linked directories, and files created during the run stay uncovered. `provenance.claude_permissions_synced.unenforced` lists these rules with the targets each added, and rules that could not be translated, with the reason.
+- One warning per run counts the pattern rules, in place of a warning per rule; rules that could not be translated are named one by one up to three and counted beyond that.
+- The Mod no longer hooks `classic.SubagentStart`. AGY subagents are tracked from `agent.spawn`, and a run without a working directory uses the session's. Where an organization manages Claude Code, the plugin details no longer warn that its `SubagentStart` hook does not run.
+
+### Fixed
+
+- ACP runs, client enforcement included, started AGY in an empty temporary directory and named the workspace only in `session/new`. AGY resolves a relative path in a file tool call against its own working directory, so a write to `hello.txt` landed in that directory and was lost, or under client enforcement stopped the run with exit `15` as a write outside the workspace. AGY now starts in the workspace, as it does for stream-json runs.
+- A deny or ask command rule whose quote is never closed (`Bash(*vault "export*)`) was skipped by permission sync and migration and matched almost nothing under client enforcement. Claude Code matches rules against the command text, where that quote is an ordinary character, so the rule now matches the command text with the quote and the arguments without it, in the AGY translation and under client enforcement. An allow rule with such a quote is still refused.
+- Migration and `--sync` no longer copy Python bytecode caches (`__pycache__/`, `*.pyc`, `*.pyo`) out of skills and plugins, and a rebuilt cache is no longer a change to sync.
+
 ## 0.1.0
 
 ### Added
