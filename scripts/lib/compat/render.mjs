@@ -12,11 +12,23 @@ export const COMPAT_DOC = 'docs/compatibility.md';
 // The CLI the page describes; the wrapper offers it every mode below.
 const AGY = Object.freeze({ id: 'agy', displayName: 'Antigravity' });
 
+// A code span, or a backslash or pipe outside one. A run of backticks opens a
+// span only where a run of the same length closes it, as in CommonMark.
+const CELL_TOKEN_RE = /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|[\\|]/g;
+
 /**
+ * Escape cell text made of plain text and `code spans`, in which every
+ * backslash is literal. GFM ends a cell at any pipe not written as `\|` and
+ * drops that backslash before it parses the cell, in code spans too. Code
+ * spans keep every other backslash as it is, but in plain text a backslash
+ * escapes the next character, so plain-text backslashes are doubled.
+ *
  * @param {string} text
  */
 function cell(text) {
-  return text.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+  return text.replace(/\r?\n/g, ' ').replace(CELL_TOKEN_RE, (token) => (
+    token.startsWith('`') ? token.split('|').join('\\|') : `\\${token}`
+  ));
 }
 
 /**

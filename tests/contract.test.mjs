@@ -62,6 +62,16 @@ test('the extractor ignores comments and reads destructured element tables', () 
   assert.deepEqual([...found.components], ['Spinner']);
 });
 
+test('the extractor reads elements off a table whose name holds a dollar sign', () => {
+  const sample = [
+    "on('ui.render', { component: 'Spinner' }, async ($, e) => {",
+    '  const $el = $.ui.resolve(e);',
+    '  return $el.Box({ children: [x$el.Ghost(), $elX.Phantom(), $el.Text()] });',
+    '});',
+  ].join('\n');
+  assert.deepEqual([...extractModUsage(sample).elements].sort(), ['Box', 'Text']);
+});
+
 test('the type reader finds nouns, events, elements and components in a declaration', () => {
   const sample = [
     '// Written by Claude Code 9.9.9.',

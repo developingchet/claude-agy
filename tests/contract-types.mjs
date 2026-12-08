@@ -225,8 +225,8 @@ export function extractModUsage(source) {
 
   const elements = new Set();
   for (const match of text.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\$\.ui\.resolve\(/g)) {
-    const name = match[1].replace(/\$/g, '\\$');
-    for (const use of text.matchAll(new RegExp(`\\b${name}\\.([A-Z][A-Za-z]*)\\b`, 'g'))) elements.add(use[1]);
+    const name = match[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    for (const use of text.matchAll(new RegExp(`(?<![\\w$])${name}\\.([A-Z][A-Za-z]*)\\b`, 'g'))) elements.add(use[1]);
   }
   for (const match of text.matchAll(/\b(?:const|let|var)\s*\{([^}]*)\}\s*=\s*\$\.ui\.resolve\(/g)) {
     for (const part of match[1].split(',')) {
