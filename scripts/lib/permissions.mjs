@@ -5,6 +5,7 @@
 import os from 'node:os';
 import path from 'node:path';
 
+import { expandPatternRules } from './permission-expand.mjs';
 import { translateClaudeRule } from './policy/translate.mjs';
 import {
   getEnvCaseInsensitive,
@@ -65,6 +66,18 @@ export function translateClaudePermissionRule(rule, {
 }
 
 /**
+ * @typedef {object} SyncedPermissions
+ * @property {string} mode
+ * @property {string[]} allow
+ * @property {string[]} ask
+ * @property {string[]} deny
+ * @property {string[]} sources
+ * @property {string[]} warnings
+ * @property {UnenforcedRule[]} unenforced deny and ask rules Antigravity cannot apply as written
+ * @property {{roots: number, entries_scanned: number, capped: boolean}} expansion
+ */
+
+/**
  * @param {string} filePath
  * @param {string[]} warnings
  * @returns {Record<string, any>|null}
@@ -103,7 +116,9 @@ function readJsonSettingsSafe(filePath, warnings) {
  * @param {boolean} [options.readOnly]
  * @param {boolean} [options.includeProjectSettings]
  * @param {NodeJS.Platform} [options.platform]
- * @returns {{mode: string, allow: string[], ask: string[], deny: string[], sources: string[], warnings: string[]}}
+ * @param {string[]} [options.expandRoots] directories whose existing files deny and ask patterns are expanded against
+ * @param {NodeJS.Platform} [options.hostPlatform] platform the files live on, for case folding
+ * @returns {SyncedPermissions}
  */
 export function loadClaudePermissions({
   cwd = process.cwd(),
@@ -113,10 +128,15 @@ export function loadClaudePermissions({
   readOnly = false,
   includeProjectSettings = true,
   platform = process.platform,
+  expandRoots = [],
+  hostPlatform = process.platform,
 } = {}) {
   const normMode = String(mode ?? 'off').trim().toLowerCase();
   if (normMode === 'off') {
-    return { mode: 'off', allow: [], ask: [], deny: [], sources: [], warnings: [] };
+    return {
+      mode: 'off', allow: [], ask: [], deny: [], sources: [], warnings: [], unenforced: [],
+      expansion: { roots: 0, entries_scanned: 0, capped: false },
+    };
   }
   if (normMode !== 'deny-ask' && normMode !== 'all') {
     throw new Error(`Invalid sync-claude-permissions mode "${mode}" (expected "off", "deny-ask", or "all")`);
@@ -172,6 +192,10 @@ export function loadClaudePermissions({
 
   const seenPaths = new Set();
   let skippedReadOnlyAllowCount = 0;
+  /** @type {Array<{rule: string, list: 'deny'|'ask', source: string, reason: string, settingsDir: string|undefined}>} */
+  const patternRules = [];
+  /** @type {Array<{rule: string, list: 'deny'|'ask', source: string, reason: string}>} */
+  const refusedRules = [];
 
   for (const { kind, filePath } of candidates) {
     const key = normPath(filePath, platform);
@@ -199,7 +223,12 @@ export function loadClaudePermissions({
           platform, listKind, cwd: absCwd, home: effectiveHome, settingsDir,
         });
         for (const translated of res.translatedAll) targetSet.add(translated);
-        if (res.blocked || res.unenforced) warnings.push(`${res.reason} (from ${filePath})`);
+        if (res.blocked) warnings.push(`${res.reason} (from ${filePath})`);
+        if (!res.unenforced || listKind === 'allow') continue;
+        const rule = typeof rawRule === 'string' ? rawRule.trim() : String(rawRule);
+        const entry = { rule, list: listKind, source: filePath, reason: res.reason ?? '' };
+        if (res.translatedAll.length) patternRules.push({ ...entry, settingsDir });
+        else refusedRules.push(entry);
       }
     };
 
@@ -230,6 +259,27 @@ export function loadClaudePermissions({
     );
   }
 
+  const expansion = expandPatternRules(
+    patternRules.map((r) => ({ rule: r.rule, list: r.list, settingsDir: r.settingsDir, source: r.source })),
+    { roots: expandRoots.map((r) => path.resolve(r)), cwd: absCwd, home: effectiveHome, platform, hostPlatform },
+  );
+  for (const r of expansion.rules) {
+    for (const t of r.targets) (r.list === 'deny' ? denySet : askSet).add(t);
+  }
+  /** @type {UnenforcedRule[]} */
+  const unenforced = [
+    ...patternRules.map((r, i) => ({
+      rule: r.rule,
+      list: r.list,
+      source: r.source,
+      reason: 'pattern',
+      expanded_targets: expansion.rules[i]?.targets.length ?? 0,
+      ...(expansion.rules[i]?.truncated ? { truncated: true } : {}),
+    })),
+    ...refusedRules.map((r) => ({ rule: r.rule, list: r.list, source: r.source, reason: r.reason.replace(/^Could not translate \w+ rule "[^"]*": /, '') })),
+  ];
+  warnings.push(...unenforcedWarnings(patternRules.length, refusedRules, expansion));
+
   return {
     mode: normMode,
     allow: [...allowSet],
@@ -237,5 +287,48 @@ export function loadClaudePermissions({
     deny: [...denySet],
     sources,
     warnings,
+    unenforced,
+    expansion: { roots: expandRoots.length, entries_scanned: expansion.entriesScanned, capped: expansion.capped },
   };
+}
+
+/**
+ * @typedef {object} UnenforcedRule
+ * @property {string} rule
+ * @property {'deny'|'ask'} list
+ * @property {string} source settings file
+ * @property {string} reason `pattern` for a file pattern Antigravity cannot match, else why it was not translated
+ * @property {number} [expanded_targets] literal targets added for the files that exist now
+ * @property {boolean} [truncated] more files matched than were added
+ */
+
+/** Refused rules named one by one before the warning lists only a count. */
+const LISTED_REFUSALS = 3;
+
+/**
+ * One warning for the pattern rules and one for the refused rules, instead
+ * of a line per rule.
+ * @param {number} patternCount
+ * @param {Array<{rule: string, list: string, source: string, reason: string}>} refused
+ * @param {import('./permission-expand.mjs').ExpansionResult} expansion
+ * @returns {string[]}
+ */
+function unenforcedWarnings(patternCount, refused, expansion) {
+  /** @type {string[]} */
+  const out = [];
+  if (patternCount > 0) {
+    const targets = expansion.rules.reduce((n, r) => n + r.targets.length, 0);
+    const capped = expansion.capped ? ` (scan stopped after ${expansion.entriesScanned} entries)` : '';
+    out.push(
+      `${patternCount} deny/ask file pattern rule(s) apply in AGY only to the ${targets} existing file(s) they matched${capped}; `
+      + 'files created during the run are not covered. Use --enforce client to apply them as written (provenance.claude_permissions_synced.unenforced)',
+    );
+  }
+  if (refused.length > 0 && refused.length <= LISTED_REFUSALS) {
+    for (const r of refused) out.push(`${r.reason} (from ${r.source})`);
+  } else if (refused.length > 0) {
+    const names = refused.slice(0, LISTED_REFUSALS).map((r) => r.rule).join(', ');
+    out.push(`${refused.length} deny/ask rule(s) could not be translated for AGY, including ${names}; use --enforce client to apply them (provenance.claude_permissions_synced.unenforced)`);
+  }
+  return out;
 }

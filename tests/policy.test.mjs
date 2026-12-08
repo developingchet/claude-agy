@@ -359,6 +359,32 @@ test('compileForAgy keeps deny and ask rules at least as broad as Claude Code', 
   assert.deepEqual(compileForAgy('Read(src/**)', { ...WIN, list: 'deny' }).ok && compileForAgy('Read(src/**)', { ...WIN, list: 'deny' }).agyRules, ['read_file(C:/Users/u/proj/**/src/**)', 'read_file(C:/Users/u/proj/src)']);
 });
 
+test('a deny or ask rule with an unclosed quote matches the command text with and without the quote', () => {
+  // Claude Code matches a rule against the command text, where the quote in
+  // `*vault "export*` is an ordinary character; the shell removes it from the
+  // arguments the evaluator sees.
+  const rules = { ask: ['Bash(*vault "export*)', "PowerShell(*vault 'export*)"] };
+  const matched = (/** @type {string} */ line, shell = /** @type {const} */ ('posix')) => evaluate(line, rules, { ...POSIX, shell }).matched;
+  for (const line of ['vault "export" run', 'vault "export now"', 'sudo vault "export"', 'echo x && vault "export"', 'vault export', '/opt/vault "export"']) {
+    assert.deepEqual(matched(line), ['Bash(*vault "export*)'], line);
+  }
+  for (const line of ['vault status', 'vault "import"', 'exporter vault']) assert.deepEqual(matched(line), [], line);
+  for (const line of ["vault 'export' x", 'vault export']) assert.deepEqual(matched(line, 'powershell'), ["PowerShell(*vault 'export*)"], line);
+  assert.deepEqual(matched('vault status', 'powershell'), []);
+
+  const parsed = parseClaudeRule('Bash(*vault "export*)', { list: 'deny' });
+  assert.deepEqual(parsed.errors, []);
+  assert.deepEqual(parseClaudeRule('Bash(*vault "export*)', { list: 'allow' }).errors, ['unterminated quote in rule']);
+  assert.equal(compileForAgy('Bash(*vault "export*)', { ...POSIX, list: 'allow' }).ok, false);
+
+  const compiled = compileForAgy('Bash(*vault "export*)', { ...POSIX, list: 'deny' });
+  assert.ok(compiled.ok);
+  const res = (compiled.ok ? compiled.agyRules : []).map((r) => new RegExp(r.slice('command(regex:'.length, -1)));
+  assert.equal(res.length, 2);
+  for (const line of ['vault "export"', 'vault export', '/opt/vault "export" now', 'cd x && vault "export"']) assert.ok(res.some((re) => re.test(line)), line);
+  assert.equal(res.some((re) => re.test('vault status')), false);
+});
+
 test('path globs match wildcards and character classes within one segment', () => {
   const matches = (/** @type {string} */ glob, /** @type {string} */ p) => globMatchesPath(glob, p, 'posix');
   assert.equal(matches('/w/*.env', '/w/a.env'), true);

@@ -218,6 +218,7 @@ export function loadSyncedPermissions(opts, absCwd, homeDir, preWarnings) {
     readOnly: opts.readOnly,
     includeProjectSettings: !opts.isolated,
     platform: effPlatform,
+    expandRoots: [absCwd, ...opts.addDirs],
   });
   if (syncedPerms.warnings.length > 0) {
     preWarnings.push(...syncedPerms.warnings);

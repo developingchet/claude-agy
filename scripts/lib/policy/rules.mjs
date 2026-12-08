@@ -30,6 +30,9 @@ import { argvMatchText, canonicalProgram } from './programs.mjs';
  * @property {string|null} specifier text inside the parentheses
  * @property {import('./words.mjs').ShellKind|null} shell shell a command rule applies to
  * @property {RuleToken[]} tokens command pattern tokens
+ * @property {RuleToken[]|null} quoteTokens for a deny or ask rule with a quote
+ *   that is never closed, the pattern with that quote as a literal character;
+ *   `tokens` then holds the pattern without it
  * @property {string[]} literalTokens complete literal tokens before the first wildcard
  * @property {number} wildcardCount
  * @property {boolean} trailingWildcard the pattern ends in a standalone `*` that is its only wildcard
@@ -96,7 +99,7 @@ export function simpleGlob(text) {
  * PowerShell pattern a backslash is a path separator and stays literal.
  * @param {string} text
  * @param {import('./words.mjs').ShellKind} shell
- * @returns {{tokens: RuleToken[], hasOperators: boolean, error: string|null}}
+ * @returns {{tokens: RuleToken[], hasOperators: boolean, error: string|null, openQuoteAt: number}}
  */
 function tokenizePattern(text, shell) {
   const escapes = shell !== 'powershell';
@@ -105,6 +108,7 @@ function tokenizePattern(text, shell) {
   /** @type {RuleToken|null} */
   let cur = null;
   let quote = '';
+  let quoteAt = -1;
   let hasOperators = false;
   const lit = (/** @type {string} */ c) => {
     cur ??= { parts: [], quoted: false };
@@ -123,6 +127,7 @@ function tokenizePattern(text, shell) {
       cur = null;
     } else if (c === "'" || c === '"') {
       quote = c;
+      quoteAt = i;
       cur ??= { parts: [], quoted: false };
       cur.quoted = true;
     } else if (escapes && c === '\\' && i + 1 < text.length) {
@@ -136,7 +141,26 @@ function tokenizePattern(text, shell) {
     }
   }
   if (cur) tokens.push(cur);
-  return { tokens, hasOperators, error: quote ? 'unterminated quote in rule' : null };
+  return { tokens, hasOperators, error: quote ? 'unterminated quote in rule' : null, openQuoteAt: quote ? quoteAt : -1 };
+}
+
+/**
+ * Tokenize a deny or ask pattern whose quote at `at` is never closed. Claude
+ * Code matches a rule against the command text, where that quote is an
+ * ordinary character, while the shell removes it from the arguments. The rule
+ * is matched both ways: `tokens` without the quote (the arguments of
+ * `sec "backup"` for `*sec "backup*`) and `quoteTokens` with it as written.
+ * @param {string} text
+ * @param {number} at
+ * @param {import('./words.mjs').ShellKind} shell
+ * @returns {{without: ReturnType<typeof tokenizePattern>, asWritten: ReturnType<typeof tokenizePattern>}|null}
+ */
+function tokenizeOpenQuote(text, at, shell) {
+  const quote = text[at];
+  const literal = quote === '"' ? `'"'` : `"'"`;
+  const without = tokenizePattern(text.slice(0, at) + text.slice(at + 1), shell);
+  const asWritten = tokenizePattern(text.slice(0, at) + literal + text.slice(at + 1), shell);
+  return without.error || asWritten.error ? null : { without, asWritten };
 }
 
 /**
@@ -166,7 +190,7 @@ function parsePathSpec(spec) {
  */
 function emptyRule(source, list) {
   return {
-    source, list, tool: '', kind: 'invalid', bare: false, specifier: null, shell: null, tokens: [],
+    source, list, tool: '', kind: 'invalid', bare: false, specifier: null, shell: null, tokens: [], quoteTokens: null,
     literalTokens: [], wildcardCount: 0, trailingWildcard: false, hasOperators: false, fileTool: null,
     path: null, domain: null, mcp: null, toolGlob: null, claudeIgnores: false, errors: [],
   };
@@ -179,7 +203,16 @@ function emptyRule(source, list) {
 function fillCommand(rule, spec) {
   let pattern = spec.trim();
   if (pattern.endsWith(':*')) pattern = `${pattern.slice(0, -2)} *`;
-  const { tokens, hasOperators, error } = tokenizePattern(pattern, rule.shell ?? 'posix');
+  const shell = rule.shell ?? 'posix';
+  let { tokens, hasOperators, error, openQuoteAt } = tokenizePattern(pattern, shell);
+  // An allow rule with an unclosed quote stays refused; a deny or ask rule is
+  // read so that it matches at least what Claude Code matches.
+  const open = error && openQuoteAt >= 0 && rule.list !== 'allow' ? tokenizeOpenQuote(pattern, openQuoteAt, shell) : null;
+  if (open) {
+    ({ tokens, hasOperators, error } = open.without);
+    hasOperators ||= open.asWritten.hasOperators;
+    rule.quoteTokens = open.asWritten.tokens;
+  }
   if (error) rule.errors.push(error);
   rule.tokens = tokens;
   rule.hasOperators = hasOperators;
@@ -287,8 +320,30 @@ function fillMcp(rule, source) {
   return rule;
 }
 
-/** @type {WeakMap<ParsedRule, {exact: Array<string|null>, bare: Array<string|null>|null, folded: boolean}>} */
+/** @typedef {{exact: Array<string|null>, bare: Array<string|null>|null}} CommandGlob */
+/** @type {WeakMap<ParsedRule, {globs: CommandGlob[], folded: boolean}>} */
 const GLOB_CACHE = new WeakMap();
+
+/**
+ * Whether a token list ends in a standalone `*` that is its only wildcard.
+ * @param {RuleToken[]} tokens
+ * @returns {boolean}
+ */
+function endsInOnlyWildcard(tokens) {
+  const count = tokens.reduce((n, t) => n + t.parts.filter((p) => 'wild' in p).length, 0);
+  const last = tokens[tokens.length - 1];
+  return count === 1 && tokens.length > 1 && last.parts.length === 1 && 'wild' in last.parts[0];
+}
+
+/**
+ * The token lists a command rule matches with: its pattern, and for a deny
+ * or ask rule with an unclosed quote also the pattern with that quote kept.
+ * @param {ParsedRule} rule
+ * @returns {RuleToken[][]}
+ */
+export function ruleTokenSets(rule) {
+  return rule.quoteTokens ? [rule.tokens, rule.quoteTokens] : [rule.tokens];
+}
 
 /**
  * @param {ParsedRule} rule
@@ -314,9 +369,11 @@ function commandGlobs(rule, fold) {
     });
     return out;
   };
-  const exact = render(rule.tokens);
-  const bare = rule.trailingWildcard ? render(rule.tokens.slice(0, -1)) : null;
-  cached = { exact, bare, folded: fold };
+  const globs = ruleTokenSets(rule).map((tokens) => ({
+    exact: render(tokens),
+    bare: endsInOnlyWildcard(tokens) ? render(tokens.slice(0, -1)) : null,
+  }));
+  cached = { globs, folded: fold };
   GLOB_CACHE.set(rule, cached);
   return cached;
 }
@@ -332,9 +389,8 @@ export function ruleMatchesArgv(rule, argv, shell) {
   if (rule.kind !== 'command' || !argv.length) return false;
   if (rule.bare) return true;
   const fold = shell !== 'posix';
-  const { exact, bare } = commandGlobs(rule, fold);
   const text = argvMatchText(argv, shell);
-  return wildcardMatch(exact, text) || (bare !== null && wildcardMatch(bare, text));
+  return commandGlobs(rule, fold).globs.some(({ exact, bare }) => wildcardMatch(exact, text) || (bare !== null && wildcardMatch(bare, text)));
 }
 
 /**
@@ -347,16 +403,19 @@ export function ruleMatchesArgv(rule, argv, shell) {
 export function ruleFoundInText(rule, text) {
   if (rule.kind !== 'command') return false;
   if (rule.bare) return true;
-  const tokens = rule.trailingWildcard ? rule.tokens.slice(0, -1) : rule.tokens;
-  /** @type {Array<string|null>} */
-  const pat = [null];
-  tokens.forEach((t, idx) => {
-    if (idx > 0) pat.push(' ');
-    for (const p of t.parts) {
-      if ('wild' in p) pat.push(null);
-      else pat.push(...p.lit.toLowerCase());
-    }
+  const flat = text.toLowerCase().replace(/\s+/g, ' ');
+  return ruleTokenSets(rule).some((all) => {
+    const tokens = endsInOnlyWildcard(all) ? all.slice(0, -1) : all;
+    /** @type {Array<string|null>} */
+    const pat = [null];
+    tokens.forEach((t, idx) => {
+      if (idx > 0) pat.push(' ');
+      for (const p of t.parts) {
+        if ('wild' in p) pat.push(null);
+        else pat.push(...p.lit.toLowerCase());
+      }
+    });
+    pat.push(null);
+    return wildcardMatch(pat, flat);
   });
-  pat.push(null);
-  return wildcardMatch(pat, text.toLowerCase().replace(/\s+/g, ' '));
 }

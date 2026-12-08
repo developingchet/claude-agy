@@ -101,7 +101,9 @@ function looseMatch(line, shell, rules, depth) {
     }
   }
   if (parsed.unparseable) return own.find((r) => ruleFoundInText(r, line)) ?? null;
-  return null;
+  // A rule with an unclosed quote names a quote character Claude Code finds
+  // in the command text, which the shell removes from the arguments.
+  return own.find((r) => r.quoteTokens && ruleFoundInText(r, line)) ?? null;
 }
 
 /**

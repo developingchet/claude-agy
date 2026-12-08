@@ -24,7 +24,7 @@ export const KNOWN_ISSUES = Object.freeze([
   {
     title: 'File rules match only drive-letter paths on Windows, never wildcard patterns',
     versions: '1.5.25',
-    detail: '`read_file(C:/dir)` matched a file under `C:\\dir` and `read_file(/dir)` did not, and wildcard patterns such as `**/*.pem` are not matched at all. Permission sync keeps drive letters and reports deny or ask rules that compile only to patterns as possibly unenforced; use `--enforce client` when such a rule must hold.',
+    detail: '`read_file(C:/dir)` matched a file under `C:\\dir` and `read_file(/dir)` did not, and wildcard patterns such as `**/*.pem` are not matched at all. Permission sync keeps drive letters, expands deny or ask rules that compile only to patterns into literal targets for the files that exist when the run starts, and reports them as not fully enforced; use `--enforce client` when such a rule must hold.',
   },
   {
     title: 'ACP in Auto mode ignores session and settings permission rules',

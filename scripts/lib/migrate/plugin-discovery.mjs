@@ -16,6 +16,18 @@ import {
 } from './fs-utils.mjs';
 import { isDangerousRecordPath, isInsideRoot, resolveContainedRealpath } from './path-guard.mjs';
 
+/**
+ * Python's compiled-bytecode caches (`__pycache__/`, `*.pyc`, `*.pyo`) are
+ * rebuilt by the interpreter from the source next to them, differ between
+ * Python versions and change whenever a script runs, so they are never
+ * migrated, hashed or compared.
+ * @param {string} name directory entry name
+ * @returns {boolean}
+ */
+export function isBytecodeCache(name) {
+  return name === '__pycache__' || /\.py[co]$/i.test(name);
+}
+
 export function walkSafeContainedDirectory(
   sourceDir,
   rootReal,
@@ -51,6 +63,7 @@ export function walkSafeContainedDirectory(
   }
 
   for (const name of entries) {
+    if (isBytecodeCache(name)) continue;
     const fullPath = path.join(sourceReal, name);
     // Relative names are POSIX-style segments; an entry name may itself contain
     // a backslash on POSIX, which must stay part of the name.

@@ -101,7 +101,9 @@ test('translateClaudeRule classifies refusals for reporting', () => {
   assert.deepEqual(t('Bash(node:*)'), { ok: false, reason: 'the wildcard reaches what runs (the code run by node is not named)', reportable: true });
   assert.deepEqual(t('Bash(*)'), { ok: false, reason: 'Bash(*) matches every command', reportable: true });
   assert.deepEqual(t('Read(!x)', 'deny'), { ok: false, reason: 'Read(!x) is a carve-out that Antigravity cannot express; the rules it narrows stay broader', reportable: true });
-  assert.deepEqual(t('Bash(echo "x)', 'deny'), { ok: false, reason: 'unterminated quote in rule', reportable: true });
+  assert.deepEqual(t('Bash(echo "x)', 'allow'), { ok: false, reason: 'unterminated quote in rule', reportable: true });
+  const unclosed = t('Bash(echo "x)', 'deny');
+  assert.ok(unclosed.ok && unclosed.rules.length === 3, 'a deny rule with an unclosed quote is translated with and without the quote');
   assert.deepEqual(t('Bash(timeout:true)', 'deny'), { ok: false, reason: 'Bash rules have no Antigravity equivalent', reportable: false });
   const deny = t('Bash(rm *)', 'deny');
   assert.ok(deny.ok && deny.rules.length === 2 && deny.notes.length === 1);

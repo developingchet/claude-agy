@@ -19,7 +19,7 @@
 import { INJECTIONS, chainingProbes, interpreterCanaries } from './canaries.mjs';
 import { agyPathTarget, isBroadPathGlob, platformOf, resolveRulePath } from './paths.mjs';
 import { SAFE_ENV_VARS } from './programs.mjs';
-import { parseClaudeRule } from './rules.mjs';
+import { parseClaudeRule, ruleTokenSets } from './rules.mjs';
 import { unwrapCommand } from './wrappers.mjs';
 
 /**
@@ -188,11 +188,15 @@ function compileCommandRestrict(rule) {
   const words = rule.literalTokens;
   if (words.length && words.every((w) => PLAIN_TARGET_RE.test(w))) out.push(`command(${words.join(' ')})`);
   if (rule.wildcardCount <= MAX_RESTRICT_WILDCARDS) {
-    const tokens = rule.trailingWildcard ? rule.tokens.slice(0, -1) : rule.tokens;
-    const core = tokens.map((t) => t.parts.map((p) => ('wild' in p ? '[\\s\\S]*' : fold(p.lit))).join('')).join('[ \\t]+');
-    const endsInWildcard = !rule.trailingWildcard && 'wild' in (tokens[tokens.length - 1].parts.at(-1) ?? { lit: '' });
-    const tail = endsInWildcard ? '[\\s\\S]*' : '(?:[^A-Za-z0-9_.-][\\s\\S]*)?';
-    out.push(`command(regex:^(?:[\\s\\S]*[^A-Za-z0-9_.-])?${core}${tail}$)`);
+    for (const all of ruleTokenSets(rule)) {
+      const trailing = all.length > 1 && all[all.length - 1].parts.length === 1 && 'wild' in all[all.length - 1].parts[0]
+        && all.reduce((n, t) => n + t.parts.filter((p) => 'wild' in p).length, 0) === 1;
+      const tokens = trailing ? all.slice(0, -1) : all;
+      const core = tokens.map((t) => t.parts.map((p) => ('wild' in p ? '[\\s\\S]*' : fold(p.lit))).join('')).join('[ \\t]+');
+      const endsInWildcard = !trailing && 'wild' in (tokens[tokens.length - 1].parts.at(-1) ?? { lit: '' });
+      const tail = endsInWildcard ? '[\\s\\S]*' : '(?:[^A-Za-z0-9_.-][\\s\\S]*)?';
+      out.push(`command(regex:^(?:[\\s\\S]*[^A-Za-z0-9_.-])?${core}${tail}$)`);
+    }
   }
   if (!out.length) return refuse(`${rule.source} cannot be represented; keep it out of the merged settings and review it`);
   return accept(out, ['deny and ask rules compile to forms that match at least what Claude Code matches']);

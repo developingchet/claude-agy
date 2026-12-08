@@ -115,12 +115,17 @@ test('37. scripts/lib/permissions.mjs and --sync-claude-permissions (deny-ask & 
   assert.match(allowLinux('command(*)').reason, /Antigravity syntax, which Claude Code does not apply/);
 
   // Deny and ask rules that Antigravity cannot express are reported, not dropped silently.
-  for (const rule of ['Read(!.env)', 'mcp__x__y(arg)', 'WebFetch(domain:*.ex*.com)', 'Bash(echo "unterminated)']) {
+  for (const rule of ['Read(!.env)', 'mcp__x__y(arg)', 'WebFetch(domain:*.ex*.com)']) {
     const r = denyLinux(rule);
     assert.equal(r.translated, null, rule);
     assert.equal(r.unenforced, true, rule);
     assert.match(r.reason, /^Could not translate deny rule "/, rule);
   }
+  // A quote that is never closed is part of the command text Claude Code
+  // matches; the deny rule applies, while an allow rule is still refused.
+  assert.equal(denyLinux('Bash(echo "unterminated)').unenforced, undefined);
+  assert.ok(restrictMatches(denyLinux('Bash(echo "unterminated)'), 'echo "unterminated"'));
+  assert.equal(allowLinux('Bash(echo "unterminated)').blocked, true);
   assert.deepEqual(denyLinux('Read(~/x)').translatedAll, ['read_file(/home/u/x)']);
   assert.equal(translateClaudePermissionRule('Read(~/x)', { platform: 'linux', listKind: 'deny' }).unenforced, true, '~/ rules need a home directory');
   assert.equal(translateClaudePermissionRule(42, { listKind: 'deny' }).translated, null);
@@ -495,7 +500,10 @@ test('allow rules that name the launcher and the program translate, and interpre
 });
 
 test('loadClaudePermissions reads modes, settings sources and malformed files as documented', async () => {
-  assert.deepEqual(loadClaudePermissions({ mode: ' OFF ' }), { mode: 'off', allow: [], ask: [], deny: [], sources: [], warnings: [] });
+  assert.deepEqual(loadClaudePermissions({ mode: ' OFF ' }), {
+    mode: 'off', allow: [], ask: [], deny: [], sources: [], warnings: [], unenforced: [],
+    expansion: { roots: 0, entries_scanned: 0, capped: false },
+  });
   assert.throws(() => loadClaudePermissions({ mode: 'widen' }), /Invalid sync-claude-permissions mode "widen"/);
 
   await withTempDir(async (dir) => {

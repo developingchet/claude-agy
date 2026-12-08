@@ -85,6 +85,27 @@ test('sync right after a migration plans nothing and the migration records its f
   });
 });
 
+test('Python bytecode caches in a skill are neither migrated nor reported by sync', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    const scripts = path.join(fx.claudeDir, 'skills', 'good-skill', 'scripts');
+    writeText(path.join(scripts, 'check.py'), 'print("ok")\n');
+    writeText(path.join(scripts, '__pycache__', 'check.cpython-314.pyc'), 'bytecode');
+    writeText(path.join(scripts, 'legacy.pyo'), 'bytecode');
+    migrate(fx);
+    assert.ok(fs.existsSync(userPlugin(fx, 'skills', 'good-skill', 'scripts', 'check.py')));
+    assert.equal(fs.existsSync(userPlugin(fx, 'skills', 'good-skill', 'scripts', '__pycache__')), false);
+    assert.equal(fs.existsSync(userPlugin(fx, 'skills', 'good-skill', 'scripts', 'legacy.pyo')), false);
+
+    // Running the script rewrites its cache; sync still has nothing to do.
+    writeText(path.join(scripts, '__pycache__', 'check.cpython-314.pyc'), 'rebuilt bytecode');
+    writeText(path.join(scripts, '__pycache__', 'other.cpython-313.pyc'), 'bytecode');
+    const res = sync(fx);
+    assert.equal(res.code, 0, res.stdout);
+    assert.deepEqual(res.json.planned_changes, []);
+  });
+});
+
 test('sync adds new skills, commands, rules, agents and MCP servers and updates untouched destinations', async () => {
   await withTempDir(async (root) => {
     const fx = buildSyntheticFixture(root);

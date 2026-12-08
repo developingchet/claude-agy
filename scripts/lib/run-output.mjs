@@ -207,6 +207,9 @@ function buildProvenance(ctx) {
           ask_count: syncedPerms.ask.length,
           deny_count: syncedPerms.deny.length,
           sources: syncedPerms.sources,
+          ...(syncedPerms.unenforced?.length
+            ? { unenforced: syncedPerms.unenforced, expansion: syncedPerms.expansion }
+            : {}),
         },
       }
       : {}),
