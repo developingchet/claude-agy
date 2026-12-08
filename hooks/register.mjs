@@ -1861,63 +1861,7 @@ export function register(on, options) {
     return next(e);
   });
 
-  // 5. Capture backup cwd from classic.SubagentStart
-  on('classic.SubagentStart', async ($, e, next) => {
-    const agentId = e.agent_id;
-    const isKnownType = Boolean(ROLE_BY_SUBAGENT[e.agent_type]);
-    if (agentId) {
-      const existing = await getRunByAgentId($, agentId);
-      if (existing || isKnownType) {
-        const now = Date.now();
-        await updateRuns($, (runs) => {
-          const cur = runs[agentId];
-          if (cur) {
-            return {
-              ...runs,
-              [agentId]: {
-                ...cur,
-                cwd: cur.cwd || e.cwd || '',
-                updatedAt: now,
-              },
-            };
-          }
-          const role = ROLE_BY_SUBAGENT[e.agent_type] || 'worker';
-          return {
-            ...runs,
-            [agentId]: {
-              agentId,
-              role,
-              subagentType: e.agent_type,
-              toolUseId: '',
-              prompt: '',
-              cwd: e.cwd || '',
-              status: 'starting',
-              phase: 'init',
-              model: null,
-              transport: null,
-              mode: isAutoRole(role) ? 'auto' : 'read-only',
-              conversationId: null,
-              agyPid: null,
-              cancelFile: null,
-              steps: 0,
-              activeTool: null,
-              lastTool: null,
-              lastPreview: '',
-              subagentCount: 0,
-              subagentActive: 0,
-              elapsedMs: 0,
-              durationMs: 0,
-              exitCode: null,
-              updatedAt: now,
-            },
-          };
-        });
-      }
-    }
-    return next(e);
-  }).catch(() => undefined);
-
-  // 6. Zero-Token turn.step interception for AGY subagents
+  // 5. Zero-Token turn.step interception for AGY subagents
   on('turn.step', { agentId: /.+/ }, async function* ($, e, next) {
     const run = await getRunByAgentId($, e.agentId);
     if (!run) {
@@ -2246,7 +2190,7 @@ export function register(on, options) {
     return yield* deliverReport(e, answer, null);
   });
 
-  // 7. Live UI Observability: transcript pane, ToolUse, Spinner, ToolResult
+  // 6. Live UI Observability: transcript pane, ToolUse, Spinner, ToolResult
   on('ui.render', { component: 'Pane' }, async ($, e, next) => {
     if (e.requestId !== PANE_ID) return next(e);
     const elements = $.ui.resolve(e);
@@ -2294,7 +2238,7 @@ export function register(on, options) {
     return renderWrappedElement($, e, inner, buildToolResultFooter(run));
   });
 
-  // 8. Zero-Orphan Windows Cleanup on turn abort & session end
+  // 7. Zero-Orphan Windows Cleanup on turn abort & session end
   on('turn.complete', { agentId: /.+/ }, async ($, e, next) => {
     if (e.isAborted === true) {
       const run = await getRunByAgentId($, e.agentId);

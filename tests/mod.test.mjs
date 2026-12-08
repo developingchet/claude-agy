@@ -522,7 +522,9 @@ test('Mod 1. Static VM compliance audit (zero Node globals, zero timers, zero ha
   // Gating hooks carry .catch
   assert.match(src, /'agent\.spawn'[\s\S]*?\.catch\(/);
   assert.match(src, /'command\.run'[\s\S]*?\.catch\(/);
-  assert.match(src, /'classic\.SubagentStart'[\s\S]*?\.catch\(/);
+  // Claude Code under managed settings skips classic hook events for plugins
+  // the organization did not mark as its own, so the Mod relies on none.
+  assert.doesNotMatch(src, /\bon\(\s*['"]classic\./);
   assert.match(src, /'turn\.step'[\s\S]*?\.catch\(/);
 
   // Direct literal $.agent.register / $.command.register calls (so strict validation sees every registered name statically)
