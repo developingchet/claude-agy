@@ -1,9 +1,20 @@
+import vm from 'node:vm';
+
 import { hasNestedQuantifier } from './util.mjs';
 
 const MAX_DEPTH = 32;
 const MAX_ERRORS = 100;
 const MAX_PATTERN_LENGTH = 512;
 const REGEX_BACKREF_RE = /\\(?:[1-9]\d*|k<[^>]+>)/;
+
+// A schema `pattern` is a regular expression the caller supplies with
+// --json-schema. isUnsafePattern refuses the common catastrophic forms but not
+// all of them (`^(a|a)*b$` backtracks exponentially), so each pattern is
+// compiled and run in its own context under a time limit rather than on the
+// wrapper's thread, where one such pattern would stall the run.
+const PATTERN_TIMEOUT_MS = 250;
+const PATTERN_COMPILE = new vm.Script('void new RegExp(pattern)');
+const PATTERN_TEST = new vm.Script('new RegExp(pattern).test(value)');
 
 function pushError(errors, message) {
   if (errors.length < MAX_ERRORS) {
@@ -15,6 +26,24 @@ function isUnsafePattern(pattern) {
   if (pattern.length > MAX_PATTERN_LENGTH) return true;
   if (REGEX_BACKREF_RE.test(pattern)) return true;
   return hasNestedQuantifier(pattern);
+}
+
+/**
+ * Run PATTERN_COMPILE or PATTERN_TEST for `pattern` under PATTERN_TIMEOUT_MS.
+ *
+ * @param {vm.Script} script
+ * @param {string} pattern
+ * @param {string} [value]
+ * @returns {{ matched: boolean, timedOut: boolean, error: string | null }}
+ */
+function runPattern(script, pattern, value = '') {
+  try {
+    const matched = script.runInContext(vm.createContext({ pattern, value }), { timeout: PATTERN_TIMEOUT_MS });
+    return { matched: matched === true, timedOut: false, error: null };
+  } catch (err) {
+    const timedOut = err?.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT';
+    return { matched: false, timedOut, error: String(err?.message ?? err) };
+  }
 }
 
 function isPlainObject(val) {
@@ -117,14 +146,12 @@ function validateNode(value, schema, path, depth, errors) {
       if (isUnsafePattern(schema.pattern)) {
         pushError(errors, `${path}: rejected unsafe or overly long regex pattern (${schema.pattern.length} chars)`);
       } else {
-        let re;
-        try {
-          re = new RegExp(schema.pattern);
-        } catch (err) {
-          pushError(errors, `${path}: invalid regex pattern ${JSON.stringify(schema.pattern)}: ${err.message}`);
-          re = null;
-        }
-        if (re && !re.test(value)) {
+        const result = runPattern(PATTERN_TEST, schema.pattern, value);
+        if (result.timedOut) {
+          pushError(errors, `${path}: regex pattern ${JSON.stringify(schema.pattern)} did not finish within ${PATTERN_TIMEOUT_MS} ms`);
+        } else if (result.error) {
+          pushError(errors, `${path}: invalid regex pattern ${JSON.stringify(schema.pattern)}: ${result.error}`);
+        } else if (!result.matched) {
           pushError(errors, `${path}: string does not match pattern ${JSON.stringify(schema.pattern)}`);
         }
       }
@@ -269,11 +296,8 @@ function findUnsupportedKeywords(schema, path, errors, depth = 0) {
         pushError(errors, `${path}: unsafe regular expression pattern`);
         continue;
       }
-      try {
-        new RegExp(value);
-      } catch (err) {
-        pushError(errors, `${path}: invalid regular expression (${err.message})`);
-      }
+      const compiled = runPattern(PATTERN_COMPILE, value);
+      if (compiled.error) pushError(errors, `${path}: invalid regular expression (${compiled.error})`);
       continue;
     }
     if (key === 'properties' && isPlainObject(value)) {

@@ -16,7 +16,7 @@ import {
   validateDirectoryPath,
   validateFilePath,
 } from '../scripts/agy.mjs';
-import { validateSchemaSupport } from '../scripts/lib/schema-validate.mjs';
+import { validateJsonSchema, validateSchemaSupport } from '../scripts/lib/schema-validate.mjs';
 import {
   FAKE_AGY,
   REPO_ROOT,
@@ -559,6 +559,28 @@ test('54. --json-schema keywords without local enforcement are rejected', () => 
     assert.match(check.errors.join('\n'), new RegExp(keyword));
   }
   assert.equal(validateSchemaSupport({ type: 'object', properties: { multipleOf: { type: 'number', exclusiveMinimum: 0 } } }).valid, true);
+});
+
+test('--json-schema patterns keep regular expression meaning and stop a pattern that backtracks without end', () => {
+  const check = (/** @type {string} */ pattern, /** @type {string} */ value) => validateJsonSchema(
+    { s: value },
+    { type: 'object', properties: { s: { type: 'string', pattern } } },
+  );
+  assert.equal(check('^a\\.b\\\\c$', 'a.b\\c').valid, true, 'escaped dot and backslash match themselves');
+  assert.equal(check('^a\\.b\\\\c$', 'axb\\c').valid, false);
+  assert.equal(check('^[\\]\\\\|]+$', ']\\|').valid, true, 'a class holding ], \\ and |');
+  assert.equal(check('^(?:x|y)$', 'x|y').valid, false, 'an alternation is not a literal pipe');
+  assert.match(check('^[a-z]+$', 'Abc').errors.join('\n'), /does not match pattern "\^\[a-z\]\+\$"/);
+
+  const invalid = validateSchemaSupport({ type: 'object', properties: { s: { type: 'string', pattern: '(' } } });
+  assert.equal(invalid.valid, false);
+  assert.match(invalid.errors.join('\n'), /invalid regular expression \(Invalid regular expression: \/\(\/: Unterminated group\)/);
+
+  const started = Date.now();
+  const slow = check('^(a|a)*b$', 'a'.repeat(40));
+  assert.equal(slow.valid, false);
+  assert.match(slow.errors.join('\n'), /regex pattern "\^\(a\|a\)\*b\$" did not finish within 250 ms/);
+  assert.ok(Date.now() - started < 5000, 'the time limit ends the match');
 });
 
 test('--provider is refused with a usage error by run, the diagnostics and the orchestration commands', async () => {

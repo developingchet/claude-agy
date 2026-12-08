@@ -293,6 +293,16 @@ test('the compatibility page describes the recorded agy build and matches the co
   assert.equal(committed.ok, true, committed.error ?? '');
 });
 
+test('compatibility page cells keep backslashes and pipes in text and in code spans', () => {
+  const records = probeAllCapabilities({ env: probeEnv() });
+  const { baseline } = mergeBaseline({ schema: BASELINE_SCHEMA, clis: {} }, records, META);
+  const entry = { ...baseline.clis.agy, version: '1.5\\|x', help_args: ['--help', 'C:\\dir|b'] };
+  const markdown = renderCompatibility({ ...baseline, clis: { ...baseline.clis, agy: entry } });
+  const row = (/** @type {string} */ start) => markdown.split('\n').find((line) => line.startsWith(start)) ?? '';
+  assert.equal(row('| Antigravity').split(' | ')[1], '1.5\\\\\\|x', 'a text backslash is doubled and the pipe escaped');
+  assert.ok(row('| `agy` (').startsWith('| `agy` (`--help C:\\dir\\|b`) | '), 'a code span keeps its backslash and escapes the pipe');
+});
+
 test('doctor includes the capability record', async () => {
   const doctor = await runWrapperAsync(['doctor']);
   assert.equal(doctor.code, EXIT.SUCCESS, doctor.stdout + doctor.stderr);

@@ -143,6 +143,52 @@ export function resolveRulePath(pattern, list, ctx) {
 }
 
 /**
+ * A literal character for a regular expression, inside or outside a class.
+ * @param {string} c
+ * @returns {string}
+ */
+function escapeRegExp(c) {
+  return c.replace(/[-.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Regular expression for the bracket expression that opens at `seg[open]`, or
+ * null when it does not close. As in gitignore, a leading `!` or `^` negates
+ * it, a `]` right after the opening (or the negation) is a member, a backslash
+ * makes the next character a member, `a-z` is a range, and the class never
+ * matches `/`. A range whose ends are out of order matches nothing.
+ * @param {string} seg
+ * @param {number} open
+ * @returns {{source: string, close: number}|null}
+ */
+function classRegExp(seg, open) {
+  let k = open + 1;
+  const negated = seg[k] === '!' || seg[k] === '^';
+  if (negated) k += 1;
+  const first = k;
+  /** @type {string[]} */
+  const members = [];
+  const member = () => {
+    if (seg[k] === '\\' && k + 1 < seg.length) k += 1;
+    return seg[k];
+  };
+  while (k < seg.length && (seg[k] !== ']' || k === first)) {
+    const lo = member();
+    if (seg[k + 1] === '-' && k + 2 < seg.length && seg[k + 2] !== ']') {
+      k += 2;
+      const hi = member();
+      if (lo <= hi) members.push(`${escapeRegExp(lo)}-${escapeRegExp(hi)}`);
+    } else {
+      members.push(escapeRegExp(lo));
+    }
+    k += 1;
+  }
+  if (k >= seg.length) return null;
+  if (negated) return { source: `[^/${members.join('')}]`, close: k };
+  return { source: members.length > 0 ? `[${members.join('')}]` : '(?!)', close: k };
+}
+
+/**
  * @param {string} seg
  * @returns {string}
  */
@@ -151,7 +197,7 @@ function segmentRegExp(seg) {
   for (let k = 0; k < seg.length; k += 1) {
     const c = seg[k];
     if (c === '\\' && k + 1 < seg.length) {
-      out += seg[k + 1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      out += escapeRegExp(seg[k + 1]);
       k += 1;
     } else if (c === '*') {
       while (seg[k + 1] === '*') k += 1;
@@ -159,15 +205,15 @@ function segmentRegExp(seg) {
     } else if (c === '?') {
       out += '[^/]';
     } else if (c === '[') {
-      const close = seg.indexOf(']', k + 2);
-      if (close < 0) out += '\\[';
-      else {
-        const body = seg.slice(k + 1, close).replace(/^!/, '^').replace(/\\/g, '\\\\');
-        out += `[${body}]`;
-        k = close;
+      const cls = classRegExp(seg, k);
+      if (cls) {
+        out += cls.source;
+        k = cls.close;
+      } else {
+        out += '\\[';
       }
     } else {
-      out += c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      out += escapeRegExp(c);
     }
   }
   return out;
