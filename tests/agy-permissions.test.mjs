@@ -251,7 +251,7 @@ test('37. scripts/lib/permissions.mjs and --sync-claude-permissions (deny-ask & 
     assert.ok(roSettings.permissions.ask.includes('command(git push)'));
     for (const rule of wrapperEnvDeny) assert.ok(roSettings.permissions.deny.includes(rule), rule);
     assert.equal(roRes.json?.provenance?.claude_permissions_synced?.allow_count, 0);
-    assert.ok((roRes.json?.warnings ?? []).some((w) => /Ignored .* permissions\.allow.*--read-only/i.test(w)));
+    assert.ok((roRes.json?.warnings ?? []).some((w) => /Read-only mode applies deny\/ask rules only; ignored .* permissions\.allow.* by design/i.test(w)));
 
     // 37e. Invalid --sync-claude-permissions rejected upfront
     const badSync = await runWrapperAsync(
@@ -551,7 +551,7 @@ test('loadClaudePermissions reads modes, settings sources and malformed files as
 
     const readOnly = loadClaudePermissions({ cwd: projectDir, env, mode: 'all', readOnly: true, platform: 'linux' });
     assert.deepEqual(readOnly.allow, []);
-    assert.ok(readOnly.warnings.includes('Ignored 1 Claude permissions.allow rule(s) because --read-only is active (only deny/ask rules were merged)'));
+    assert.ok(readOnly.warnings.includes('Read-only mode applies deny/ask rules only; ignored 1 Claude permissions.allow rule(s) by design'));
   });
 });
 

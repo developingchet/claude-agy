@@ -66,7 +66,7 @@ test('pattern deny and ask rules add literal targets for the files that exist in
     assert.equal(res.warnings.length, 1, res.warnings.join('\n'));
     assert.equal(
       res.warnings[0],
-      '5 deny/ask file pattern rule(s) apply in AGY only to the 5 existing file(s) they matched; files created during the run are not covered. Use --enforce client to apply them as written (provenance.claude_permissions_synced.unenforced)',
+      '5 deny/ask file pattern rule(s) covered 5 file(s); AGY cannot match patterns, so new files are not covered. Use --enforce client to apply them as written, or review new files after the run (provenance.claude_permissions_synced.unenforced)',
     );
     assert.ok(res.warnings[0].length <= 240, 'the run pane shows a warning of up to 240 characters whole');
     assert.deepEqual(res.unenforced.map((u) => [u.rule, u.list, u.reason, u.expanded_targets]), [
@@ -175,7 +175,7 @@ test('a synced run sends the expanded targets to AGY and records the unenforced 
     assert.equal(synced?.unenforced?.[0]?.expanded_targets, 1);
     assert.equal(synced?.expansion?.capped, false);
     const warnings = res.json?.warnings ?? [];
-    assert.equal(warnings.filter((/** @type {string} */ w) => /file pattern rule\(s\) apply in AGY only/.test(w)).length, 1);
+    assert.equal(warnings.filter((/** @type {string} */ w) => /file pattern rule\(s\) covered/.test(w)).length, 1);
     assert.equal(warnings.some((/** @type {string} */ w) => /may not be enforced/.test(w)), false);
   });
 });

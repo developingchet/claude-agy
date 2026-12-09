@@ -39,12 +39,58 @@ export function cleanText(value, max = DETAIL_LIMITS.text) {
 }
 
 /**
+ * One denied action as text. Antigravity reports a bare tool name in
+ * stream-json and an object in some ACP results; both become a stable
+ * description instead of the string "[object Object]".
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function formatDeniedAction(value) {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const record = /** @type {Record<string, unknown>} */ (value);
+    for (const key of ['tool', 'name', 'action', 'toolName']) {
+      const field = record[key];
+      if (typeof field === 'string' && field.trim()) return field;
+    }
+    for (const key of ['reason', 'detail']) {
+      const field = record[key];
+      if (typeof field === 'string' && field.trim()) return field;
+    }
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return 'unknown action';
+    }
+  }
+  return value === null || value === undefined ? '' : String(value);
+}
+
+/**
+ * @param {unknown} list
+ * @returns {string[]}
+ */
+export function formatDeniedActions(list) {
+  return Array.isArray(list) ? list.map(formatDeniedAction).filter((v) => v.trim()) : [];
+}
+
+/**
  * @param {unknown} list
  * @param {number} limit
  * @returns {{items: string[], more: number}}
  */
 function cleanList(list, limit) {
   const all = Array.isArray(list) ? list.filter((v) => typeof v === 'string' && v.trim()) : [];
+  return { items: all.slice(0, limit).map((v) => cleanText(v)), more: Math.max(0, all.length - limit) };
+}
+
+/**
+ * @param {unknown} list
+ * @param {number} limit
+ * @returns {{items: string[], more: number}}
+ */
+function deniedActionList(list, limit) {
+  const all = formatDeniedActions(list);
   return { items: all.slice(0, limit).map((v) => cleanText(v)), more: Math.max(0, all.length - limit) };
 }
 
@@ -397,7 +443,7 @@ export function summarizeEnvelope(envelope) {
   const rawDiff = cf && typeof cf.diff === 'string' ? cf.diff : (typeof envelope.diff === 'string' ? envelope.diff : '');
   const diff = rawDiff ? boundDiff(rawDiff, refused) : null;
   const warnings = cleanList(envelope.warnings, DETAIL_LIMITS.warnings);
-  const denied = cleanList(envelope.denied_actions, DETAIL_LIMITS.deniedActions);
+  const denied = deniedActionList(envelope.denied_actions, DETAIL_LIMITS.deniedActions);
   const decisions = Array.isArray(envelope.policy_decisions) ? envelope.policy_decisions.filter((d) => d && typeof d === 'object') : [];
   const violations = Array.isArray(envelope.policy_violations) ? envelope.policy_violations.filter((v) => v && typeof v === 'object') : [];
   const budget = summarizeBudget(envelope.budget);

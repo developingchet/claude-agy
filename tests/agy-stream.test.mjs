@@ -150,6 +150,16 @@ test('6a. Permission denied_actions on exit 0 yields exit 15 while preserving pa
     assert.equal(res.json?.status, 'PERMISSION_DENIED');
     assert.deepEqual(res.json?.denied_actions, ['run_command']);
     assert.equal(res.json?.response, 'Partial explanation before command was denied.');
+
+    const readOnlyDenial = classifyOutcome({
+      readOnly: true,
+      result: { status: 'SUCCESS', response: 'Read-only attempt.', denied_actions: ['write_file'] },
+      stderr: '',
+      childExitCode: 0,
+    });
+    assert.equal(readOnlyDenial.status, 'PERMISSION_DENIED');
+    assert.match(readOnlyDenial.error, /Narrow the request/);
+    assert.match(readOnlyDenial.error, /Do not drop --read-only/);
   });
 });
 
@@ -346,6 +356,28 @@ test('16e. Post-SUCCESS exit hang is rescued by salvageTimer without stallTimer 
     assert.ok(
       (res.json?.warnings ?? []).some((w) => /Salvaged SUCCESS result/i.test(w)),
       'Expected salvage warning in envelope.warnings',
+    );
+  });
+});
+
+test('16e2. A permission-denied result ends a hanging process without waiting for exit', async () => {
+  await withTempDir(async (dir) => {
+    const promptPath = writePromptFile(dir, 'Emit denied result then hang.');
+    const res = await runWrapperAsync(
+      ['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff', '--stall-timeout', '1'],
+      {
+        env: {
+          FAKE_AGY_SCENARIO: 'post_result_hang_denied',
+          AGY_TEST_SALVAGE_MS: '400',
+        },
+      },
+    );
+    assert.equal(res.code, EXIT.PERMISSION_DENIED);
+    assert.equal(res.json?.status, 'PERMISSION_DENIED');
+    assert.equal(res.json?.response, 'Partial explanation before the command was denied.');
+    assert.ok(
+      (res.json?.warnings ?? []).some((w) => /permission-denied result left the process running/i.test(w)),
+      `Expected the denied-result exit warning, got: ${JSON.stringify(res.json?.warnings)}`,
     );
   });
 });

@@ -124,7 +124,7 @@ export function classifyOutcome(ctx) {
     || (((!salvaged && childExitCode !== 0) || !hasOutput) && /permission[^\n]*denied/i.test(stderrText));
   if (deniedActions.length > 0 || softDenied) {
     const permError = readOnly
-      ? 'Action denied by AGY read-only policy. Hint: Writes and commands are blocked under --read-only; drop --read-only for Auto mode or add --allow-url for URL fetches.'
+      ? 'Action denied by AGY read-only policy. Hint: Narrow the request, retry without tools when the task can be answered from the prompt, or add --allow-url only when the task needs a URL fetch. Do not drop --read-only to retry the same action.'
       : 'Action denied by AGY permission policy. Hint: Check ~/.gemini/antigravity-cli/settings.json, admin_settings.json, or --sync-claude-permissions rules for blocking deny/ask entries.';
     return { status: 'PERMISSION_DENIED', exitCode: EXIT.PERMISSION_DENIED, error: permError };
   }
