@@ -1716,6 +1716,12 @@ test('Mod 11a. the run detail keeps whole hunks of files no policy refused, with
   assert.equal(summarizeEnvelope({ ok: true, warnings: ['bidi \u202e text\u0007'] }).warnings[0], 'bidi text');
   assert.equal(summarizeEnvelope(null), null);
 
+  const denial = summarizeEnvelope({
+    denied_actions: [{ tool: 'run_command', reason: 'read-only' }, 'write_file'],
+  });
+  assert.deepEqual(denial.deniedActions, ['run_command', 'write_file']);
+  assert.equal(JSON.stringify(denial).includes('[object Object]'), false);
+
   const resume = resumeInstruction({ conversationId: 'conv-9', subagentType: 'agy:reviewer', provider: 'codex' });
   assert.match(resume, /agy:reviewer.*the line "AGY resume: conv-9", then/);
   assert.doesNotMatch(resume, /provider/i);

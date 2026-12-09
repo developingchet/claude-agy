@@ -255,7 +255,7 @@ export function loadClaudePermissions({
 
   if (skippedReadOnlyAllowCount > 0) {
     warnings.push(
-      `Ignored ${skippedReadOnlyAllowCount} Claude permissions.allow rule(s) because --read-only is active (only deny/ask rules were merged)`,
+      `Read-only mode applies deny/ask rules only; ignored ${skippedReadOnlyAllowCount} Claude permissions.allow rule(s) by design`,
     );
   }
 
@@ -320,8 +320,10 @@ function unenforcedWarnings(patternCount, refused, expansion) {
     const targets = expansion.rules.reduce((n, r) => n + r.targets.length, 0);
     const capped = expansion.capped ? ` (scan stopped after ${expansion.entriesScanned} entries)` : '';
     out.push(
-      `${patternCount} deny/ask file pattern rule(s) apply in AGY only to the ${targets} existing file(s) they matched${capped}; `
-      + 'files created during the run are not covered. Use --enforce client to apply them as written (provenance.claude_permissions_synced.unenforced)',
+      `${patternCount} deny/ask file pattern rule(s) covered ${targets} file(s)${capped}; `
+      + 'AGY cannot match patterns, so new files are not covered. '
+      + 'Use --enforce client to apply them as written, or review new files after the run '
+      + '(provenance.claude_permissions_synced.unenforced)',
     );
   }
   if (refused.length > 0 && refused.length <= LISTED_REFUSALS) {

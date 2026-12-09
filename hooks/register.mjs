@@ -1,6 +1,7 @@
 import {
   budgetLine,
   cleanText,
+  formatDeniedActions,
   formatDuration,
   formatStatsReport,
   isConversationId,
@@ -429,8 +430,9 @@ function formatEnvelopeAnswer(envelope, rawStdout, rawStderr, procExitCode = nul
     parts.push(`Available models: ${envelope.available_models.join(', ')}`);
   }
 
-  if (Array.isArray(envelope.denied_actions) && envelope.denied_actions.length > 0) {
-    parts.push(`Denied actions: ${envelope.denied_actions.join(', ')}`);
+  const deniedActions = formatDeniedActions(envelope.denied_actions);
+  if (deniedActions.length > 0) {
+    parts.push(`Denied actions: ${deniedActions.join(', ')}`);
   }
 
   const cf = envelope.changed_files;
@@ -875,7 +877,7 @@ async function registerAgyCapabilities($) {
     await $.agent.register({
       name: 'reviewer',
       description: 'Use for an AGY, Antigravity or Gemini second opinion, code review, diff audit or codebase question. For "have Gemini Neon review our work as a subagent", select this read-only reviewer and put "AGY model: neon" on the first line of the task. ' + MODEL_HINT,
-      prompt: 'Execution is delegated directly to Google Antigravity CLI (agy) in read-only mode.',
+      prompt: 'Execution is delegated directly to Google Antigravity CLI (agy) in read-only mode. If a tool action is denied, continue with the information already available and finish the review from the task text and the files you can read; report what you could not inspect instead of discarding the review.',
       model: 'inherit',
       omitClaudeMd: true,
     });

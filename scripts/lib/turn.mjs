@@ -102,6 +102,8 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
     /** @type {NodeJS.Timeout | null} */
     let salvageTimer = null;
     /** @type {NodeJS.Timeout | null} */
+    let deniedExitTimer = null;
+    /** @type {NodeJS.Timeout | null} */
     let cancelPollTimer = null;
     /** @type {NodeJS.Timeout | null} */
     let promptGateTimer = null;
@@ -244,7 +246,7 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
 
     const resetStall = () => {
       if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
-      if (opts.stallTimeout > 0 && !finished && !salvageTimer) {
+      if (opts.stallTimeout > 0 && !finished && !salvageTimer && !deniedExitTimer) {
         stallTimer = setTimeout(() => { st.timedOut = true; st.timeoutKind = 'stall'; void triggerKill(); }, opts.stallTimeout * 1000);
         stallTimer.unref?.();
       }
@@ -316,7 +318,21 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
             }
           }, salvageMs);
           salvageTimer.unref?.();
-        } else if (ev.status !== 'SUCCESS') {
+        } else if (denied && !deniedExitTimer && !finished) {
+          // A denied result is final for classification; do not wait on a
+          // process that may stay alive after reporting it.
+          if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+          if (wallTimer) { clearTimeout(wallTimer); wallTimer = null; }
+          deniedExitTimer = setTimeout(() => {
+            if (!finished) {
+              st.salvaged = true;
+              warnings.push('Ended the run after a permission-denied result left the process running');
+              void triggerKill();
+            }
+          }, salvageMs);
+          deniedExitTimer.unref?.();
+        }
+        if (ev.status !== 'SUCCESS') {
           const evText = [
             typeof ev.error === 'string' ? ev.error : '',
             typeof ev.message === 'string' ? ev.message : '',
@@ -353,9 +369,9 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
     const finalize = () => {
       if (finished) return;
       finished = true;
-      for (const t of [stallTimer, wallTimer, drainTimer, salvageTimer, promptGateTimer, initTimer]) if (t) clearTimeout(t);
+      for (const t of [stallTimer, wallTimer, drainTimer, salvageTimer, deniedExitTimer, promptGateTimer, initTimer]) if (t) clearTimeout(t);
       if (cancelPollTimer) { clearInterval(cancelPollTimer); cancelPollTimer = null; }
-      stallTimer = wallTimer = drainTimer = salvageTimer = null;
+      stallTimer = wallTimer = drainTimer = salvageTimer = deniedExitTimer = null;
       promptGateTimer = initTimer = null;
       process.off('SIGINT', onSignal);
       process.off('SIGTERM', onSignal);

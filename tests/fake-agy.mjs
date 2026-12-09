@@ -1145,6 +1145,21 @@ async function runScenario() {
     return;
   }
 
+  if (scenario === 'post_result_hang_denied') {
+    writeJsonLine({ event: 'init', conversation_id: 'conv-denied-hang-1', model });
+    writeJsonLine({ event: 'step_update', step: 1 });
+    writeJsonLine({
+      event: 'result',
+      status: 'SUCCESS',
+      conversation_id: 'conv-denied-hang-1',
+      model,
+      response: 'Partial explanation before the command was denied.',
+      denied_actions: ['run_command'],
+    });
+    setTimeout(() => process.exit(0), 60000);
+    return;
+  }
+
   if (scenario === 'posix_host_sandbox_denied') {
     process.stderr.write(`${env.FAKE_AGY_POSIX_SANDBOX_ERR ?? 'Error: open /home/user/.gemini/antigravity-cli/state.db: permission denied'}\n`);
     process.exit(1);
