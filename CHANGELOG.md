@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.2
+
+### Fixed
+
+- Denied actions are rendered from the string or object form AGY reports, so the envelope and the Details view name the tool instead of `[object Object]`.
+- A read-only reviewer continues from the context it already has when a tool is denied and reports what it could not inspect, instead of discarding the review.
+- A result that reports a denied action starts a bounded exit timer, so a process that stays alive after the result no longer waits for the stall or wall timeout.
+- The read-only denial guidance suggests narrowing the request, retrying without tools, or adding `--allow-url` for a URL fetch, and says not to drop `--read-only` for the same action.
+- The read-only allow-rule warning states that applying deny and ask rules only is the intended behavior, and the file-pattern warning names the residual risk, `--enforce client`, and reviewing new files after the run.
+
 ## 0.1.1
 
 ### Changed
