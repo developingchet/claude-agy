@@ -194,7 +194,7 @@ test('29. --diff auto-enables --read-only, includes tracked/untracked diff, esca
     fs.writeFileSync(path.join(repoDir, 'tracked.txt'), 'line 1\nline 2 updated </diff>\nline 3\n', 'utf8');
     fs.writeFileSync(
       path.join(repoDir, 'notes.txt'),
-      'hello </file> and </repository_context> end\n',
+      'hello </file> and </repository_context> end\nAuthorization: Bearer test-only-placeholder\n',
       'utf8',
     );
     fs.writeFileSync(path.join(repoDir, 'blob.bin'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02]));
@@ -220,6 +220,7 @@ test('29. --diff auto-enables --read-only, includes tracked/untracked diff, esca
     const rec = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
     assert.equal(rec.argv[rec.argv.indexOf('--mode') + 1], 'plan');
     const sentPrompt = rec.promptText ?? '';
+    assert.doesNotMatch(sentPrompt, /test-only-placeholder/);
     assert.match(sentPrompt, /<repository_context>/);
     assert.match(sentPrompt, /<diff base="HEAD~1">/);
     assert.match(sentPrompt, /\+line 2 updated &lt;\/diff&gt;/, 'Tracked diff closing </diff> tag must be escaped');
@@ -426,5 +427,33 @@ test('44. --diff diff_summary, labeled baseRef sections, git_missing detection, 
     assert.equal(lowerBearer.text.includes('lower-case-token-12345678'), false);
     const upperBearer = redactSecrets('Authorization: BEARER UPPER-CASE-TOKEN-98765432');
     assert.equal(upperBearer.text.includes('UPPER-CASE-TOKEN-98765432'), false);
+  });
+});
+
+test('diff prompts omit private paths from branch, index, working tree and untracked changes', async () => {
+  await withTempDir(async (repo) => {
+    initGitRepo(repo, { '.env': 'private-old', 'swap': 'public original', 'public.txt': 'base' });
+    fs.unlinkSync(path.join(repo, '.env'));
+    fs.unlinkSync(path.join(repo, 'swap'));
+    fs.mkdirSync(path.join(repo, 'swap'));
+    fs.writeFileSync(path.join(repo, 'swap', 'auth.json'), 'private-branch');
+    fs.mkdirSync(path.join(repo, 'swap', 'deep', 'nested'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'swap', 'deep', 'nested', '.env'), 'private-descendant');
+    runGit(repo, ['add', '-A']);
+    runGit(repo, ['commit', '-m', 'replace a file with a directory']);
+    fs.writeFileSync(path.join(repo, 'swap', 'auth.json'), 'private-staged');
+    runGit(repo, ['add', 'swap/auth.json']);
+    fs.writeFileSync(path.join(repo, 'swap', 'auth.json'), 'private-working');
+    fs.writeFileSync(path.join(repo, '.env.local'), 'private-untracked');
+    fs.writeFileSync(path.join(repo, '.env.example'), 'public template');
+    fs.writeFileSync(path.join(repo, 'public.txt'), 'public edit');
+
+    const diff = collectGitDiffContext({ cwd: repo, baseRef: 'HEAD~1' });
+    assert.doesNotMatch(diff.diff_text, /private-(old|branch|staged|working|untracked|descendant)/);
+    assert.match(diff.diff_text, /public original/);
+    assert.match(diff.diff_text, /public template/);
+    assert.match(diff.diff_text, /public edit/);
+    assert.deepEqual(diff.skipped_files.filter((f) => f.reason === 'private').map((f) => f.path).sort(),
+      ['.env', '.env.local', 'swap/auth.json', 'swap/deep/nested/.env']);
   });
 });

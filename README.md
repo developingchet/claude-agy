@@ -14,41 +14,14 @@ A read-only AGY reviewer finds the pricing bug, returns a regression test, and a
 
 ## Quick Start
 
-1. Install Node.js 22 or later and the official Antigravity CLI. Open a terminal, run `agy --version`, then sign in with `agy login`. [Google’s CLI installation guide](https://antigravity.google/docs/cli/tutorial/)
-2. Install from the GitHub marketplace with `/plugin install agy --marketplace developingchet/claude-agy` in Claude Code. To install from a local checkout, run `claude plugin install agy --marketplace "$PWD"` from its root in Bash, or `claude plugin install agy --marketplace $PWD.Path` in PowerShell.
-3. Open a new session in the project you want reviewed. **All plugin settings are optional.** You can leave them unset for your first review.
-4. Run `/agy-doctor` for a zero-quota environment check. If the Mod commands are unavailable, type `/agy:delegate Run AGY doctor and explain the result.` This uses the installed skill and needs no checkout. Exit 17 indicates that Auto mode is unavailable; a read-only review may still work.
-5. Ask for a review the way the recording does:
+1. Install Node.js 22 or later and the official Antigravity CLI. In a terminal, run `agy --version` and sign in with `agy login`. [CLI installation guide](https://antigravity.google/docs/cli/tutorial/)
+2. In Claude Code, run `/plugin install agy --marketplace developingchet/claude-agy`. Open a new session in a project with changes to review. The default settings work for a first review.
+3. Run `/agy-doctor` to check the installation. This check uses no AGY quota.
+4. Ask **“Have AGY review my current changes as a read-only subagent. Give me the most important bug with its file and line.”** The review uses your AGY quota.
 
-   ```text
-   Have AGY review the current changes as a read-only subagent and report the most important bug with its file and line.
-   ```
+A reviewer reply might say “`src/pricing.js:42` applies the coupon twice when the cart has two eligible items.” You can ask the same reviewer a follow-up.
 
-   Claude selects `agy:reviewer`, lists it beside the main agent, and returns its finding. Asking that same reviewer a follow-up resumes its AGY conversation. If native agents are unavailable on your host, use the skill instead: `/agy:delegate --read-only Review the current changes and report the most important bug with its file and line.`
-
-Use `claude plugin configure agy@claude-agy` when you want to set a default model or change another option. [Plugin configuration](#plugin-configuration-userconfig)
-
-To try a checkout for one session, pass its path to Claude Code.
-
-```bash
-git clone https://github.com/developingchet/claude-agy
-claude --plugin-dir ./claude-agy
-node ./claude-agy/scripts/agy.mjs doctor
-```
-
-**PowerShell (Windows):**
-
-```powershell
-git clone https://github.com/developingchet/claude-agy
-claude --plugin-dir .\claude-agy
-node .\claude-agy\scripts\agy.mjs doctor
-```
-
-**Naming convention (`/agy:<skill>` vs `/agy-<command>`):**
-- **Plugin skills** use the colon namespace: `/agy:delegate` and `/agy:migrate`.
-- **Mod instant commands** (`hooks/register.mjs`) register as hyphenated top-level commands: `/agy-status`, `/agy-pane`, `/agy-stats`, `/agy-doctor`, `/agy-models`, `/agy-quota`, `/agy-runs`, `/agy-agents`, and `/agy-conversations`.
-
-**Observable `doctor` success criterion:** Exits `0` with a single JSON object containing `"ok": true`, `"status": "SUCCESS"`, `"auto_support": { "supported": true }`, `"help_flags": { "ok": true, "missing": [] }`, `"config_check": { "ok": true }`, and `"models_check": { "ok": true }`, alongside `plugin_version`, `node_version`, `wsl_version`, and `git_check`. `auto_support.supported` covers the OS, CLI version, and WSL checks only; account-level Auto is confirmed by `config_check.auto_available: true`. When `/config` reports Auto unavailable, `doctor` exits `17` (`AUTO_UNAVAILABLE`) instead of reporting success; when it cannot confirm availability, `auto_available` is `null` and `doctor` warns rather than claiming entitlement. `capabilities` records what the installed build exposes, from `agy --help` and `agy acp --help` only: every flag listed, the safety-relevant ones, and anything read-only, write, ACP or client-enforcement runs would lack (a missing `acp --sandbox` also adds a warning). `containment` says whether `--contain bwrap` could start on this host: `bwrap.available` with the resolved binary and version on Linux and WSL2 (found and test-started exactly as a contained run checks it), otherwise `false` with the reason; Windows and macOS are always unavailable, and `docker.available` is always `false`. A configured `containment: "bwrap"` that cannot start adds a warning.
+If the Mod commands are unavailable, use `/agy:delegate Run AGY doctor and explain the result.` For the review, use `/agy:delegate --read-only Review my current changes.` [Troubleshooting](#exit-codes--troubleshooting)
 
 ### Delegate from Claude Code
 
@@ -96,6 +69,8 @@ Lines are cut to the pane's width and buttons stack below 60 columns; the deskto
 Native reviewers deliver findings and AGY errors to the parent through `SubagentHandback`. If your host reports a missing handback, inspect `/agy-runs` before retrying. A completed subprocess may already have spent quota. Use the skill `/agy:delegate --read-only …` when starting a review on a host without native agents.
 
 ## Prerequisites
+
+For a local checkout, run `claude plugin install agy --marketplace "$PWD"` from its root in Bash or `claude plugin install agy --marketplace $PWD.Path` in PowerShell. To try it for one session, run `claude --plugin-dir .` from the checkout.
 
 - **Node.js `>=22`** (standard library ESM only; zero npm dependencies)
 - **Official Antigravity CLI (`agy`)**, authenticated interactively via `agy login`:
@@ -237,7 +212,7 @@ Four subcommands build on `run`. Each one starts `node scripts/agy.mjs run` as a
   ```bash
   node ./scripts/agy.mjs review --diff main --reviewers gemini-4-neon-high,gemini-4-carbon-high --focus "error handling"
   ```
-  Reviewers are AGY model names, at most six. Each reviewer runs `run --read-only` with a JSON schema for `{findings:[{file,line,severity,summary}]}`. Findings on the same file within three lines from different reviewers are reported as `agreements`, the rest as `single_reviewer`, and agreements with different severities also as `severity_conflicts`. An unchanged tree returns `NO_CHANGES` without starting a run.
+  Reviewers are AGY model names, at most six. Each reviewer runs `run --read-only` with a JSON schema for `{findings:[{file,line,severity,summary}]}`. Findings on the same file within three lines from different reviewers are reported as `agreements`, the rest as `single_reviewer`, and agreements with different severities also as `severity_conflicts`. Read-only reviewers use `stream-json`, including when the default is ACP. Review output lists omitted paths in `skipped_files`. A clean comparison returns `NO_CHANGES` (exit 0). If every change was skipped, `NO_REVIEWABLE_CHANGES` (exit 2) explains why no reviewer ran. Diff prompts exclude private paths on both sides of the comparison.
 - **`route`**: picks a model for a task.
   ```bash
   node ./scripts/agy.mjs route --task "Fix the failing parser tests" --json
@@ -271,6 +246,8 @@ Project settings cannot widen what a run may do: a repository's `.claude/setting
 Configured client enforcement and permission sync are floors, like containment and budgets: `--enforce agy` cannot lower `enforcement: "client"` (except on a read-only run, which never uses client enforcement), and `--sync-claude-permissions` cannot lower `sync_claude_permissions` (`off` < `all` < `deny-ask`, since `all` adds allow rules). Both are usage errors that name the configured value, and the same holds for flags passed through `task`, `fanout` or `review` after `--`. `--sync-claude-permissions off` is accepted under client enforcement, which applies the rules itself. `CLAUDE_PLUGIN_OPTION_ENFORCEMENT` and `CLAUDE_PLUGIN_OPTION_SYNC_CLAUDE_PERMISSIONS` may raise but not lower a value from user settings.
 
 ## Exit Codes & Troubleshooting
+
+**Observable `doctor` success criterion:** Exits `0` with a single JSON object containing `"ok": true`, `"status": "SUCCESS"`, `"auto_support": { "supported": true }`, `"help_flags": { "ok": true, "missing": [] }`, `"config_check": { "ok": true }`, and `"models_check": { "ok": true }`, alongside `plugin_version`, `node_version`, `wsl_version`, and `git_check`. `auto_support.supported` covers the OS, CLI version, and WSL checks only; account-level Auto is confirmed by `config_check.auto_available: true`. When `/config` reports Auto unavailable, `doctor` exits `17` (`AUTO_UNAVAILABLE`) instead of reporting success; when it cannot confirm availability, `auto_available` is `null` and `doctor` warns rather than claiming entitlement. `capabilities` records what the installed build exposes, from `agy --help` and `agy acp --help` only: every flag listed, the safety-relevant ones, and anything read-only, write, ACP or client-enforcement runs would lack (a missing `acp --sandbox` also adds a warning). `containment` says whether `--contain bwrap` could start on this host: `bwrap.available` with the resolved binary and version on Linux and WSL2 (found and test-started exactly as a contained run checks it), otherwise `false` with the reason; Windows and macOS are always unavailable, and `docker.available` is always `false`. A configured `containment: "bwrap"` that cannot start adds a warning.
 
 | Exit | Status | Cause & Resolution |
 | --- | --- | --- |

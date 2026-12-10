@@ -165,3 +165,42 @@ test('fanout refuses a cache directory inside the repository, also when a link l
     }
   });
 });
+
+test('fanout includes the assigned branch tip when a worker commits its changes', async () => {
+  await withFanoutRepo(async ({ dir, repo, cache }) => {
+    const tasks = writeTasks(dir, [{ id: 'one', prompt: 'Update and commit a.txt' }]);
+    const res = await runWrapperAsync(['fanout', '--cwd', repo, '--tasks', tasks, '--merge-plan'], {
+      env: { CLAUDE_AGY_CACHE_DIR: cache, FAKE_AGY_MUTATE_JSON: JSON.stringify([
+        { op: 'append', path: 'a.txt', content: 'done\n' }, { op: 'git', args: ['commit', '-am', 'worker commit'] },
+      ]) }, timeoutMs: 90000,
+    });
+    assert.equal(res.code, 0, res.stdout);
+    const [task] = res.json.tasks;
+    assert.equal(task.commit, runGit(repo, ['rev-parse', task.branch]).trim());
+    assert.equal(runGit(repo, ['log', '-1', '--format=%s', task.commit]).trim(), 'worker commit');
+    assert.deepEqual(res.json.merge_plan.order, ['one']);
+    assert.equal(res.json.review_request.branches[0].branch, task.branch);
+  });
+});
+
+test('fanout reports a failed commit and retains the edited worktree for recovery', async () => {
+  await withFanoutRepo(async ({ dir, repo, cache }) => {
+    runGit(repo, ['config', 'user.name', '']);
+    const tasks = writeTasks(dir, [{ id: 'one', prompt: 'Update a.txt' }]);
+    const res = await runWrapperAsync(['fanout', '--cwd', repo, '--tasks', tasks, '--merge-plan'], {
+      env: { CLAUDE_AGY_CACHE_DIR: cache, GIT_AUTHOR_NAME: '', GIT_COMMITTER_NAME: '',
+        FAKE_AGY_MUTATE_JSON: JSON.stringify([{ op: 'write', path: 'a.txt', content: 'recover me' }]) },
+      timeoutMs: 90000,
+    });
+    assert.equal(res.code, 2, res.stdout);
+    assert.equal(res.json.status, 'FAILED');
+    const [task] = res.json.tasks;
+    assert.equal(task.ok, false);
+    assert.equal(task.status, 'COMMIT_FAILED');
+    assert.equal(task.exit_code, 2);
+    assert.match(task.commit_error, /commit-tree/);
+    assert.ok(task.error.includes(task.worktree));
+    assert.equal(fs.readFileSync(path.join(task.worktree, 'a.txt'), 'utf8'), 'recover me');
+    assert.deepEqual(res.json.merge_plan.excluded, ['one']);
+  });
+});

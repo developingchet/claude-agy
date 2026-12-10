@@ -1,6 +1,6 @@
 {
   "name": "claude-agy",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "description": "Fail-closed Claude Code plugin for delegation to the Antigravity CLI and dry-run-first config migration",
   "type": "module",

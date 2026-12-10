@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
+import { renderMigrationOutput, shellQuote } from '../scripts/lib/migrate/output.mjs';
 import { parseCliArgs } from '../scripts/migrate.mjs';
 import {
   buildSyntheticFixture,
@@ -320,4 +321,18 @@ test('migrate --help lists every output and help option the parser accepts', () 
     assert.match(res.stdout, new RegExp(`^  ${flag}(?![\\w-])|, ${flag}(?![\\w-])`, 'm'), `--help lists ${flag}`);
   }
   assert.equal(parseCliArgs(['--human']).human, true);
+});
+
+test('partial migration terminal output identifies completed work, backup and scoped status command', () => {
+  const options = { human: true, home: 'fixture home', geminiConfig: 'fixture config' };
+  for (const backupField of ['backup_dir', 'backup_of_restore']) {
+    const output = renderMigrationOutput({
+      ok: false, error: 'Stopped partway', apply_state: 'partial',
+      applied_changes: [{ type: 'write', target: 'skill.md' }], [backupField]: 'backup-1',
+    }, options);
+    assert.match(output, /Stopped partway/);
+    assert.match(output, /write: skill\.md/);
+    assert.match(output, /Backup: backup-1/);
+    assert.ok(output.includes('--status --home ' + shellQuote(options.home) + ' --gemini-config ' + shellQuote(options.geminiConfig)));
+  }
 });

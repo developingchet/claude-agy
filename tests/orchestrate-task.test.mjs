@@ -249,12 +249,15 @@ test('task stops without checks when the run itself fails', async () => {
 
 test('task --dry-run prints the plan and keeps the bundle', async () => {
   await withTaskRepo(async ({ repo, record }) => {
+    fs.writeFileSync(path.join(repo, 'unrelated.txt'), 'untracked draft');
+    const objectsBefore = runGit(repo, ['count-objects', '-v']);
     const res = await runWrapperAsync([
       'task', '--prompt', 'Plan only', '--cwd', repo, '--context-mcp', '--model', 'gemini-4-hydrogen-low', '--verify', 'git status',
       '--dry-run', '--compact', '--', '--timeout', '5m',
     ], { env: { FAKE_AGY_RECORD_FILE: record }, timeoutMs: 60000 });
     assert.equal(res.code, 0, res.stdout + res.stderr);
     assert.equal(res.json.status, 'DRY_RUN');
+    assert.equal(runGit(repo, ['count-objects', '-v']), objectsBefore);
     assert.equal(res.json.context_mcp, true);
     const args = res.json.run_args;
     assert.equal(args[args.indexOf('--transport') + 1], 'acp');

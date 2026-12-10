@@ -51,13 +51,19 @@ export function scopeFlagArgs(options) {
   return parts;
 }
 
+function locationArgs(options) {
+  const parts = [];
+  if (options.home) parts.push('--home', shellQuote(options.home));
+  if (options.geminiConfig) parts.push('--gemini-config', shellQuote(options.geminiConfig));
+  if (options.geminiSettings) parts.push('--gemini-settings', shellQuote(options.geminiSettings));
+  return parts;
+}
+
 export function buildNextCommand(options, planId, forUninstall = false) {
   const parts = ['node', shellQuote(MIGRATE_SCRIPT_PATH)];
   if (forUninstall) parts.push('--uninstall');
   if (!forUninstall) parts.push(...scopeFlagArgs(options));
-  if (options.home) parts.push('--home', shellQuote(options.home));
-  if (options.geminiConfig) parts.push('--gemini-config', shellQuote(options.geminiConfig));
-  if (options.geminiSettings) parts.push('--gemini-settings', shellQuote(options.geminiSettings));
+  parts.push(...locationArgs(options));
   if (!forUninstall && Array.isArray(options.excludes)) {
     for (const e of options.excludes) parts.push('--exclude', shellQuote(e));
   }
@@ -69,9 +75,7 @@ export function buildNextCommand(options, planId, forUninstall = false) {
 
 export function buildRestoreCommand(options, planId) {
   const parts = ['node', shellQuote(MIGRATE_SCRIPT_PATH), '--restore', shellQuote(options.restore)];
-  if (options.home) parts.push('--home', shellQuote(options.home));
-  if (options.geminiConfig) parts.push('--gemini-config', shellQuote(options.geminiConfig));
-  if (options.geminiSettings) parts.push('--gemini-settings', shellQuote(options.geminiSettings));
+  parts.push(...locationArgs(options));
   if (planId) parts.push('--apply', '--plan-id', planId);
   return parts.join(' ');
 }
@@ -80,10 +84,18 @@ function shouldUseHumanOutput(options) {
   return !options.json && (options.human || Boolean(process.stdout.isTTY));
 }
 
-function formatHumanEnvelope(envelope) {
+function formatHumanEnvelope(envelope, options) {
   const lines = [];
   if (envelope.ok === false) {
     lines.push(`Error: ${envelope.error || 'migration failed'}`);
+    if (envelope.apply_state === 'partial') {
+      const applied = envelope.applied_changes || [];
+      lines.push('Changes completed before the failure (' + applied.length + '):');
+      for (const change of applied) lines.push('- ' + change.type + ': ' + change.target);
+      const backup = envelope.backup_of_restore || envelope.backup_dir;
+      if (backup) lines.push('Backup: ' + backup);
+      lines.push('Check status: ' + ['node', shellQuote(MIGRATE_SCRIPT_PATH), '--status', ...locationArgs(options)].join(' '));
+    }
     if (envelope.next_command) lines.push(`Next: ${envelope.next_command}`);
     return `${lines.join('\n')}\n`;
   }
@@ -127,7 +139,7 @@ function formatHumanEnvelope(envelope) {
 
 export function renderMigrationOutput(envelope, options) {
   return shouldUseHumanOutput(options)
-    ? formatHumanEnvelope(envelope)
+    ? formatHumanEnvelope(envelope, options)
     : `${JSON.stringify(envelope, null, 2)}\n`;
 }
 

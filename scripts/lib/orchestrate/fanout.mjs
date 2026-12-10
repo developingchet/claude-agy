@@ -160,20 +160,28 @@ async function mapPool(items, limit, fn) {
  * git reaches the worktree through the git directory recorded in it.
  * @param {RepoGuard} repo guard captured right after the worktree was added
  * @param {string} id
- * @returns {string|null} commit made, or null when nothing changed
+ * @param {string} branch assigned branch name
+ * @param {string} base starting commit
+ * @returns {string|null} resulting tip, or null when the branch did not advance
  */
-function commitWorktree(repo, id) {
+function commitWorktree(repo, id, branch, base) {
   const dir = repo.root;
+  assertRepoUnchanged(repo);
+  const ref = 'refs/heads/' + branch;
+  const current = git(dir, ['symbolic-ref', '--quiet', 'HEAD'], { repo });
+  if (current.status !== 0 || current.stdout.trim() !== ref) {
+    throw new Error('The worktree is no longer on its assigned branch ' + branch);
+  }
   const head = gitOk(dir, ['rev-parse', 'HEAD'], { repo }).trim();
   const headTree = gitOk(dir, ['rev-parse', 'HEAD^{tree}'], { repo }).trim();
   const tree = workTreeTree(dir, head, { repo });
-  if (tree === headTree) return null;
+  if (tree === headTree) return head === base ? null : head;
   const email = git(dir, ['config', '--get', 'user.email'], { repo });
   const identity = email.status === 0 && email.stdout.trim()
     ? []
     : ['-c', 'user.name=claude-agy', '-c', 'user.email=claude-agy@localhost'];
   const commit = gitOk(dir, [...identity, 'commit-tree', tree, '-p', head, '-m', `agy fanout: ${id}`], { repo }).trim();
-  gitOk(dir, ['update-ref', '-m', `agy fanout: ${id}`, 'HEAD', commit, head], { repo });
+  gitOk(dir, ['update-ref', '-m', `agy fanout: ${id}`, ref, commit, head], { repo });
   gitOk(dir, ['read-tree', 'HEAD'], { repo });
   return commit;
 }
@@ -252,7 +260,7 @@ export async function runFanout(opts, passthrough, { env = process.env } = {}) {
       ...budget.taskArgs(share),
       ...(passthrough.length ? ['--', ...passthrough] : []),
     ];
-    const res = await runAgySubcommand('task', args, { cwd: taskCwd, env });
+    const res = await runAgySubcommand('task', args, { cwd: taskCwd, env, forwardPermissions: true, taskId: task.id });
     reportUsage(res.json);
     const t = res.json && typeof res.json === 'object' ? res.json : null;
     out.status = t?.status ?? (res.timedOut ? 'TIMEOUT' : 'AGY_FAILED');
@@ -267,21 +275,22 @@ export async function runFanout(opts, passthrough, { env = process.env } = {}) {
     if (t?.budget) out.budget = t.budget;
     if (t?.error) out.error = t.error;
     else if (!t) out.error = res.spawnError || `task printed no JSON envelope${res.stderr ? `: ${res.stderr.trim().slice(-500)}` : ''}`;
-    let committed = false;
     try {
-      out.commit = commitWorktree(wtGuard, task.id);
+      out.commit = commitWorktree(wtGuard, task.id, branch, base);
       out.changed_files = changedBetween(state.root, base, branch, { repo: mainGuard });
       out.diff_stat = diffStat(state.root, base, branch, { repo: mainGuard });
-      committed = true;
     } catch (err) {
       out.commit_error = err.message;
+      out.error = `Could not finalize ${branch}. Recover the work in ${dir}. ${err.message}`;
+      out.ok = false;
+      out.exit_code = out.exit_code || EXIT.AGY_FAILED;
+      out.status = 'COMMIT_FAILED';
       if (err instanceof GitIntegrityError) {
         out.git_config_changed = err.changed;
-        out.ok = false;
         out.status = 'GIT_CONFIG_CHANGED';
       }
     }
-    if (out.ok && committed && !opts.keep && guardChanges(mainGuard).length === 0) {
+    if (out.ok && !opts.keep && guardChanges(mainGuard).length === 0) {
       const rm = git(state.root, ['worktree', 'remove', '--force', dir], { repo: mainGuard, timeout: 120000 });
       out.worktree = rm.status === 0 ? null : dir;
       if (rm.status !== 0) out.cleanup_error = rm.stderr.trim();
@@ -345,7 +354,7 @@ export async function runFanout(opts, passthrough, { env = process.env } = {}) {
     ...(mergePlan ? { merge_plan: mergePlan } : {}),
     ...(budget.active ? { budget: budget.report() } : {}),
     review_request: {
-      instructions: 'Each task\'s work is committed on its own branch and nothing is merged. Review each branch (git diff <base>..<branch>) and merge the ones you accept.',
+      instructions: 'Review committed branches with git diff <base>..<branch>. A task with a commit_error keeps its worktree for recovery.',
       branches: results.filter((r) => r.commit).map((r) => ({ id: r.id, branch: r.branch, ok: r.ok, diff_stat: r.diff_stat ?? null })),
     },
     warnings,

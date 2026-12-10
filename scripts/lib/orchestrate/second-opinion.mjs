@@ -189,6 +189,7 @@ export async function runReview(opts, passthrough, { env = process.env } = {}) {
   if (opts.diff === null) fail('Missing --diff <base>');
   if (!isSafeRef(opts.diff)) fail(`Invalid --diff base ref: ${opts.diff}`);
   const seen = inspectRunPassthrough(passthrough);
+  if (seen.transport && seen.transport !== 'stream-json') fail('Read-only review requires --transport stream-json');
   if (seen.model) fail('Pass models with --reviewers, not after "--"');
   assertNoRunBudgetConflict(passthrough);
   const budget = createSharedBudget(opts);
@@ -201,8 +202,15 @@ export async function runReview(opts, passthrough, { env = process.env } = {}) {
   const diff = collectGitDiffContext(/** @type {any} */ ({ cwd, baseRef: opts.diff, gitEnv: env, maxTotalBytes: maxChars }));
   if (!diff.is_git_repo) fail('review needs a git repository');
   const red = redactSecrets(diff.diff_text);
+  const skipped = diff.skipped_files;
+  const warnings = skipped.length ? [`Skipped ${skipped.length} file(s). See skipped_files for paths and reasons.`] : [];
   if (!red.text.trim()) {
-    return { ok: true, status: 'NO_CHANGES', exit_code: EXIT.SUCCESS, base: opts.diff, reviewers: [], agreements: [], single_reviewer: [], severity_conflicts: [], warnings: [] };
+    const clean = skipped.length === 0;
+    return {
+      ok: clean, status: clean ? 'NO_CHANGES' : 'NO_REVIEWABLE_CHANGES',
+      exit_code: clean ? EXIT.SUCCESS : EXIT.AGY_FAILED, base: opts.diff,
+      reviewers: [], agreements: [], single_reviewer: [], severity_conflicts: [], skipped_files: skipped, warnings,
+    };
   }
 
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-agy-review-'));
@@ -238,6 +246,7 @@ export async function runReview(opts, passthrough, { env = process.env } = {}) {
         }
         running += 1;
         const res = await runAgySubcommand('run', [
+          ...(!seen.transport ? ['--transport', 'stream-json'] : []),
           '--read-only', '--no-git-diff', '--no-journal',
           '--prompt-file', promptFile,
           '--json-schema', schemaFile,
@@ -270,8 +279,6 @@ export async function runReview(opts, passthrough, { env = process.env } = {}) {
 
   const answered = reviewers.filter((r) => r.ok);
   const aggregate = aggregateFindings(answered.map((r) => ({ reviewer: r.id, findings: r.findings })));
-  /** @type {string[]} */
-  const warnings = [];
   if (diff.truncated) warnings.push(`the diff was cut to ${maxChars} bytes; reviewers saw only part of it`);
   if (answered.length < reviewers.length) warnings.push(`${reviewers.length - answered.length} reviewer(s) returned no usable findings`);
   if (budget.limited) warnings.push('the review budget stopped a reviewer or kept one from starting (see budget)');
@@ -283,6 +290,7 @@ export async function runReview(opts, passthrough, { env = process.env } = {}) {
     base: opts.diff,
     diff_bytes: diff.bytes,
     diff_truncated: diff.truncated,
+    skipped_files: skipped,
     reviewers,
     ...aggregate,
     ...(budget.active ? { budget: budget.report() } : {}),

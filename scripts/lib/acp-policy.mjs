@@ -20,7 +20,7 @@
 // rule allows the command, not running it with full disk and network access.
 
 import { decideCommand, decidePath, decideUrl } from './client-rules.mjs';
-import { newAnswerTokens, newRequestId, waitForAnswer } from './permission-answers.mjs';
+import { answerFile, newAnswerTokens, newRequestId, waitForAnswer } from './permission-answers.mjs';
 import { DEFAULT_ANSWER_TIMEOUT_SECONDS } from './plugin-config.mjs';
 import { normalizeReportedPath, resolveRealPath } from './workspace-guard.mjs';
 
@@ -292,6 +292,7 @@ export function createAcpPolicyBroker({
     emit({
       event: 'permission_request',
       id,
+      answer_file: answerFile(answerDir, id),
       tool: shown(req.tool, 120),
       ...(req.command !== null ? { command: visibleText(req.command) } : {}),
       ...(req.paths.length > 0 ? {

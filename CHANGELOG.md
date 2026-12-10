@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.3
+
+### Fixed
+
+- Diff prompts exclude private files in committed, staged, working-tree and untracked changes. Direct diff prompts also redact recognizable secrets in otherwise reviewable files.
+- Read-only reviewers use the stream transport even when ACP is the configured default. Review output lists skipped files and reports `NO_REVIEWABLE_CHANGES` (exit 2) when every change was skipped. A clean comparison still returns `NO_CHANGES` (exit 0).
+- Fanout includes commits workers made on their assigned branches. If Git cannot finalize a task, fanout reports the failure and preserves the worktree for recovery.
+- Task and fanout forward interactive permission requests and their resolutions. Concurrent fanout workers can share an answer directory, and answer tokens stay out of result JSON.
+- Task dry runs avoid writing Git snapshot objects. Changed-file reporting handles both path fields of a Git rename or copy.
+- Partial migrations in human-readable mode list completed changes, the available backup and a status command for the same configuration.
+
+### Changed
+
+- The Quick Start walks through installation, a zero-quota environment check and a first read-only review in four steps.
+
 ## 0.1.2
 
 ### Fixed

@@ -10,7 +10,7 @@ import { acquireConversationLock, isConversationId, listRuns } from './journal.m
 import { parseModelFamilyAlias, reconcileModelAndEffort, resolveModelAlias } from './models.mjs';
 import { loadClaudePermissions } from './permissions.mjs';
 import { syncLooserThan, tighterBudget } from './plugin-config.mjs';
-import { collectGitDiffContext } from './review.mjs';
+import { collectGitDiffContext, redactSecrets } from './review.mjs';
 import { isTestIsolation } from './util.mjs';
 
 // Fills every run option the command line left unset from the layered plugin
@@ -410,20 +410,20 @@ export function buildDiffPrompt(opts, absCwd, cleanEnv, promptText, preWarnings)
     truncated: Boolean(diffCtx.truncated),
     bytes: diffCtx.bytes,
   };
-  if (!diffCtx.diff_text) {
+  if (!diffCtx.diff_text && !diffCtx.skipped_files.length) {
     preWarnings.push('No git diff changes detected');
   }
   if (diffCtx.truncated) {
     preWarnings.push('Repository diff context was truncated to fit byte budget');
   }
   if (diffCtx.skipped_files.length > 0) {
-    preWarnings.push(`Skipped ${diffCtx.skipped_files.length} untracked file(s) while building --diff context`);
+    preWarnings.push(`Skipped ${diffCtx.skipped_files.length} file(s) while building --diff context`);
   }
   const diffTag = diffCtx.base_ref ? `<diff base="${diffCtx.base_ref}">` : '<diff>';
   const diffBlock = [
     '<repository_context>',
     diffTag,
-    diffCtx.diff_text || '(no changes detected)',
+    redactSecrets(diffCtx.diff_text).text || (diffCtx.skipped_files.length ? '(all changed files were skipped)' : '(no changes detected)'),
     '</diff>',
     '</repository_context>',
   ].join('\n');
