@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import test from 'node:test';
 
 import { EXIT } from '../scripts/agy.mjs';
@@ -78,50 +79,62 @@ test('client enforcement denies a request that needs a person when no answer dir
   });
 });
 
-test('client enforcement routes an unmatched command to the person through the answer file', async () => {
-  await withTempDir(async (dir) => {
-    const ws = path.join(dir, 'ws');
-    const answers = path.join(dir, 'answers');
-    fs.mkdirSync(ws);
-    const env = baseEnv({
-      ...setupRules(dir, {}),
-      FAKE_AGY_SCENARIO: 'acp_client',
-      FAKE_AGY_ACP_STEPS: JSON.stringify([{ type: 'command', command: 'npm run build' }]),
-    });
-    const child = spawn(process.execPath, [
-      AGY_WRAPPER, 'run', '--transport', 'acp', '--enforce', 'client', '--prompt', 'Build it.', '--cwd', ws,
-      '--no-git-diff', '--answer-dir', answers, '--answer-timeout', '20',
-    ], { cwd: REPO_ROOT, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
-    const requests = [];
-    child.stdout.on('data', (c) => { stdout += c; });
-    child.stderr.on('data', (c) => {
-      stderr += c;
-      for (const line of String(c).split('\n')) {
-        const m = /^AGY_PROGRESS: (\{.*\})\s*$/.exec(line.trim());
-        if (!m) continue;
-        const ev = JSON.parse(m[1]);
-        if (ev.event === 'permission_request') {
-          requests.push(ev);
-          fs.writeFileSync(path.join(answers, `${ev.id}.answer`), `${ev.answer_tokens.allow}\n`);
-        }
+for (const command of ['run', 'task', 'fanout']) {
+  test(command + ' delivers live permission questions and keeps answer tokens out of results', async () => {
+    await withTempDir(async (dir) => {
+      const ws = path.join(dir, 'ws');
+      const answers = path.join(dir, 'answers');
+      fs.mkdirSync(ws);
+      const env = baseEnv({
+        ...setupRules(dir, {}),
+        CLAUDE_AGY_CACHE_DIR: path.join(dir, 'cache'),
+        FAKE_AGY_SCENARIO: 'acp_client',
+        FAKE_AGY_ACP_STEPS: JSON.stringify([{ type: 'command', command: 'npm run build' }]),
+      });
+      let args = ['--prompt', 'Build it.', '--cwd', ws];
+      if (command === 'fanout') {
+        initGitRepo(ws, { 'a.txt': 'one' });
+        const tasks = path.join(dir, 'tasks.json');
+        fs.writeFileSync(tasks, JSON.stringify(['one', 'two'].map((id) => ({ id, prompt: 'Build it.' }))));
+        args = ['--cwd', ws, '--tasks', tasks, '--concurrency', '2'];
       }
+      if (command !== 'run') args.push('--');
+      const child = spawn(process.execPath, [
+        AGY_WRAPPER, command, ...args, '--enforce', 'client', '--no-git-diff',
+        '--answer-dir', answers, '--answer-timeout', '20',
+      ], { cwd: REPO_ROOT, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = '';
+      const requests = [];
+      const resolved = [];
+      const closed = new Promise((resolve, reject) => { child.once('close', resolve); child.once('error', reject); });
+      child.stdout.setEncoding('utf8').on('data', (c) => { stdout += c; });
+      for await (const line of createInterface({ input: child.stderr, crlfDelay: Infinity })) {
+        if (!line.startsWith('AGY_PROGRESS: ')) continue;
+        const event = JSON.parse(line.slice('AGY_PROGRESS: '.length));
+        if (event.event === 'permission_request') {
+          requests.push(event);
+          assert.equal(event.answer_file, path.join(answers, event.id + '.answer'));
+          fs.writeFileSync(event.answer_file, event.answer_tokens.allow);
+        }
+        if (event.event === 'permission_resolved') resolved.push(event);
+      }
+      assert.equal(await closed, EXIT.SUCCESS);
+      assert.equal(requests.length, command === 'fanout' ? 2 : 1);
+      assert.equal(resolved.length, requests.length);
+      for (const event of requests) {
+        assert.equal(event.command, 'npm run build');
+        assert.match(event.id, /^perm-[0-9a-f-]{36}$/);
+        assert.match(event.answer_tokens.allow, /^[0-9a-f]{48}$/);
+        assert.match(event.answer_tokens.deny, /^[0-9a-f]{48}$/);
+        assert.notEqual(event.answer_tokens.allow, event.answer_tokens.deny);
+        assert.ok(!stdout.includes(event.answer_tokens.allow) && !stdout.includes(event.answer_tokens.deny));
+        assert.ok(resolved.some((r) => r.id === event.id && r.decision === 'allow' && r.source === 'person'));
+      }
+      if (command === 'fanout') assert.deepEqual(requests.map((e) => e.task_id).sort(), ['one', 'two']);
+      if (command === 'run') assert.equal(JSON.parse(stdout).policy_decisions[0].source, 'person');
     });
-    const code = await new Promise((resolve) => child.on('close', resolve));
-    assert.equal(code, EXIT.SUCCESS, `${stdout}\n${stderr}`);
-    assert.equal(requests.length, 1);
-    assert.equal(requests[0].command, 'npm run build');
-    assert.match(requests[0].id, /^perm-[0-9a-f-]{36}$/);
-    assert.match(requests[0].answer_tokens.allow, /^[0-9a-f]{48}$/);
-    assert.match(requests[0].answer_tokens.deny, /^[0-9a-f]{48}$/);
-    assert.notEqual(requests[0].answer_tokens.allow, requests[0].answer_tokens.deny);
-    const envelope = JSON.parse(stdout);
-    assert.equal(envelope.policy_decisions[0].source, 'person');
-    assert.equal(envelope.policy_decisions[0].decision, 'allow');
-    assert.match(stderr, /"event":"permission_resolved".*"decision":"allow"/);
   });
-});
+}
 
 test('a write refused by a rule stops the run, restores the file and exits 15', async () => {
   await withTempDir(async (dir) => {

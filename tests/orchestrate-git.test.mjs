@@ -329,3 +329,14 @@ test('a directory reached through a linked path is placed in the repository at i
     removeTempDir(dir);
   }
 });
+
+test('diff-files consumes the source field of a staged rename', () => {
+  const repo = makeTempDir();
+  try {
+    initGitRepo(repo, { 'old-name.txt': 'rename me', '-name.txt': 'unrelated' });
+    runGit(repo, ['mv', 'old-name.txt', 'new-name.txt']);
+    assert.deepEqual(touchedFiles(repo), ['new-name.txt']);
+  } finally {
+    removeTempDir(repo);
+  }
+});

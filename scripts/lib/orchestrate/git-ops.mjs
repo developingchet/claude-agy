@@ -36,6 +36,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SUBMODULE_ISOLATION_CONFIG, withSubmodulesIgnored } from '../git-isolation.mjs';
+import { parsePorcelainStatus } from '../git-snapshot.mjs';
 import { filterEnv } from '../host-env.mjs';
 import { redactSecrets } from '../review.mjs';
 import { isInsideRoot, realPathSafe } from '../util.mjs';
@@ -70,7 +71,7 @@ export { SUBMODULE_ISOLATION_CONFIG, withSubmodulesIgnored };
  * @property {string|null} head
  * @property {string|null} branch
  * @property {boolean} clean
- * @property {string[]} dirty porcelain records
+ * @property {ReturnType<typeof parsePorcelainStatus>} dirty porcelain records
  *
  * @typedef {object} Snapshot
  * @property {string} root
@@ -474,7 +475,7 @@ export function repoState(cwd, { repo = null } = {}) {
   const head = git(root, ['rev-parse', '--verify', '--quiet', 'HEAD'], { repo });
   const branch = git(root, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { repo });
   const status = gitOk(root, ['status', '--porcelain=v1', '-z', '-uall'], { repo });
-  const dirty = status.split('\0').filter((r) => r.length >= 4);
+  const dirty = parsePorcelainStatus(status);
   return {
     root,
     head: head.status === 0 ? head.stdout.trim() : null,
@@ -724,10 +725,9 @@ export function touchedFiles(cwd) {
   if (!state) return [];
   /** @type {string[]} */
   const files = [];
-  for (const rec of state.dirty) {
-    const xy = rec.slice(0, 2);
+  for (const { xy, filePath } of state.dirty) {
     if (xy.includes('D')) continue;
-    files.push(rec.slice(3));
+    files.push(filePath);
   }
   const prefix = pathInRepo(state.root, cwd).split(path.sep).join('/');
   return files

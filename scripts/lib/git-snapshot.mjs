@@ -78,6 +78,22 @@ export function runGitSync(cwd, args, env, opts = {}) {
   });
 }
 
+/** Parse NUL-delimited porcelain v1 records. Renames and copies have two paths.
+ * @param {string} status
+ */
+export function parsePorcelainStatus(status) {
+  const tokens = status.split('\0');
+  const entries = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const rec = tokens[i];
+    if (rec.length < 4) continue;
+    const xy = rec.slice(0, 2);
+    const orig = /[RC]/.test(xy) ? tokens[++i] ?? null : null;
+    entries.push({ xy, filePath: rec.slice(3), orig });
+  }
+  return entries;
+}
+
 // `runGit` replaces runGitSync, for a caller that must run git with
 // stronger hardening (a contained run's post-run snapshot).
 /**
@@ -98,21 +114,10 @@ export function snapshotGitWorkspace(cwd, env = process.env, { runGit = runGitSy
     const errMsg = String(st.stderr ?? '').trim() || st.error?.message || `git status exited ${st.status}`;
     return { isGitRepo: true, repoRoot, head, entries: new Map(), error: errMsg };
   }
-  const tokens = String(st.stdout).split('\0');
   const entries = new Map();
   const renameOrigs = [];
-  for (let i = 0; i < tokens.length; i += 1) {
-    const rec = tokens[i];
-    if (!rec || rec.length < 4) continue;
-    const xy = rec.slice(0, 2);
-    const filePath = rec.slice(3);
-    /** @type {string | null} */
-    let orig = null;
-    if ('RC'.includes(xy[0]) || 'RC'.includes(xy[1])) {
-      orig = tokens[i + 1] ?? null;
-      i += 1;
-      if (xy[0] === 'R' && orig) renameOrigs.push(orig);
-    }
+  for (const { xy, filePath, orig } of parsePorcelainStatus(String(st.stdout))) {
+    if (xy[0] === 'R' && orig) renameOrigs.push(orig);
     entries.set(filePath, { xy, fp: fingerprintFile(repoRoot, filePath), orig });
   }
   for (const orig of renameOrigs) {

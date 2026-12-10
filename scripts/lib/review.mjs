@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isPrivateFilePath } from './context/private-paths.mjs';
 import { SUBMODULE_ISOLATION_CONFIG, withSubmodulesIgnored } from './git-isolation.mjs';
 import { isInsideRoot, realPathSafe } from './util.mjs';
 
@@ -216,56 +217,74 @@ export function collectGitDiffContext({
     throw new Error(`${label} failed: ${detail}`);
   };
 
+  const privatePaths = new Set();
+
+  // List names without rename detection before asking Git for any patch.
+  // Both sides of a rename, including a deletion from the base, get checked.
+  function trackedDiff(revisions) {
+    const args = ['diff', '--no-ext-diff', '--no-textconv', '--no-renames'];
+    const label = ['git diff', ...revisions].join(' ');
+    const names = requireDiff(label, runGit(repoRoot, [...args, '--name-only', '-z', ...revisions, '--'], cleanGitEnv));
+    const byDepth = new Map();
+    for (const name of names.split('\0')) {
+      if (!name) continue;
+      if (isPrivateFilePath(path.join(repoRoot, name))) {
+        privatePaths.add(name);
+        continue;
+      }
+      const depth = name.split('/').length;
+      if (!byDepth.has(depth)) byDepth.set(depth, []);
+      byDepth.get(depth).push(name);
+    }
+
+    let patch = '';
+    for (const [depth, paths] of byDepth) {
+      // A literal Git pathspec also selects its descendants. Exclude deeper
+      // paths in this batch so a file/directory transition cannot widen it.
+      const excludeChildren = ':(top,exclude,glob)' + '*/'.repeat(depth) + '**';
+      let batch = [];
+      let argBytes = 0;
+      const flush = () => {
+        patch += requireDiff(label, runGit(repoRoot, [...args, ...revisions, '--', ...batch, excludeChildren], cleanGitEnv));
+        batch = [];
+        argBytes = 0;
+      };
+      for (const name of paths) {
+        const spec = ':(top,literal)' + name;
+        const bytes = Buffer.byteLength(spec) + 3;
+        if (batch.length && argBytes + bytes > 16000) {
+          flush();
+          if (Buffer.byteLength(patch) > maxTotalBytes) return patch;
+        }
+        batch.push(spec);
+        argBytes += bytes;
+      }
+      flush();
+      if (Buffer.byteLength(patch) > maxTotalBytes) break;
+    }
+    return patch;
+  }
+
   if (baseRef) {
-    const labeledSections = [];
-    const branchDiff = runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv', `${baseRef}...HEAD`, '--'], cleanGitEnv);
-    const branchOut = requireDiff(`git diff ${baseRef}...HEAD`, branchDiff);
-    if (branchOut) {
-      labeledSections.push({ header: `# Diff: ${baseRef}...HEAD`, body: branchOut });
-    }
-    const stagedDiff = runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--cached'], cleanGitEnv);
-    const stagedOut = requireDiff('git diff --cached', stagedDiff);
-    if (stagedOut) {
-      labeledSections.push({ header: '# Staged changes', body: stagedOut });
-    }
-    const workDiff = runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv'], cleanGitEnv);
-    const workOut = requireDiff('git diff', workDiff);
-    if (workOut) {
-      labeledSections.push({ header: '# Working tree changes', body: workOut });
-    }
-    if (labeledSections.length > 1) {
-      for (const sec of labeledSections) {
-        diffSections.push(`${sec.header}\n${sec.body}`);
-      }
-    } else if (labeledSections.length === 1) {
-      diffSections.push(labeledSections[0].body);
-    }
+    const sections = [
+      { header: `# Diff: ${baseRef}...HEAD`, body: trackedDiff([`${baseRef}...HEAD`]) },
+      { header: '# Staged changes', body: trackedDiff(['--cached']) },
+      { header: '# Working tree changes', body: trackedDiff([]) },
+    ].filter((section) => section.body);
+    for (const { header, body } of sections) diffSections.push(sections.length > 1 ? `${header}\n${body}` : body);
   } else {
-    const headCheck = runGit(repoRoot, ['rev-parse', '--verify', 'HEAD'], cleanGitEnv, { timeout: 10000 });
-    if (headCheck.status === 0) {
-      const headDiff = runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv', 'HEAD', '--'], cleanGitEnv);
-      const headOut = requireDiff('git diff HEAD', headDiff);
-      if (headOut) {
-        diffSections.push(headOut);
-      }
-    } else {
-      const cachedDiff = runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--cached'], cleanGitEnv);
-      const cachedOut = requireDiff('git diff --cached', cachedDiff);
-      if (cachedOut) {
-        diffSections.push(cachedOut);
-      }
-      const workDiff = runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv'], cleanGitEnv);
-      const workOut = requireDiff('git diff', workDiff);
-      if (workOut) {
-        diffSections.push(workOut);
-      }
+    const head = runGit(repoRoot, ['rev-parse', '--verify', 'HEAD'], cleanGitEnv, { timeout: 10000 });
+    const revisions = head.status === 0 ? [['HEAD']] : [['--cached'], []];
+    for (const args of revisions) {
+      const patch = trackedDiff(args);
+      if (patch) diffSections.push(patch);
     }
   }
 
   let diffText = escapeXmlClosingTags(diffSections.join('\n').trim());
   let truncated = false;
   const includedUntracked = [];
-  const skippedFiles = [];
+  const skippedFiles = [...privatePaths].map((name) => ({ path: name, reason: 'private' }));
 
   if (Buffer.byteLength(diffText, 'utf8') > maxTotalBytes) {
     const marker = `\n...[truncated: diff exceeded ${maxTotalBytes} byte budget]...`;
@@ -274,34 +293,18 @@ export function collectGitDiffContext({
     truncated = true;
   }
 
-  const statusRes = runGit(repoRoot, ['status', '--porcelain=v1', '-z', '-uall'], cleanGitEnv, { encoding: 'buffer' });
-  const untrackedPaths = [];
-  if (statusRes.status !== 0) {
-    const detail = (statusRes.stderr || '').toString('utf8').trim() || statusRes.error?.message || `git exited ${statusRes.status}`;
-    throw new Error(`git status failed: ${detail}`);
-  }
-  if (statusRes.stdout) {
-    const tokens = statusRes.stdout.toString('utf8').split('\0');
-    for (let i = 0; i < tokens.length; i += 1) {
-      const rec = tokens[i];
-      if (!rec || rec.length < 4) continue;
-      const xy = rec.slice(0, 2);
-      if ('RC'.includes(xy[0]) || 'RC'.includes(xy[1])) {
-        i += 1;
-        continue;
-      }
-      if (xy === '??') {
-        untrackedPaths.push(rec.slice(3));
-      }
-    }
-  }
-
+  const untracked = requireDiff('git ls-files', runGit(repoRoot, ['ls-files', '--others', '--exclude-standard', '-z'], cleanGitEnv));
+  const untrackedPaths = untracked.split('\0').filter(Boolean);
   const untrackedBlocks = [];
   let usedBytes = Buffer.byteLength(diffText, 'utf8');
   const truncSummaryReserve = 128;
 
   for (const relPath of untrackedPaths) {
     const abs = path.resolve(repoRoot, relPath);
+    if (isPrivateFilePath(abs)) {
+      skippedFiles.push({ path: relPath, reason: 'private' });
+      continue;
+    }
     let lst;
     try {
       lst = fs.lstatSync(abs);
@@ -367,7 +370,7 @@ export function collectGitDiffContext({
   if (untrackedBlocks.length > 0) parts.push(untrackedBlocks.join('\n'));
   let combined = parts.join('\n\n');
 
-  if (truncated && !combined.includes('...[truncated:')) {
+  if (combined && truncated && !combined.includes('...[truncated:')) {
     const omittedCount = skippedFiles.filter((f) => f.reason === 'total_budget_exceeded').length;
     combined = `${combined}\n...[truncated: reached ${maxTotalBytes} byte budget; omitted ${omittedCount} untracked file(s)]...`.trim();
   }

@@ -5,6 +5,7 @@
 // as a direct `run`.
 
 import { spawn } from 'node:child_process';
+import { writeProgressLine } from '../progress.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { killProcessTree } from '../process-tree.mjs';
@@ -44,10 +45,10 @@ export function parseEnvelope(stdout) {
  * Run one agy.mjs subcommand and parse its JSON envelope.
  * @param {string} subcommand
  * @param {string[]} args
- * @param {{cwd?: string, env?: NodeJS.ProcessEnv, timeoutMs?: number, onStderr?: (chunk: string) => void}} [opts]
+ * @param {{cwd?: string, env?: NodeJS.ProcessEnv, timeoutMs?: number, onStderr?: (chunk: string) => void, forwardPermissions?: boolean, taskId?: string}} [opts]
  * @returns {Promise<ChildResult>}
  */
-export function runAgySubcommand(subcommand, args, { cwd, env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS, onStderr } = {}) {
+export function runAgySubcommand(subcommand, args, { cwd, env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS, onStderr, forwardPermissions = false, taskId } = {}) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [AGY_SCRIPT, subcommand, ...args, '--compact'], {
       cwd: cwd ?? process.cwd(),
@@ -69,11 +70,43 @@ export function runAgySubcommand(subcommand, args, { cwd, env = process.env, tim
     child.stdout.on('data', (chunk) => {
       if (outBytes < MAX_CAPTURE_BYTES) { out.push(chunk); outBytes += chunk.length; }
     });
-    child.stderr.on('data', (chunk) => {
-      const text = chunk.toString('utf8');
+    // Progress lines can be split across pipe reads. Never retain them in
+    // the diagnostic tail: a failed child's envelope can include that tail.
+    let pending = '';
+    let discardLine = false;
+    const consumeLine = (line) => {
+      if (line.startsWith('AGY_PROGRESS:')) {
+        if (forwardPermissions) {
+          let event;
+          try { event = JSON.parse(line.slice('AGY_PROGRESS:'.length)); } catch { return; }
+          if (event?.event === 'permission_request' || event?.event === 'permission_resolved') {
+            writeProgressLine(taskId ? { ...event, task_id: taskId } : event);
+          }
+        }
+        return;
+      }
+      errTail = (errTail + line + '\n').slice(-16384);
+    };
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (text) => {
       onStderr?.(text);
-      errTail = `${errTail}${text}`.slice(-16384);
+      const parts = text.split('\n');
+      for (let i = 0; i < parts.length; i++) {
+        if (!discardLine) {
+          pending += parts[i];
+          if (pending.length > 128 * 1024) {
+            pending = '';
+            discardLine = true;
+          }
+        }
+        if (i < parts.length - 1) {
+          if (!discardLine) consumeLine(pending);
+          pending = '';
+          discardLine = false;
+        }
+      }
     });
+    child.stderr.on('end', () => { if (pending) consumeLine(pending); });
     const finish = (/** @type {number|null} */ code, /** @type {string|null} */ spawnError) => {
       if (settled) return;
       settled = true;

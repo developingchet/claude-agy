@@ -9,7 +9,6 @@ import { createAcpPolicyBroker } from './acp-policy.mjs';
 import { CliError, EXIT } from './cli.mjs';
 import { loadClientRules } from './client-rules.mjs';
 import { validateFilePath } from './host-env.mjs';
-import { ANSWER_FILE_SUFFIX } from './permission-answers.mjs';
 import { writeProgressLine } from './progress.mjs';
 import { createWorkspaceGuard } from './workspace-guard.mjs';
 
@@ -44,14 +43,18 @@ export function prepareClientEnforcement({ opts, cwd, addDirs, homeDir, env, pre
   if (rules.errors.length > 0) {
     throw new CliError(`${rules.errors.join('; ')}. Client enforcement does not run without every Claude settings file's rules; fix or remove the file.`);
   }
-  /** @type {string|null} */
-  let answerDir = null;
-  if (opts.answerDir !== null) {
-    answerDir = openAnswerDir(validateFilePath(opts.answerDir, '--answer-dir'));
-  } else {
+  const channel = opts.answerDir === null ? null : openAnswerDir(validateFilePath(opts.answerDir, '--answer-dir'));
+  const answerDir = channel?.dir ?? null;
+  if (!channel) {
     preWarnings.push('No --answer-dir: requests that need a person are denied under client enforcement');
   }
-  const guard = createWorkspaceGuard({ roots: [cwd, ...addDirs], env });
+  let guard;
+  try {
+    guard = createWorkspaceGuard({ roots: [cwd, ...addDirs], env });
+  } catch (err) {
+    channel?.close();
+    throw err;
+  }
   if (guard.stats.truncated) {
     preWarnings.push(`The pre-run workspace copy is partial (${guard.stats.copied} of ${guard.stats.files} files); a refused write to an uncopied file cannot be reverted`);
   }
@@ -86,7 +89,7 @@ export function prepareClientEnforcement({ opts, cwd, addDirs, homeDir, env, pre
         };
       } finally {
         guard.cleanup();
-        if (answerDir) closeAnswerDir(answerDir);
+        channel?.close();
       }
     },
   };
@@ -98,39 +101,36 @@ export function prepareClientEnforcement({ opts, cwd, addDirs, homeDir, env, pre
  * directory someone else made in a shared temporary folder could otherwise
  * carry answers they wrote.
  * @param {string} dir
- * @returns {string}
  */
 function openAnswerDir(dir) {
-  try {
-    fs.mkdirSync(path.dirname(dir), { recursive: true });
-    fs.mkdirSync(dir, { mode: 0o700 });
-  } catch (err) {
-    if (/** @type {NodeJS.ErrnoException} */ (err)?.code !== 'EEXIST') throw err;
-  }
-  const st = fs.lstatSync(dir);
-  if (!st.isDirectory() || st.isSymbolicLink()) {
-    throw new CliError(`--answer-dir ${dir} is not a plain directory`);
-  }
-  if (process.platform !== 'win32') {
-    const uid = typeof process.getuid === 'function' ? process.getuid() : null;
-    if ((uid !== null && st.uid !== uid) || (st.mode & 0o022) !== 0) {
-      throw new CliError(`--answer-dir ${dir} must be owned by this user and not writable by others`);
+  // Concurrent fanout children may share this directory. Each active run
+  // holds it open with its own marker. waitForAnswer removes its own file.
+  for (let attempt = 1; ; attempt++) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try {
+      const st = fs.lstatSync(dir);
+      if (!st.isDirectory() || st.isSymbolicLink()) {
+        throw new CliError('--answer-dir ' + dir + ' is not a plain directory');
+      }
+      if (process.platform !== 'win32') {
+        const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+        if ((uid !== null && st.uid !== uid) || (st.mode & 0o022) !== 0) {
+          throw new CliError('--answer-dir ' + dir + ' must be owned by this user and not writable by others');
+        }
+      }
+      const marker = fs.mkdtempSync(path.join(dir, '.active-'));
+      return {
+        dir,
+        close() {
+          try { fs.rmdirSync(marker); } catch {}
+          try { fs.rmdirSync(dir); } catch {}
+        },
+      };
+    } catch (err) {
+      // The last active run can remove the directory just before mkdtemp.
+      if (err?.code !== 'ENOENT' || attempt >= 5) throw err;
     }
   }
-  return dir;
-}
-
-/**
- * Remove answers nobody collected, and the directory once it is empty.
- * @param {string} dir
- */
-function closeAnswerDir(dir) {
-  try {
-    for (const name of fs.readdirSync(dir)) {
-      if (name.startsWith('perm-') && name.endsWith(ANSWER_FILE_SUFFIX)) fs.rmSync(path.join(dir, name), { force: true });
-    }
-    fs.rmdirSync(dir);
-  } catch {}
 }
 
 /**

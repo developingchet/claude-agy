@@ -189,7 +189,7 @@ export async function runTask(opts, passthrough, { env = process.env } = {}) {
   /** @type {string[]} */
   const warnings = [];
 
-  const state = repoState(cwd);
+  const state = opts.rollbackOnFail || !opts.dryRun ? repoState(cwd) : null;
   if (opts.rollbackOnFail) {
     if (!state) return fail('--rollback-on-fail needs a git work tree');
     if (!state.head) fail('--rollback-on-fail needs at least one commit');
@@ -211,7 +211,7 @@ export async function runTask(opts, passthrough, { env = process.env } = {}) {
   };
   if (opts.model && seen.model) fail('--model is given both to task and after "--"');
 
-  const snapshot = state ? createSnapshot(cwd) : null;
+  const snapshot = state && !opts.dryRun ? createSnapshot(cwd) : null;
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-agy-task-'));
   const bundle = buildContextBundle({
     cwd,
@@ -294,7 +294,7 @@ export async function runTask(opts, passthrough, { env = process.env } = {}) {
         ...(resumed && conversationId ? ['--resume', conversationId] : []),
         ...baseArgs,
         ...budget.runArgs(share),
-      ], { cwd, env: childEnv });
+      ], { cwd, env: childEnv, forwardPermissions: true });
       budget.settle(share, res.json);
       const run = summarizeRun(res);
       /** @type {Attempt} */

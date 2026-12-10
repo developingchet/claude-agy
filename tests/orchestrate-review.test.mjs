@@ -66,6 +66,7 @@ test('review sends the same diff to every reviewer read-only and reports agreeme
       'review', '--diff', 'HEAD', '--cwd', repo, '--reviewers', 'gemini-4-hydrogen-low,gemini-4-carbon-low', '--focus', 'arithmetic', '--compact',
     ], {
       env: {
+        CLAUDE_PLUGIN_OPTION_DEFAULT_TRANSPORT: 'acp',
         FAKE_AGY_RECORD_FILE: record,
         FAKE_AGY_RECORD_PROMPT: '1',
         FAKE_AGY_STRUCTURED_JSON: JSON.stringify({ findings: [{ file: 'app.js', line: 2, severity: 'high', summary: 'Division by zero' }] }),
@@ -114,8 +115,32 @@ test('review refuses an unsafe base ref and model flags after "--"', async () =>
   await withReviewRepo(async ({ repo }) => {
     const ref = await runWrapperAsync(['review', '--diff', '--output=x', '--cwd', repo, '--compact'], { timeoutMs: 30000 });
     assert.equal(ref.code, 1);
+    const transport = await runWrapperAsync(['review', '--diff', 'HEAD', '--cwd', repo, '--', '--transport=acp']);
+    assert.equal(transport.code, 1);
+    assert.match(transport.json.error, /requires --transport stream-json/);
     const model = await runWrapperAsync(['review', '--diff', 'HEAD', '--cwd', repo, '--compact', '--', '--model', 'x'], { timeoutMs: 30000 });
     assert.equal(model.code, 1);
     assert.match(model.json.error, /--reviewers/);
+  });
+});
+
+test('review reports binary-only changes and lists omissions alongside reviewable edits', async () => {
+  await withReviewRepo(async ({ repo, record }) => {
+    fs.writeFileSync(path.join(repo, 'logo.bin'), Buffer.from([0, 1, 2]));
+    const review = () => runWrapperAsync(['review', '--diff', 'HEAD', '--cwd', repo], {
+      env: { FAKE_AGY_RECORD_FILE: record, FAKE_AGY_STRUCTURED_JSON: '{"findings":[]}' },
+    });
+    const only = await review();
+    assert.equal(only.code, 2);
+    assert.equal(only.json.status, 'NO_REVIEWABLE_CHANGES');
+    assert.deepEqual(only.json.skipped_files, [{ path: 'logo.bin', reason: 'binary' }]);
+    assert.ok(only.json.warnings.length);
+    assert.ok(!fs.existsSync(record));
+
+    fs.appendFileSync(path.join(repo, 'app.js'), '// edit\n');
+    const mixed = await review();
+    assert.equal(mixed.code, 0, mixed.stdout);
+    assert.deepEqual(mixed.json.skipped_files, only.json.skipped_files);
+    assert.equal(mixed.json.reviewers.length, 1);
   });
 });

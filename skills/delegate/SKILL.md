@@ -4,7 +4,7 @@ description: "Routes AGY, Antigravity, and Gemini delegation requests from users
 license: MIT
 compatibility: "Requires Node.js >=22, authenticated agy (>=1.3.5 Linux/macOS/WSL; >=1.4.4 Win11 24H2+), and Claude Code."
 metadata:
-  version: "0.1.2"
+  version: "0.1.3"
   spec: "https://agentskills.io/specification"
 ---
 
@@ -24,7 +24,7 @@ Official docs: [Antigravity](https://antigravity.google/docs), [Claude Code plug
 
 - **Mod (`hooks/register.mjs`):** Zero-token subagents (`agy:general` and `agy:worker` Auto, `agy:reviewer` `--read-only`, `agy:researcher` `--read-only --allow-url`; read-only roles pin `--transport stream-json`) and 9 commands (`/agy-status [cleanup]`, `/agy-pane [off]`, `/agy-stats`, `/agy-doctor [--support]`, `/agy-models [--refresh]`, `/agy-quota`, `/agy-runs`, `/agy-agents`, `/agy-conversations`). The Mod hands the actual AGY response or error back to the parent. If the requested model is exhausted, report it and ask before switching models.
 - **CLI (`scripts/agy.mjs`):** `run`, `task`, `fanout`, `review`, `route`, `models [--refresh]`, `agents`, `conversations <list|compact|clean>`, `quota`, `runs [--cwd <dir>] [--status <S>] [--limit N]`, `stats [--since <window>] [--cwd <dir>] [--failures N]`, `doctor`, `kill-pid`/`kill-pids`; `--help`/`-h`, `--version`/`-v`, `--pretty`, `--compact`.
-- **Orchestration:** Use `task` for a change that tests or a build can check (`--verify "<cmd>"`, repeatable, no shell operators; `--retries N`; `--rollback-on-fail`). Use `fanout --tasks <file>` for independent changes that can run side by side; it leaves one branch per task and never merges, so review each branch and merge yourself. Use `review --diff <base> --reviewers <models>` for a second opinion from several models. Use `route --task "<text>"` to pick a model by task type and quota. `task --context-mcp` attaches a read-only workspace context server; it needs ACP, so it refuses `--budget-tokens`/`--budget-cost`. Pass run flags after `--`. Inspect `review_request` and `git_config_changed` in every envelope, and treat `--verify` as running agent-written code. See [references/cli-and-docs.md](references/cli-and-docs.md#orchestration-subcommands).
+- **Orchestration:** Use `task` for a change that tests or a build can check (`--verify "<cmd>"`, repeatable, no shell operators; `--retries N`; `--rollback-on-fail`). Use `fanout --tasks <file>` for independent changes that can run side by side; it leaves one branch per task and never merges, so review each branch and merge yourself. Use `review --diff <base> --reviewers <models>` for a second opinion from several models. Use `route --task "<text>"` to pick a model by task type and quota. `task --context-mcp` attaches a read-only workspace context server; it needs ACP, so it refuses `--budget-tokens`/`--budget-cost`. Pass run flags after `--`. Check `skipped_files` for review coverage and `worktree` for recovery after a fanout commit failure. Inspect `review_request` and `git_config_changed` in every envelope, and treat `--verify` as running agent-written code. See [references/cli-and-docs.md](references/cli-and-docs.md#orchestration-subcommands).
 
 ## 2. Key `run` Flags
 

@@ -206,10 +206,11 @@ export function buildContextBundle(opts) {
       gitEnv: opts.env ?? process.env,
       maxTotalBytes: BUNDLE_DEFAULTS.maxDiffChars * 2,
     }));
+    for (const file of diff.skipped_files) skipped.push(file);
     if (!diff.is_git_repo) {
       skipped.push({ path: 'DIFF', reason: 'not_a_git_repository' });
     } else if (!diff.diff_text.trim()) {
-      skipped.push({ path: 'DIFF', reason: 'no_changes' });
+      skipped.push({ path: 'DIFF', reason: diff.skipped_files.length ? 'all_files_skipped' : 'no_changes' });
     } else {
       const red = redactSecrets(diff.diff_text);
       redactions.count += red.redactionCount;
