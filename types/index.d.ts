@@ -9,7 +9,7 @@ export interface AgyRunRecord {
   prompt: string;
   cwd: string;
   status: 'starting' | 'running' | 'done' | 'error' | 'aborted' | 'orphaned';
-  phase: 'init' | 'tool' | 'subagent' | 'done' | 'aborted' | 'orphaned' | 'budget_capped';
+  phase: 'init' | 'tool' | 'subagent' | 'done' | 'aborted' | 'orphaned' | 'cancellation_requested' | 'budget_capped';
   model: string | null;
   requestedModel?: string | null;
   transport: string | null;
@@ -54,6 +54,7 @@ export interface AgyRunRecord {
 export type AgyScalars = Record<string, string | number | boolean>;
 
 export interface AgyBudgetSummary {
+  measurement?: string;
   limits: AgyScalars | null;
   used: AgyScalars | null;
   exceeded: string | null;
@@ -94,7 +95,18 @@ export interface AgyRunsState {
 declare module 'claude-code' {
   interface PluginState {
     agy: {
-      runs: AgyRunsState;
+      runs: AgyRunsState | {
+        schema: 2;
+        records: AgyRunsState;
+        archived: {
+          tracked: number;
+          measured: number;
+          tokens: number | null;
+          priced: number;
+          estimated_usd: number | null;
+          unresolved: number;
+        };
+      };
       pane_hidden?: boolean;
       /** The run the pane shows in detail; null or absent shows every run. */
       pane_selected?: string | null;

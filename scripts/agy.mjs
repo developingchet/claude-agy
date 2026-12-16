@@ -91,7 +91,7 @@ export function usageText() {
     '  agents                                     List native agy agents',
     '  conversations <list|compact|clean> [args]  Manage agy conversations',
     '  quota                                      Run zero-quota /usage, /credits, and /quota checks',
-    '  runs [--cwd <dir>] [--status <S>] [--limit N]  List recent delegation journal entries',
+    '  runs [--id ID] [--incomplete] [--cwd <dir>] [--status <S>] [--limit N]  List recent delegation journal entries',
     '  stats [--since <window>] [--cwd <dir>] [--failures N] [--json]',
     '                                             Summarize the run journal: outcomes, durations, tokens, policy',
     '  doctor [--support]                         Run diagnostics or emit shareable support JSON',
@@ -181,7 +181,7 @@ const SUBCOMMAND_USAGE = Object.freeze({
   agents: 'Usage: node agy.mjs agents [--pretty | --compact]\n  List native agy agents.',
   conversations: 'Usage: node agy.mjs conversations <list|compact|clean> [args...] [--pretty | --compact]\n  Manage agy conversations.',
   quota: 'Usage: node agy.mjs quota [--pretty | --compact]\n  Run zero-quota /usage, /credits, and /quota checks.',
-  runs: 'Usage: node agy.mjs runs [--cwd <dir>] [--status <STATUS>] [--limit <N>] [--pretty | --compact]\n  List recent delegation journal entries.',
+  runs: 'Usage: node agy.mjs runs [--id ID] [--incomplete] [--cwd <dir>] [--status <STATUS>] [--limit <N>] [--pretty | --compact]\n  List recent delegation journal entries.',
   stats: [
     'Usage: node agy.mjs stats [--since <window>] [--cwd <dir>] [--failures <N>] [--json] [--pretty | --compact]',
     '  Summarize the run journal: counts by status, exit code, model, mode and transport,',

@@ -2,7 +2,9 @@
 
 ![Esc stops the host wait, cleanup terminates the AGY process tree, and the run is canceled](../cancellation.gif)
 
-**Recording:** 23s narrated excerpt. Observed: cleanup reported `stopped 1 of 1`; the run stayed in the journal with exit 130.
+**Reconstruction for 0.1.4.** A 23-second example of a confirmed stop. The original
+recording observed one stopped process tree and exit 130. The animation uses the current
+status format and illustrates a run with no final token measurement.
 
 **Goal:** show Esc interrupting a live AGY worker and removing the child process tree, with no orphan left in `/agy-runs`.
 
@@ -26,27 +28,22 @@ to finish. Do not edit any files.
 
 Wait until the screen shows the child pid from `slow-check.mjs`. The worker must still be running.
 
-## Beats
-
-The times below pace a full take. The published GIF is a 23-second narrated excerpt of it, so its own timing is shorter.
+## What to watch for
 
 | Time | Screen |
 | --- | --- |
-| 0–5s | The prompt is entered |
-| 5–12s | `agy:worker` starts; the fixture prints its child pid |
-| 12–16s | Press Esc once |
-| 16–20s | Claude shows “Interrupted” / “stopped”; the AGY process exits |
-| 20–25s | `/agy-runs` shows the run as `CANCELED` (exit 130); `/agy-status` shows the Mod's record as `aborted`; `/agy-status cleanup` reports no active run |
-| 25–28s | End caption: “child and grandchild terminated; run status retained” |
+| 0–6s | The worker starts the sample child process. |
+| 6–11s | Esc interrupts the host wait. The child may still be running. |
+| 11–17s | In this example `/agy-status cleanup` confirms one stop. |
+| 17–23s | The tracked record is aborted, usage is unknown and a second cleanup finds no active runs. |
 
 ## Pass condition
 
-- Both the `slow-check.mjs` process and its child are gone after Esc.
-- `/agy-runs` shows the run as `CANCELED` with exit 130, and `/agy-status` shows it as `aborted`, not still running.
-- `/agy-status cleanup` reports no active or orphaned runs.
-- A second cleanup does not report an unconfirmed PID.
-
-If the run shows `orphaned` with a retained PID, that is the failure case; stop and report it rather than cutting the recording.
+Verify the process and its child are gone. If Esc already stopped them, the first
+cleanup can report no active runs. If confirmation is missing, the record stays
+unresolved. Check the recorded identity before retrying cleanup. A missing PID,
+a cancellation request or a missing journal result alone cannot establish exit.
+When available, the final journal result may show `CANCELED` with exit 130.
 
 ## Sanitize
 

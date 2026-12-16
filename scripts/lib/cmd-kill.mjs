@@ -179,10 +179,33 @@ export async function cmdKillPids(rest = []) {
       }
     }
   } else {
+    const pending = new Set(approved);
     await Promise.all(approved.map(async (pid) => {
       await killProcessTree({ pid, exitCode: null, signalCode: null, kill() {} });
-      killed.push(pid);
+      // Sending a signal alone is not proof of exit. Never signal a second time
+      // while polling, and keep a PID with ambiguous permissions unresolved.
+      for (let attempt = 0; attempt < 6; attempt++) {
+        try { process.kill(pid, 0); } catch (err) {
+          if (err?.code === 'ESRCH') { pending.delete(pid); killed.push(pid); return; }
+          break;
+        }
+        if (attempt < 5) await new Promise(resolve => setTimeout(resolve, 20));
+      }
     }));
+    // A parent synchronously waiting for this helper cannot reap a dead child
+    // until we return. A zombie still has a PID but can no longer execute.
+    if (pending.size) {
+      const result = spawnSync('ps', ['-p', [...pending].join(','), '-o', 'pid=,stat='], {
+        shell: false, timeout: 250, encoding: 'utf8', maxBuffer: 512 * 1024,
+      });
+      if (result.status === 0) {
+        for (const row of result.stdout.split(/\r?\n/)) {
+          const match = /^\s*(\d+)\s+Z/.exec(row);
+          if (match && pending.delete(Number(match[1]))) killed.push(Number(match[1]));
+        }
+      }
+      for (const pid of pending) skipped.push({ pid, reason: 'still-running' });
+    }
   }
   emitJson({ ok: true, status: 'KILLED', exit_code: EXIT.SUCCESS, killed, skipped }, pretty);
   return EXIT.SUCCESS;

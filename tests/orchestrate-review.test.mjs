@@ -144,3 +144,25 @@ test('review reports binary-only changes and lists omissions alongside reviewabl
     assert.equal(mixed.json.reviewers.length, 1);
   });
 });
+
+test('line zero is unknown and unrelated nearby findings stay independent', () => {
+  for (const line of [0, 31]) {
+    const findings = (summary, n) => normalizeFindings({ findings: [{ file: 'a.js', line: n, summary }] });
+    const a = findings('Invoice rounding', line);
+    if (!line) assert.equal(a[0].line, null);
+    const result = aggregateFindings([{ reviewer: 'a', findings: a }, { reviewer: 'b', findings: findings('Guest handling', line && line + 1) }]);
+    assert.equal(result.agreements.length, 0);
+  }
+});
+
+test('similar summaries cannot bridge distinct reports or differently cased paths', () => {
+  const row = (reviewer, file, summary) => ({ reviewer, findings: [{ file, summary, line: 1, severity: 'low' }] });
+  const result = aggregateFindings([
+    row('one', 'A.js', 'invoice rounding'),
+    row('two', 'A.js', 'invoice rounding customer address'),
+    row('three', 'A.js', 'customer address'),
+    row('four', 'a.js', 'invoice rounding'),
+  ]);
+  assert.deepEqual(result.agreements.map(g => g.reviewers), [['one', 'two']]);
+  assert.equal(result.single_reviewer.length, 2);
+});

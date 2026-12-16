@@ -13,7 +13,7 @@
  * @property {number} output
  * @property {number} thinking
  * @property {number} cache_read
- * @property {number} tokens   input + output + thinking, or the reported total when only a total is given
+ * @property {number} tokens   input + output + thinking, or a higher total when the breakdown is incomplete
  */
 
 /**
@@ -81,7 +81,7 @@ export function normalizeUsage(raw) {
     output: output ?? 0,
     thinking: thinking ?? 0,
     cache_read: cacheRead ?? 0,
-    tokens: input === null && output === null && thinking === null ? /** @type {number} */ (total) : counted,
+    tokens: Math.max(counted, total ?? 0),
   };
 }
 
@@ -157,17 +157,15 @@ export function createBudgetMeter({ limits, rates = null }) {
   /** @type {Map<string, TokenUsage>} */
   const steps = new Map();
   let total = zeroUsage();
+  let sum = zeroUsage();
+  let observed = false;
   let live = false;
   /** @type {'tokens' | 'cost' | 'min_quota' | null} */
   let exceeded = null;
   /** @type {((snapshot: BudgetSnapshot) => void)[]} */
   const listeners = [];
 
-  const used = () => {
-    let sum = zeroUsage();
-    for (const u of steps.values()) sum = addUsage(sum, u);
-    return maxUsage(sum, total);
-  };
+  const used = () => maxUsage(sum, total);
 
   const check = () => {
     if (exceeded) return exceeded;
@@ -188,7 +186,7 @@ export function createBudgetMeter({ limits, rates = null }) {
         output_tokens: u.output,
         thinking_tokens: u.thinking,
         cache_read_tokens: u.cache_read,
-        cost_usd: rates ? estimateCostUsd(u, rates) : null,
+        cost_usd: rates && u.tokens <= u.input + u.output + u.thinking ? estimateCostUsd(u, rates) : null,
       },
       exceeded,
       live,
@@ -208,6 +206,7 @@ export function createBudgetMeter({ limits, rates = null }) {
    */
   const observe = (apply, final) => {
     if (!apply()) return exceeded;
+    observed = true;
     if (!final) live = true;
     const result = check();
     changed();
@@ -224,6 +223,15 @@ export function createBudgetMeter({ limits, rates = null }) {
       return observe(() => {
         const u = normalizeUsage(raw);
         if (!u) return false;
+        const old = steps.get(String(key));
+        if (old) {
+          sum.input -= old.input;
+          sum.output -= old.output;
+          sum.thinking -= old.thinking;
+          sum.cache_read -= old.cache_read;
+          sum.tokens -= old.tokens;
+        }
+        sum = addUsage(sum, u);
         steps.set(String(key), u);
         return true;
       }, false);
@@ -245,6 +253,7 @@ export function createBudgetMeter({ limits, rates = null }) {
       exceeded = 'min_quota';
       changed();
     },
+    observed: () => observed,
     exceeded: () => exceeded,
     snapshot,
     /** @param {(snapshot: BudgetSnapshot) => void} fn */

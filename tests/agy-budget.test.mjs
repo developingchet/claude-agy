@@ -73,6 +73,7 @@ test('usage reports from stream-json and ACP normalise to input, output and thin
     { input: 300, output: 40, thinking: 10, cache_read: 200, tokens: 350 },
   );
   assert.equal(normalizeUsage({ total_tokens: 99 }).tokens, 99);
+  assert.equal(normalizeUsage({ input_tokens: 0, total_tokens: 99 }).tokens, 99);
   assert.equal(normalizeUsage({ used: 5000, size: 1000000 }), null, 'a context-size update is not spend');
   assert.equal(normalizeUsage(null), null);
   assert.equal(normalizeUsage({ input_tokens: -5 }), null);

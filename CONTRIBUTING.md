@@ -85,3 +85,8 @@ See [AGENTS.md](AGENTS.md) for the condensed repository architecture and invaria
 3. Run `/agy-doctor --support`, request one native read-only review of a known bug, and send a follow-up to that reviewer. Verify the parent receives the answer and the journal shows one AGY run per requested turn. Check that an unavailable model produces its actual error.
 4. Record the verified commit ID. Local preparation needs no tag. CI runs the offline suite on Windows, Linux and macOS with Node 22 and 24; if a version tag is published later, CI also checks it against the manifest.
 5. Verify the advertised GitHub installation from a clean profile, and confirm the private vulnerability reporting form is reachable from a separate account. Check CI for the release commit before announcing it.
+
+## Performance checks
+
+Run `node scripts/benchmark.mjs` to time incremental token updates and signed migration
+checkpoints in a temporary directory. The benchmark verifies the final count and MAC.

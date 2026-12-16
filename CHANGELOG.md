@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.4
+
+- Refresh the AGY 1.5.31 compatibility baseline, first-review demo and cancellation walkthrough.
+
+- Inspect a run by ID, find interrupted work and set personal review defaults.
+- Reduce migration checkpoint serialization and separate run state transitions from engine calls.
+
+- Load the batch cleanup handler directly on session end to reduce startup time on mounted drives.
+- Keep missing usage distinct from zero, propagate incomplete shared budgets and label estimated costs.
+- Preserve late child PIDs, require confirmation before reporting cancellation, and retain partial migration details on final save failures.
+- Match reviews by subject as well as location, and normalize token aliases in run history.
+- Keep cumulative native usage when a follow-up replaces a run or old details leave the pane.
+- Add session usage coverage, content-free status JSON and exact-directory presets in user configuration.
+
 ## 0.1.3
 
 ### Fixed

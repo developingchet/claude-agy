@@ -710,12 +710,14 @@ test('Mod 3. Registers the four AGY roles (model: inherit, omitClaudeMd: true) a
     assert.match(statusOut.text, /agent-lost/);
     assert.match(statusOut.text, /orphaned/);
     assert.match(statusOut.text, /agent-live/);
+    const snapshot = await h.dispatch('command.run', { command: 'agy-status', args: 'json', origin, presentation }, async () => ({ text: 'core' }));
+    assert.deepEqual(JSON.parse(snapshot.text), { tracked: 2, measured: 0, tokens: null, priced: 0, estimated_usd: null, unresolved: 1 });
 
     const cleanupOut = await h.dispatch('command.run', { command: 'agy-status', args: 'cleanup', origin, presentation }, async () => ({ text: 'core' }));
-    assert.match(cleanupOut.text, /stopped 2 of 2 tracked run/);
+    assert.match(cleanupOut.text, /stopped 0 of 2 tracked run/);
     const { value: runsAfterCleanup } = await h.$.state.get({ plugin: 'agy', key: 'runs' });
-    assert.equal(runsAfterCleanup['agent-live'].status, 'aborted');
-    assert.equal(runsAfterCleanup['agent-lost'].status, 'aborted');
+    assert.equal(runsAfterCleanup['agent-live'].status, 'orphaned');
+    assert.equal(runsAfterCleanup['agent-lost'].status, 'orphaned');
 
     const helpOut = await h.dispatch('command.run', { command: 'agy-runs', args: '--help', origin, presentation }, async () => ({ text: 'core' }));
     assert.match(helpOut.text, /Usage: \/agy-runs/);
@@ -1224,7 +1226,7 @@ test('Mod 5. turn.complete with isAborted:true writes cancelFile and invokes the
       assert.equal(fs.existsSync(cancelPath), true, 'Abort handler must write cancelFile via $.fs.write');
       assert.ok(
         h.processRuns.some((r) => r.argv.includes('kill-pids') && r.argv.includes('--trusted') && r.argv.includes(String(victim.pid))),
-        'Abort handler must invoke scripts/agy.mjs kill-pids --trusted <agyPid>',
+        'Abort handler must invoke scripts/cleanup.mjs kill-pids --trusted <agyPid>',
       );
 
       const bothDead = await waitForCondition(() => !isPidAlive(victim.pid) && !isPidAlive(gcPid), 5000);
@@ -1323,6 +1325,7 @@ test('Mod 5b. session.end writes cancel files and terminates all active runs in 
       assert.equal(fs.existsSync(cancelTwo), true);
       const batchCalls = h.processRuns.filter((r) => r.argv.includes('kill-pids'));
       assert.equal(batchCalls.length, 1, 'session.end must use a single batched kill-pids call');
+      assert.equal(path.basename(batchCalls[0].argv[1]), 'cleanup.mjs');
       assert.ok(batchCalls[0].argv.includes(String(first.pid)));
       assert.ok(batchCalls[0].argv.includes(String(second.pid)));
 
@@ -1891,4 +1894,57 @@ test('Mod 12. /agy-stats summarizes the run journal as text or JSON', async () =
 
     assert.match(formatStatsReport({ ok: true, total: 0, journal: { journaled: true } }), /No journal entries in this window\./);
   });
+});
+
+test('cleanup cannot confirm a missing PID, discard a late PID or replace a completed run', async () => {
+  for (const change of [{}, { agyPid: 12345 }, { status: 'done' }, { turnId: 'another' }]) {
+    const cwd = process.cwd();
+    const h = createModHarness({ cwd, tempDir: cwd, withProcess: true });
+    await h.dispatch('session.start', { cwd, surface: 'terminal', isInteractive: true }, async e => ({ cwd: e.cwd }));
+    const key = { plugin: 'agy', key: 'runs' };
+    const a = { agentId: 'sample', role: 'worker', status: 'running', phase: 'init', agyPid: null, cancelFile: 'simulated' };
+    await h.$.state.set(key, { sample: a });
+    h.$.fs.write = async () => {
+      await h.$.state.set(key, { sample: { ...a, ...change } });
+      throw new Error('simulated write error');
+    };
+    const result = await h.dispatch('command.run', { command: 'agy-status', args: 'cleanup', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 100 } }, async () => ({ text: 'core' }));
+    assert.match(result.text, /stopped 0 of 1/);
+    const after = (await h.$.state.get(key)).value.sample;
+    assert.equal(after.agyPid, change.agyPid ?? null);
+    assert.equal(after.status, change.status ?? (change.turnId ? 'running' : 'orphaned'));
+  }
+});
+
+test('retained session totals distinguish unknown, estimated, and measured zero', async () => {
+  const { sessionTotals } = await import('../hooks/run-detail.mjs');
+  const totals = sessionTotals([
+    { detail: { usage: { inputTokens: 10, outputTokens: 5 } } },
+    { detail: { budget: { used: { tokens: 0, cost_usd: 0 } } } },
+    { status: 'orphaned' },
+    { liveBudget: { used: { tokens: 35, cost_usd: 0.012 } } },
+  ]);
+  assert.deepEqual(totals, { tracked: 4, tokens: 50, measured: 3, priced: 2, estimated_usd: 0.012, unresolved: 1 });
+});
+
+test('session totals survive eviction, follow-up turns and discarded state retries', async () => {
+  const { nextRunState, sessionTotals, unpackRunState } = await import('../hooks/run-detail.mjs');
+  const completed = i => ({ agentId: 'a' + i, turnId: 't' + i, status: 'done', updatedAt: i,
+    prompt: 'private-' + i, detail: { budget: { used: { tokens: i, cost_usd: 0.001 } } } });
+  let state = { orphan: { status: 'orphaned' } };
+  for (let i = 1; i <= 61; i++) {
+    const change = runs => ({ ...runs, ['a' + i]: completed(i) });
+    nextRunState(state, change);
+    state = nextRunState(state, change);
+  }
+  const totals = () => {
+    const { records, archived } = unpackRunState(state);
+    assert.equal(Object.keys(records).length, 50);
+    assert.equal(JSON.stringify(archived).includes('private'), false);
+    return sessionTotals(Object.values(records), archived);
+  };
+  assert.deepEqual(totals(), { tracked: 62, measured: 61, priced: 61, tokens: 1891, estimated_usd: 0.061, unresolved: 1 });
+  state = nextRunState(state, runs => ({ ...runs, a61: { ...completed(61), turnId: 'next', status: 'running', detail: null } }));
+  state = nextRunState(state, runs => ({ ...runs, a61: { ...completed(2), agentId: 'a61', turnId: 'next' } }));
+  assert.deepEqual(totals(), { tracked: 63, measured: 62, priced: 62, tokens: 1893, estimated_usd: 0.062, unresolved: 1 });
 });

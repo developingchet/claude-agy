@@ -94,16 +94,24 @@ function createWriteRecorder(operations, manifest) {
       .filter((target) => isRegularFile(target))
       .map((target) => normalizePathForCompare(target)),
   );
-  const isMigratorOwnedFile = (target) => {
-    const norm = normalizePathForCompare(target);
-    return manifest.created_files.some((rec) => rec && rec.path && normalizePathForCompare(rec.path) === norm);
+  // Index once for this application only. Keep the signed manifest format unchanged.
+  const index = (files) => {
+    const entries = new Map();
+    for (const rec of files ?? []) {
+      if (!rec?.path) continue;
+      const key = normalizePathForCompare(rec.path);
+      if (!entries.has(key)) entries.set(key, rec);
+    }
+    return entries;
   };
+  const created = index(manifest.created_files);
+  const modified = index(manifest.modified_files);
   return (target, hash) => {
-    const wasPreexisting = preExistingWriteTargets.has(normalizePathForCompare(target));
-    if (isMigratorOwnedFile(target) || !wasPreexisting) {
-      recordCreatedFile(manifest, target, hash);
+    const key = normalizePathForCompare(target);
+    if (created.has(key) || !preExistingWriteTargets.has(key)) {
+      recordCreatedFile(manifest, target, hash, created);
     } else {
-      recordModifiedFile(manifest, target, hash, 'overwritten');
+      recordModifiedFile(manifest, target, hash, 'overwritten', modified);
     }
   };
 }
@@ -183,6 +191,10 @@ export function executeMigrationPlan(plan, options, hooks = {}) {
 
     appendAgentsMd(stepContext);
     if (hooks.afterSteps) hooks.afterSteps(manifest, appliedChanges);
+    manifest.last_plan_id = plan.plan_id;
+    manifest.apply_state = 'complete';
+    if (hooks.recordOptions) recordMigrationOptions(manifest, hooks.recordOptions);
+    saveManifest(paths.manifestPath, manifest);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     manifest.apply_state = 'partial';
@@ -201,11 +213,6 @@ export function executeMigrationPlan(plan, options, hooks = {}) {
       applied_changes: appliedChanges,
     };
   }
-
-  manifest.last_plan_id = plan.plan_id;
-  manifest.apply_state = 'complete';
-  if (hooks.recordOptions) recordMigrationOptions(manifest, hooks.recordOptions);
-  saveManifest(paths.manifestPath, manifest);
 
   return {
     ok: true,

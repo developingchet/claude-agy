@@ -1,7 +1,7 @@
 // `review`: the same bounded diff goes to several read-only reviewers (one
 // `run --read-only` per model), each answering with structured
 // findings checked against a JSON schema. Findings on the same file and
-// nearby lines are grouped, and the report says where reviewers agree, where
+// nearby lines with similar summaries are grouped, and the report says where reviewers agree, where
 // only one of them saw a problem, and where they disagree on severity.
 
 import fs from 'node:fs';
@@ -14,6 +14,7 @@ import { collectGitDiffContext, redactSecrets } from '../review.mjs';
 import { inspectRunPassthrough, parseFlags, parseTarget, targetArgs } from './args.mjs';
 import { BUDGET_FLAG_SPECS, assertNoRunBudgetConflict, createSharedBudget } from './budget.mjs';
 import { runAgySubcommand, summarizeRun } from './child-run.mjs';
+import { loadPluginUserConfig } from '../plugin-config.mjs';
 import { isSafeRef } from './git-ops.mjs';
 
 export const SEVERITIES = Object.freeze(['critical', 'high', 'medium', 'low', 'info']);
@@ -103,10 +104,11 @@ export function normalizeFindings(structured) {
   const out = [];
   for (const f of list.slice(0, REVIEW_LIMITS.maxFindingsPerReviewer)) {
     if (!f || typeof f !== 'object' || typeof f.file !== 'string' || typeof f.summary !== 'string') continue;
+    if (!normFile(f.file) || !f.summary.trim()) continue;
     const severity = SEVERITIES.includes(String(f.severity).toLowerCase()) ? String(f.severity).toLowerCase() : 'info';
     out.push({
       file: normFile(f.file),
-      line: Number.isInteger(f.line) && f.line >= 0 ? f.line : null,
+      line: Number.isInteger(f.line) && f.line > 0 ? f.line : null,
       severity,
       summary: redactSecrets(f.summary.slice(0, 1000)).text,
     });
@@ -124,10 +126,11 @@ export function aggregateFindings(byReviewer) {
   for (const { reviewer, findings } of byReviewer) {
     for (const finding of findings) {
       const match = clusters.find((c) => {
-        if (c.file.toLowerCase() !== finding.file.toLowerCase()) return false;
+        if (c.file !== finding.file) return false;
         if (c.items.some((i) => i.reviewer === reviewer)) return false;
-        if (c.line !== null && finding.line !== null) return Math.abs(c.line - finding.line) <= REVIEW_LIMITS.lineWindow;
-        return c.items.some((i) => similarity(i.finding.summary, finding.summary) >= 0.3);
+        if (c.line !== null && finding.line !== null && Math.abs(c.line - finding.line) > REVIEW_LIMITS.lineWindow) return false;
+        // A third summary cannot bridge two otherwise unrelated findings.
+        return c.items.every((i) => similarity(i.finding.summary, finding.summary) >= 0.3);
       });
       if (match) {
         match.items.push({ reviewer, finding });
@@ -198,7 +201,8 @@ export async function runReview(opts, passthrough, { env = process.env } = {}) {
     r === 'default' ? { model: null } : parseTarget(r)
   ));
   if (targets.length > REVIEW_LIMITS.maxReviewers) fail(`At most ${REVIEW_LIMITS.maxReviewers} reviewers`);
-  const maxChars = opts.maxDiffChars ?? REVIEW_LIMITS.defaultMaxDiffChars;
+  const { parsed } = loadPluginUserConfig({ cwd, env });
+  const maxChars = opts.maxDiffChars ?? parsed.review_max_diff_chars ?? REVIEW_LIMITS.defaultMaxDiffChars;
   const diff = collectGitDiffContext(/** @type {any} */ ({ cwd, baseRef: opts.diff, gitEnv: env, maxTotalBytes: maxChars }));
   if (!diff.is_git_repo) fail('review needs a git repository');
   const red = redactSecrets(diff.diff_text);
@@ -223,7 +227,7 @@ export async function runReview(opts, passthrough, { env = process.env } = {}) {
     const base = t.model ?? 'default';
     return targets.findIndex((u, j) => j < i && u.model === t.model) === -1 ? base : `${base}#${i + 1}`;
   });
-  const limit = opts.concurrency ?? 3;
+  const limit = opts.concurrency ?? parsed.review_concurrency ?? 3;
   /** @type {any[]} */
   const reviewers = new Array(targets.length);
   let next = 0;

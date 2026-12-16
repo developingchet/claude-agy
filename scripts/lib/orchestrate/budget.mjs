@@ -40,8 +40,8 @@ export function childUsage(envelope) {
   const used = envelope?.budget?.used;
   if (used && typeof used === 'object') {
     return {
-      tokens: typeof used.tokens === 'number' ? used.tokens : null,
-      cost_usd: typeof used.cost_usd === 'number' ? used.cost_usd : null,
+      tokens: Number.isSafeInteger(used.tokens) && used.tokens >= 0 ? used.tokens : null,
+      cost_usd: Number.isFinite(used.cost_usd) && used.cost_usd >= 0 ? used.cost_usd : null,
     };
   }
   const u = normalizeUsage(envelope?.usage);
@@ -116,6 +116,9 @@ export function createSharedBudget(opts) {
       if (!active || !r) return;
       running.delete(r.id);
       const u = childUsage(envelope);
+      // Nested tasks have already charged missing reservations in their totals.
+      if (envelope?.budget?.usage_incomplete) usageUnknown = true;
+      if (envelope?.budget?.cost_incomplete) costUnknown = true;
       if (u.tokens !== null) used.tokens += u.tokens;
       else if (r.tokens !== null) {
         used.tokens += r.tokens;

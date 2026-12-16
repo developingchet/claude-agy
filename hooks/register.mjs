@@ -6,9 +6,20 @@ import {
   formatStatsReport,
   isConversationId,
   resumeInstruction,
-  summarizeBudget,
   summarizeEnvelope,
+  sessionTotals,
   usageLine,
+  RUN_TRANSCRIPT_LINES,
+  visibleText,
+  approvalTarget,
+  unpackRunState,
+  nextRunState,
+  isActiveRun,
+  killPidSpec,
+  sameRun,
+  applyProgressEvent,
+  progressEventToThinkingText,
+  settleTrackedStops,
 } from './run-detail.mjs';
 
 const RUNS_STATE = { plugin: 'agy', key: 'runs' };
@@ -18,9 +29,6 @@ const PANE_SELECTED_STATE = { plugin: 'agy', key: 'pane_selected' };
 const PANE_ID = 'agy-run-transcript';
 const PANE_TITLE = 'AGY run';
 const PANE_TRANSCRIPT_LINES = 12;
-// Steps kept per run for the drill-down; the overview shows the last
-// PANE_TRANSCRIPT_LINES of them.
-const RUN_TRANSCRIPT_LINES = 40;
 const PANE_RUN_LIMIT = 3;
 const PANE_LINE_CHARS = 140;
 const PANE_MIN_LINE_CHARS = 20;
@@ -28,7 +36,6 @@ const PANE_MIN_LINE_CHARS = 20;
 const PANE_NARROW_COLUMNS = 60;
 const KILL_TIMEOUT_MS = 5000;
 
-const MAX_TRACKED_RUNS = 50;
 // A delegation can stream for hours; the module keeps only a bounded tail so a
 // runaway child cannot exhaust the session's memory.
 const MAX_STREAM_TEXT_CHARS = 4 * 1024 * 1024;
@@ -141,10 +148,10 @@ const COMMAND_HELP = {
   'agy-doctor': 'Usage: /agy-doctor [--support] - run diagnostics or generate shareable support JSON.',
   'agy-models': 'Usage: /agy-models [--refresh] - list available AGY models.',
   'agy-quota': 'Usage: /agy-quota - check AGY /usage, /credits, and /quota without spending quota.',
-  'agy-runs': 'Usage: /agy-runs [--limit N] [--cwd <dir>] [--status <STATE>] - list the AGY run journal.',
+  'agy-runs': 'Usage: /agy-runs [--id ID] [--incomplete] [--limit N] [--cwd <dir>] [--status <STATE>] - list the AGY run journal.',
   'agy-agents': 'Usage: /agy-agents - list native AGY agents.',
   'agy-conversations': 'Usage: /agy-conversations <list|compact|clean> [args] - manage AGY conversations.',
-  'agy-status': 'Usage: /agy-status [cleanup] - show tracked Mod runs; cleanup aborts active runs.',
+  'agy-status': 'Usage: /agy-status [cleanup|json] - show tracked Mod runs; cleanup aborts active runs.',
   'agy-pane': 'Usage: /agy-pane [off] - open the live AGY run pane; off closes it and keeps it closed for later runs in this session.',
   'agy-stats': 'Usage: /agy-stats [--since <7d|24h|...>] [--cwd <dir>] [--failures N] [--json] - summarize the AGY run journal: outcomes, durations, tokens, policy denials and recent failures.',
 };
@@ -583,23 +590,28 @@ function formatCommandOutput(subcmd, stdout, stderr, exitCode, wantsJson = false
   if (subcmd === 'runs' && parsed.ok && Array.isArray(parsed.runs)) {
     if (parsed.runs.length === 0) return 'AGY runs: no journal entries found.';
     const lines = parsed.runs.map((r) => {
-      const id = r.conversation_id || r.run_id || 'unknown';
+      const id = r.run_id || r.conversation_id || 'unknown';
       const st = r.status || 'UNKNOWN';
       const meta = [r.mode || 'auto', r.model || 'default'];
+      if (r.status === 'RUNNING') meta.push('no final result recorded - check /agy-status before retrying');
+      if (r.usage_incomplete) meta.push('usage unknown');
+      else if (r.usage) meta.push(usageLine(r.usage));
+      if (Number.isFinite(r.estimated_cost_usd)) meta.push(`estimated USD ${r.estimated_cost_usd}`);
+      else if (r.cost_incomplete) meta.push('cost unknown');
       if (Number.isFinite(r.duration_ms)) meta.push(`${(r.duration_ms / 1000).toFixed(1)}s`);
       if (Number.isInteger(r.exit_code)) meta.push(`exit ${r.exit_code}`);
       const cwdBase = r.cwd ? pathBasename(r.cwd) : '';
       if (cwdBase) meta.push(cwdBase);
       const ts = formatShortTimestamp(r.updated_at || r.started_at);
       if (ts) meta.push(ts);
-      const resumeHint = r.conversation_id ? ` --resume ${r.conversation_id}` : '';
+      const resumeHint = isConversationId(r.conversation_id) ? ` --resume ${r.conversation_id}` : '';
       let errSuffix = '';
       if (typeof r.error === 'string' && r.error.trim()) {
         const cleanErr = r.error.trim();
         const shortErr = cleanErr.length > 120 ? `${cleanErr.slice(0, 117)}...` : cleanErr;
         errSuffix = ` - error: ${shortErr}`;
       }
-      return `- ${id} [${st}] (${meta.join(', ')})${resumeHint}${errSuffix}`;
+      return `- ${id} [${st}] (${meta.join(', ')})${resumeHint}${errSuffix}${r.recovery ? `\n  ${r.recovery}` : ''}`;
     });
     return `AGY recent runs (${parsed.runs.length}):\n${lines.join('\n')}`;
   }
@@ -623,6 +635,9 @@ function formatCommandOutput(subcmd, stdout, stderr, exitCode, wantsJson = false
     if (parsed.node_version) versionParts.push(`Node ${parsed.node_version}`);
     if (parsed.version) versionParts.push(parsed.version);
     const activeCfg = collectActiveNonDefaultOptions(parsed.plugin_config?.resolved);
+    const review = parsed.plugin_config?.review_defaults;
+    if (review?.concurrency) activeCfg.push(`review_concurrency=${review.concurrency}`);
+    if (review?.max_diff_chars) activeCfg.push(`review_max_diff_chars=${review.max_diff_chars}`);
 
     const lines = [
       `AGY doctor: ${parsed.ok ? 'OK' : parsed.status || 'FAILED'} (exit ${parsed.exit_code})`,
@@ -641,7 +656,8 @@ function formatCommandOutput(subcmd, stdout, stderr, exitCode, wantsJson = false
         ? `Git check: ${parsed.git_check.ok ? `OK${parsed.git_check.version ? ` (${parsed.git_check.version})` : ''}` : `unavailable (${parsed.git_check.error || 'not found'})`}`
         : null,
       parsed.models_check ? `Models check: ${parsed.models_check.ok ? `${parsed.models_check.count} model(s)` : parsed.models_check.error}` : null,
-      activeCfg.length > 0 ? `Plugin config: ${activeCfg.join(', ')}` : null,
+      activeCfg.length > 0 ? `Plugin config: ${activeCfg.join(', ')}` : 'Plugin defaults in use.',
+      ...(parsed.plugin_config?.sources ?? []).map(source => `${source.kind} settings: ${source.keys.join(', ')}`),
       parsed.error ? `Error: ${parsed.error}` : null,
     ].filter(Boolean);
     if (Array.isArray(parsed.warnings) && parsed.warnings.length > 0) {
@@ -670,42 +686,6 @@ function formatCommandOutput(subcmd, stdout, stderr, exitCode, wantsJson = false
     return `AGY ${subcmd} failed (${parsed.status || exitCode}): ${parsed.error || parsed.stderr || 'unknown error'}`;
   }
   return JSON.stringify(parsed, null, 2);
-}
-
-// Characters that render as nothing or as blank space without being
-// whitespace: control and format characters (bidirectional marks, zero-width
-// characters, the Arabic letter mark U+061C, tag characters U+E0000-E007F),
-// line and paragraph separators, variation selectors, combining marks that
-// show nothing, and the Hangul and Braille blanks. Characters above U+FFFF
-// are matched as surrogate pairs.
-const HIDDEN_CHAR_RE = /[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb]|\udb40[\udc00-\udc7f\udd00-\uddef]|\ud804[\udcbd\udccd]|\ud80d[\udc30-\udc3f]|\ud82f[\udca0-\udca3]|\ud834[\udd73-\udd7a]/g;
-// Runs of more than three blanks are shown as a count, so a long run cannot
-// push the rest of a command out of view.
-const BLANK_RUN_RE = /[ \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]{4,}/g;
-
-// Invisible characters become visible escapes and long blank runs a marked
-// count, so a request cannot forge lines or hide text in the approval
-// question.
-function visibleText(text) {
-  return String(text)
-    .replace(/\r\n|\r|\n/g, ' \u23CE ')
-    .replace(HIDDEN_CHAR_RE, (c) => {
-      const cp = c.codePointAt(0) ?? 0;
-      return cp > 0xffff ? `\\u{${cp.toString(16)}}` : `\\u${cp.toString(16).padStart(4, '0')}`;
-    })
-    .replace(BLANK_RUN_RE, (run) => ` [${run.length} blanks] `);
-}
-
-function approvalTarget(approval) {
-  const paths = Array.isArray(approval.paths) ? approval.paths.filter((p) => typeof p === 'string') : [];
-  let target = approval.command || approval.url || '';
-  if (!target && paths.length > 0) {
-    const more = Number.isFinite(approval.path_count) && approval.path_count > paths.length ? ` and ${approval.path_count - paths.length} more` : '';
-    target = `${paths.join(', ')}${more}`;
-  }
-  if (!target) target = approval.path || '';
-  const tool = visibleText(approval.tool || 'tool');
-  return target ? `${tool}: ${visibleText(target)}` : tool;
 }
 
 function buildToolUseBadge(run) {
@@ -762,45 +742,20 @@ function buildToolResultFooter(run) {
   return parts.join(' | ');
 }
 
-function pruneCompletedRuns(runs, maxEntries = MAX_TRACKED_RUNS) {
-  const keys = Object.keys(runs);
-  if (keys.length <= maxEntries) return runs;
-  const completed = [];
-  for (const key of keys) {
-    const entry = runs[key];
-    if (!entry || (entry.status !== 'running' && entry.status !== 'starting')) {
-      completed.push({ key, ts: Number.isFinite(entry?.updatedAt) ? entry.updatedAt : 0 });
-    }
-  }
-  const excess = keys.length - maxEntries;
-  if (excess <= 0 || completed.length === 0) return runs;
-  completed.sort((a, b) => a.ts - b.ts);
-  const toDrop = new Set(completed.slice(0, excess).map((c) => c.key));
-  const pruned = {};
-  for (const key of keys) {
-    if (!toDrop.has(key)) pruned[key] = runs[key];
-  }
-  return pruned;
-}
-
 async function readRuns($) {
   const { value } = await $.state.get(RUNS_STATE);
-  return value && typeof value === 'object' ? value : {};
+  return unpackRunState(value).records;
 }
 
 async function updateRuns($, mutator) {
   for (let attempt = 0; attempt < 6; attempt += 1) {
     const { value, version } = await $.state.get(RUNS_STATE);
-    const current = value && typeof value === 'object' ? value : {};
-    const nextValue = pruneCompletedRuns(mutator(current));
+    const nextValue = nextRunState(value, mutator);
     const { isSet } = await $.state.set(RUNS_STATE, nextValue, { ifVersion: version });
-    if (isSet) return nextValue;
+    if (isSet) return unpackRunState(nextValue).records;
   }
-  const { value } = await $.state.get(RUNS_STATE);
-  const current = value && typeof value === 'object' ? value : {};
-  const fallback = pruneCompletedRuns(mutator(current));
-  await $.state.set(RUNS_STATE, fallback);
-  return fallback;
+  // Do not overwrite a concurrent completion or a newer run with a stale snapshot.
+  throw new Error('AGY run state kept changing. Retry /agy-status.');
 }
 
 async function getRunByAgentId($, agentId) {
@@ -935,7 +890,7 @@ async function registerAgyCapabilities($) {
     await $.command.register({
       name: 'agy-status',
       description: 'Show tracked Mod runs, including orphaned children',
-      argumentHint: '[cleanup]',
+      argumentHint: '[cleanup|json]',
     });
   } catch {}
   try {
@@ -1015,10 +970,6 @@ async function handleAgyPaneCommand($, rawArgs) {
   } catch (err) {
     return { text: `AGY run pane could not open: ${err?.message || String(err)}` };
   }
-}
-
-function isActiveRun(run) {
-  return run.status === 'running' || run.status === 'starting';
 }
 
 async function readSelectedRunId($) {
@@ -1423,19 +1374,13 @@ async function writeCancelSignal($, cancelPath) {
   }
 }
 
-// `<pid>@<start ms>` lets kill-pids refuse a PID the OS has since reused.
-function killPidSpec(run) {
-  const started = run.agyStartedAt;
-  return Number.isSafeInteger(started) && started > 0 ? `${run.agyPid}@${started}` : String(run.agyPid);
-}
-
 // A recorded child that has exited, or whose PID now names another program,
 // needs no further termination.
 const KILL_GONE_REASONS = new Set(['not-running', 'pid-reused']);
 
 async function killPidsConfirmed($, runs, timeoutMs) {
   if (runs.length === 0) return new Set();
-  const scriptPath = joinPath($.plugin.root, 'scripts/agy.mjs');
+  const scriptPath = joinPath($.plugin.root, 'scripts/cleanup.mjs');
   try {
     const result = await $.process.run(
       ['node', scriptPath, 'kill-pids', '--trusted', ...runs.map(killPidSpec)],
@@ -1454,89 +1399,41 @@ async function killPidsConfirmed($, runs, timeoutMs) {
   }
 }
 
-async function cleanupAbortedRun($, run, finalStatus = 'aborted') {
-  if (!run) return { confirmed: true, agentId: run?.agentId, pid: null };
-  await writeCancelSignal($, run.cancelFile);
-  const hasPid = Number.isInteger(run.agyPid) && run.agyPid > 0;
-  let confirmed = !hasPid;
-  if (hasPid) {
-    const confirmedPids = await killPidsConfirmed($, [run], KILL_TIMEOUT_MS);
-    // A helper failure is not a confirmed stop: keep the PID so cleanup can
-    // retry it after rechecking its identity as agy or node.
-    confirmed = confirmedPids !== null && confirmedPids.has(run.agyPid);
+async function stopTrackedRuns($, active, budgetMs, finalStatus, neverStarted = false) {
+  const signaled = new Set();
+  const withPid = [];
+  for (const run of active) {
+    if (await writeCancelSignal($, run.cancelFile)) signaled.add(run.agentId);
+    if (Number.isInteger(run.agyPid) && run.agyPid > 0) withPid.push(run);
   }
+  const confirmed = await killPidsConfirmed($, withPid, budgetMs);
   const now = Date.now();
-  await updateRuns($, (runs) => {
-    const cur = runs[run.agentId];
-    if (!cur) return runs;
-    return {
-      ...runs,
-      [run.agentId]: {
-        ...cur,
-        status: confirmed ? finalStatus : 'orphaned',
-        phase: confirmed ? (finalStatus === 'aborted' ? 'aborted' : 'done') : 'orphaned',
-        activeTool: null,
-        agyPid: confirmed ? null : cur.agyPid,
-        agyStartedAt: confirmed ? null : (cur.agyStartedAt ?? null),
-        updatedAt: now,
-      },
-    };
+  /** @type {Pick<ReturnType<typeof settleTrackedStops>, 'stopped' | 'unresolved'>} */
+  let result = { stopped: new Set(), unresolved: [] };
+  if (active.length) await updateRuns($, (all) => {
+    // Recompute on each compare-and-set retry, including any late PID.
+    const settled = settleTrackedStops(all, active, signaled, confirmed, now, finalStatus, neverStarted);
+    result = settled;
+    return settled.next;
   });
-  return { confirmed, agentId: run.agentId, pid: hasPid ? run.agyPid : null };
+  return { attempted: active.length, stopped: result.stopped.size, unresolved: result.unresolved };
+}
+
+async function cleanupAbortedRun($, run, finalStatus = 'aborted', neverStarted = false) {
+  if (!run) return { confirmed: true, agentId: null, pid: null };
+  const result = await stopTrackedRuns($, [run], KILL_TIMEOUT_MS, finalStatus, neverStarted);
+  return { confirmed: result.stopped === 1, agentId: run.agentId, pid: run.agyPid };
 }
 
 async function cleanupAllActiveRuns($, budgetMs = 1450) {
-  const runs = await readRuns($);
-  const active = Object.values(runs).filter(
-    (run) => run && (run.status === 'running' || run.status === 'starting' || run.status === 'orphaned'),
-  );
-  if (active.length === 0) return { attempted: 0, stopped: 0, unresolved: [] };
-
-  const withPid = [];
-  for (const run of active) {
-    await writeCancelSignal($, run.cancelFile);
-    if (Number.isInteger(run.agyPid) && run.agyPid > 0) withPid.push(run);
-  }
-
-  const confirmed = withPid.length > 0 ? await killPidsConfirmed($, withPid, budgetMs) : new Set();
-
-  // State keeps its PIDs unless termination was confirmed, so a failed batch
-  // stays visible as orphaned and the next cleanup retries it. One CAS write
-  // keeps the session.end budget from being spent on per-run contention.
-  const now = Date.now();
-  const killedByAgent = new Map();
-  for (const run of active) {
-    const hasPid = Number.isInteger(run.agyPid) && run.agyPid > 0;
-    killedByAgent.set(run.agentId, !hasPid || (confirmed !== null && confirmed.has(run.agyPid)));
-  }
-  await updateRuns($, (all) => {
-    const next = { ...all };
-    for (const [agentId, killed] of killedByAgent) {
-      const cur = next[agentId];
-      if (!cur) continue;
-      next[agentId] = {
-        ...cur,
-        status: killed ? 'aborted' : 'orphaned',
-        phase: killed ? 'aborted' : 'orphaned',
-        activeTool: null,
-        agyPid: killed ? null : cur.agyPid,
-        agyStartedAt: killed ? null : (cur.agyStartedAt ?? null),
-        updatedAt: now,
-      };
-    }
-    return next;
-  });
-
-  const stopped = [...killedByAgent.values()].filter(Boolean).length;
-  const unresolved = active
-    .filter((run) => !killedByAgent.get(run.agentId))
-    .map((run) => ({ agentId: run.agentId, pid: run.agyPid }));
-  return { attempted: active.length, stopped, unresolved };
+  const active = Object.values(await readRuns($)).filter((run) => run && (isActiveRun(run) || run.status === 'orphaned'));
+  return stopTrackedRuns($, active, budgetMs, 'aborted');
 }
 
 function formatTrackedRunLine(run) {
   const id = run.agentId || run.toolUseId || 'unknown';
   const parts = [run.status || 'unknown'];
+  if (run.phase === 'cancellation_requested') parts.push('cancel requested');
   if (run.role) parts.push(run.role);
   if (run.mode) parts.push(run.mode);
   if (run.model) parts.push(run.model);
@@ -1554,12 +1451,12 @@ function formatTrackedRunLine(run) {
 async function handleAgyStatusCommand($, rawArgs) {
   const args = splitSimpleArgs(rawArgs);
   const action = args[0] ? String(args[0]).toLowerCase() : 'list';
-  if (args.length > 1 || (action !== 'list' && action !== 'cleanup')) {
+  if (args.length > 1 || (action !== 'list' && action !== 'cleanup' && action !== 'json')) {
     return { text: COMMAND_HELP['agy-status'] };
   }
 
   if (action === 'cleanup') {
-    const summary = await cleanupAllActiveRuns($);
+    const summary = await cleanupAllActiveRuns($, KILL_TIMEOUT_MS);
     const lines = [];
     if (summary.attempted === 0) {
       lines.push('AGY run cleanup: no active or orphaned runs.');
@@ -1570,15 +1467,18 @@ async function handleAgyStatusCommand($, rawArgs) {
       const detail = summary.unresolved
         .map((run) => `${run.agentId}${Number.isInteger(run.pid) ? ` (pid ${run.pid})` : ''}`)
         .join(', ');
-      lines.push(`Termination not confirmed for ${summary.unresolved.length} run(s): ${detail}. Their PIDs are retained; run cleanup again to retry.`);
+      lines.push(`Termination not confirmed for ${summary.unresolved.length} run(s): ${detail}. Known PIDs are retained. Please run cleanup again to retry.`);
     }
     return { text: lines.join('\n') };
   }
 
-  const runs = await readRuns($);
+  const { value } = await $.state.get(RUNS_STATE);
+  const { records: runs, archived } = unpackRunState(value);
   const entries = Object.values(runs)
     .filter((run) => run && typeof run === 'object')
     .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+  const totals = sessionTotals(entries, archived);
+  if (action === 'json') return { text: JSON.stringify(totals, null, 2) };
   if (entries.length === 0) {
     return { text: 'AGY Mod runs: no tracked runs in this session.' };
   }
@@ -1588,7 +1488,9 @@ async function handleAgyStatusCommand($, rawArgs) {
   }
   const orphaned = entries.filter((run) => run.status === 'orphaned').length;
   const head = `AGY Mod runs (${entries.length})${orphaned > 0 ? `, ${orphaned} orphaned` : ''}:`;
-  return { text: `${head}\n${shown.join('\n')}` };
+  const usage = `Session total | ${totals.tokens ?? 'unknown'} tokens (${totals.measured}/${totals.tracked} measured) | estimated USD ${totals.estimated_usd ?? 'unknown'} (${totals.priced}/${totals.tracked} priced)`;
+  if (orphaned) shown.push('Check /agy-runs for a final result. Use /agy-status cleanup to retry stopping all tracked runs.');
+  return { text: `${head}\n${shown.join('\n')}\n${usage}` };
 }
 
 async function runInstantCommand($, commandName, rawArgs, origin) {
@@ -1646,84 +1548,6 @@ async function runInstantCommand($, commandName, rawArgs, origin) {
   return {
     text: formatCommandOutput(subcmd, res.stdout, res.stderr, res.exitCode, parsedArgs.includes('--json')),
   };
-}
-
-function applyProgressEvent(currentRun, ev) {
-  const next = { ...currentRun, updatedAt: Date.now() };
-  const transcriptLine = progressEventToThinkingText(ev);
-  if (transcriptLine) {
-    next.transcript = [...(Array.isArray(currentRun.transcript) ? currentRun.transcript : []), transcriptLine.trim()]
-      .slice(-RUN_TRANSCRIPT_LINES);
-  }
-  if (ev.event === 'child_pid' && Number.isInteger(ev.pid) && ev.pid > 0) {
-    next.agyPid = ev.pid;
-    next.agyStartedAt = Number.isSafeInteger(ev.started_at) && ev.started_at > 0 ? ev.started_at : null;
-  } else if (ev.event === 'init') {
-    next.phase = 'init';
-    if (ev.model) next.model = ev.model;
-    if (ev.conversation_id) next.conversationId = ev.conversation_id;
-    if (ev.transport) next.transport = ev.transport;
-    if (ev.mode) next.mode = ev.mode;
-  } else if (ev.event === 'tool') {
-    next.phase = 'tool';
-    if (Number.isFinite(ev.step_index)) next.steps = Math.max(next.steps || 0, ev.step_index);
-    next.lastTool = ev.name || next.lastTool || null;
-    next.activeTool = ev.state === 'ACTIVE' ? (ev.name || 'tool') : null;
-    if (typeof ev.preview === 'string' && ev.preview) next.lastPreview = ev.preview;
-  } else if (ev.event === 'subagent') {
-    next.phase = 'subagent';
-    if (Number.isFinite(ev.count)) next.subagentCount = ev.count;
-    if (Number.isFinite(ev.active)) next.subagentActive = ev.active;
-  } else if (ev.event === 'budget') {
-    next.liveBudget = summarizeBudget(ev);
-  } else if (ev.event === 'heartbeat') {
-    if (Number.isFinite(ev.elapsed_ms)) next.elapsedMs = ev.elapsed_ms;
-    if (Number.isFinite(ev.steps)) next.steps = Math.max(next.steps || 0, ev.steps);
-  } else if (ev.event === 'permission_request') {
-    next.pendingApproval = {
-      id: typeof ev.id === 'string' ? ev.id : '',
-      tool: ev.tool || 'tool',
-      command: typeof ev.command === 'string' ? ev.command : '',
-      path: typeof ev.path === 'string' ? ev.path : '',
-      url: typeof ev.url === 'string' ? ev.url : '',
-    };
-  } else if (ev.event === 'permission_resolved') {
-    if (!next.pendingApproval || next.pendingApproval.id === ev.id) next.pendingApproval = null;
-  } else if (ev.event === 'done') {
-    next.phase = 'done';
-    next.pendingApproval = null;
-    next.activeTool = null;
-    next.agyPid = null;
-    next.agyStartedAt = null;
-    next.status = ev.exit_code === 0 ? 'done' : 'error';
-    if (Number.isFinite(ev.duration_ms)) next.durationMs = ev.duration_ms;
-    if (Number.isInteger(ev.exit_code)) next.exitCode = ev.exit_code;
-  }
-  return next;
-}
-
-function progressEventToThinkingText(ev) {
-  if (ev.event === 'init') {
-    const mode = ev.mode || 'auto';
-    const model = ev.model ? ` | ${ev.model}` : '';
-    const transport = ev.transport ? ` | ${ev.transport}` : '';
-    return `[AGY ${mode}${model}${transport}] session initialized\n`;
-  }
-  if (ev.event === 'tool') {
-    const step = Number.isFinite(ev.step_index) ? `step ${ev.step_index}` : 'step';
-    const preview = ev.preview ? `: ${ev.preview}` : '';
-    return `[AGY ${step}] ${ev.name || 'tool'} (${ev.state || 'ACTIVE'})${preview}\n`;
-  }
-  if (ev.event === 'subagent') {
-    return `[AGY subagents] ${ev.active ?? 0}/${ev.count ?? 0} active\n`;
-  }
-  if (ev.event === 'permission_request') {
-    return `[AGY approval] waiting for the person: ${approvalTarget(ev)}\n`;
-  }
-  if (ev.event === 'permission_resolved') {
-    return `[AGY approval] ${ev.decision === 'allow' ? 'allowed' : 'denied'} (${ev.source || 'person'})\n`;
-  }
-  return '';
 }
 
 function renderWrappedElement($, e, inner, footerText) {
@@ -1872,7 +1696,7 @@ export function register(on, options) {
     }
 
     if (next?.signal?.aborted) {
-      await cleanupAbortedRun($, run, 'aborted').catch(() => {});
+      await cleanupAbortedRun($, run, 'aborted', true).catch(() => {});
       yield { kind: 'stop', stopReason: null, usage: null };
       return {
         turnId: e.turnId,
@@ -1970,6 +1794,7 @@ export function register(on, options) {
     const startedNow = Date.now();
     await updateRuns($, (runs) => {
       const cur = runs[e.agentId] || run;
+      if (cur.turnId !== run.turnId || !isActiveRun(cur)) return runs;
       return {
         ...runs,
         [e.agentId]: {
@@ -1993,6 +1818,14 @@ export function register(on, options) {
       paneRequested = await ensureRunPane($);
     }
 
+    const starting = await getRunByAgentId($, e.agentId);
+    if (!starting || starting.cancelFile !== cancelPath || starting.turnId !== run.turnId || starting.startedAt !== startedNow) {
+      return yield* deliverReport(e, 'AGY delegation superseded before launch.', null);
+    }
+    if (starting.cancelRequestedAt || !isActiveRun(starting) || next?.signal?.aborted) {
+      await cleanupAbortedRun($, starting, 'aborted', true);
+      return yield* deliverReport(e, 'AGY delegation aborted before launch.', null);
+    }
     const spawnReq = { argv, input: promptText };
     if (activeCwd) {
       spawnReq.cwd = activeCwd;
@@ -2002,7 +1835,7 @@ export function register(on, options) {
     try {
       childStream = $.process.spawn(spawnReq);
     } catch {
-      await cleanupAbortedRun($, run, 'error').catch(() => {});
+      await cleanupAbortedRun($, starting, 'error', true).catch(() => {});
       const answer = 'AGY subagent requires local CLI execution (subprocess spawn unavailable).';
       return yield* deliverReport(e, answer, null);
     }
@@ -2052,7 +1885,7 @@ export function register(on, options) {
             if (!ev || typeof ev !== 'object') continue;
             await updateRuns($, (runs) => {
               const cur = runs[e.agentId];
-              if (!cur) return runs;
+              if (!sameRun(cur, starting) || cur.status === 'aborted') return runs;
               return { ...runs, [e.agentId]: applyProgressEvent(cur, ev) };
             });
             const thinkingText = progressEventToThinkingText(ev);
@@ -2082,7 +1915,7 @@ export function register(on, options) {
           if (ev && typeof ev === 'object') {
             await updateRuns($, (runs) => {
               const cur = runs[e.agentId];
-              if (!cur) return runs;
+              if (!sameRun(cur, starting) || cur.status === 'aborted') return runs;
               return { ...runs, [e.agentId]: applyProgressEvent(cur, ev) };
             });
           }
@@ -2092,7 +1925,7 @@ export function register(on, options) {
       if (wasAborted || next?.signal?.aborted) {
         wasAborted = true;
         const latestRun = await getRunByAgentId($, e.agentId).catch(() => run);
-        await cleanupAbortedRun($, latestRun || run, 'aborted').catch(() => {});
+        if (sameRun(latestRun, starting)) await cleanupAbortedRun($, latestRun, 'aborted').catch(() => {});
       }
     }
 
@@ -2126,7 +1959,7 @@ export function register(on, options) {
     const detail = summarizeEnvelope(envelope);
     await updateRuns($, (runs) => {
       const cur = runs[e.agentId];
-      if (!cur) return runs;
+      if (!sameRun(cur, starting)) return runs;
       return {
         ...runs,
         [e.agentId]: {
@@ -2244,7 +2077,7 @@ export function register(on, options) {
   on('turn.complete', { agentId: /.+/ }, async ($, e, next) => {
     if (e.isAborted === true) {
       const run = await getRunByAgentId($, e.agentId);
-      if (run) {
+      if (run && (!run.turnId || run.turnId === e.turnId)) {
         await cleanupAbortedRun($, run, 'aborted');
       }
     }

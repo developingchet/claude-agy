@@ -251,6 +251,10 @@ export async function cmdDoctor(rest = []) {
     plugin_config: {
       sources: pluginCfg.sources,
       resolved: pluginCfg.resolved,
+      review_defaults: {
+        concurrency: pluginCfg.parsed.review_concurrency,
+        max_diff_chars: pluginCfg.parsed.review_max_diff_chars,
+      },
       warnings: pluginCfg.warnings,
     },
     stdio_mcp_servers: stdioMcpServers,

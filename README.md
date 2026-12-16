@@ -10,7 +10,7 @@ This project is not affiliated with or endorsed by Google or Anthropic. It does 
 
 ![AGY reviewer finds the coupon bug, then AGY worker fixes it and proves the fix with a regression test](demos/review-to-fix.gif)
 
-A read-only AGY reviewer finds the pricing bug, returns a regression test, and an AGY worker fixes it in a worktree. The six short demos are narrated from real console excerpts; the [demo index](demos/README.md) links worker fix, review to fix, cancellation, budget guard, migration, and first five minutes. The [uncut live review](demos/live-review.md) has the original cast and reproduction steps.
+A read-only AGY reviewer finds the pricing bug, returns a regression test, and an AGY worker fixes it in a worktree. The six short demos reconstruct observed workflows; the [demo index](demos/README.md) links worker fix, review to fix, cancellation, budget guard, migration, and first five minutes. The [uncut live review](demos/live-review.md) has the original cast and reproduction steps.
 
 ## Quick Start
 
@@ -49,7 +49,7 @@ Inside Claude Code, use the skill instead of shell-inlining prompts:
 | Entrypoint | Surface | Best For | Claude Tokens / Cost |
 | --- | --- | --- | --- |
 | **Mod subagents** (`agy:general`, `agy:worker`, `agy:reviewer`, `agy:researcher`) | Claude Code Mods (`v2.1.299+`) | Zero-Claude-token delegation with live UI badges, a live `AGY run` pane listing recent steps, worktrees, and `SendMessage` continuation (`reviewer`/`researcher` pin `stream-json`) | `0` Claude subagent tokens (`usage` = `0`); spends AGY quota |
-| **Mod instant commands** (`/agy-status [cleanup]`, `/agy-pane [off]`, `/agy-stats [--since 7d] [--json]`, `/agy-doctor`, `/agy-models [--refresh]`, `/agy-quota`, `/agy-runs`, `/agy-agents`, `/agy-conversations <list\|compact\|clean>`) | Claude Code Mods (`v2.1.299+`) | Instant diagnostics, live Mod run tracking/cleanup, journal history and statistics, model/agent lists, and conversation maintenance | `0` Claude tokens; `0` AGY quota for `doctor`/`quota`/`status`/`runs`/`stats`/`agents` |
+| **Mod instant commands** (`/agy-status [cleanup|json]`, `/agy-pane [off]`, `/agy-stats [--since 7d] [--json]`, `/agy-doctor`, `/agy-models [--refresh]`, `/agy-quota`, `/agy-runs`, `/agy-agents`, `/agy-conversations <list\|compact\|clean>`) | Claude Code Mods (`v2.1.299+`) | Instant diagnostics, live Mod run tracking/cleanup, journal history and statistics, model/agent lists, and conversation maintenance | `0` Claude tokens; `0` AGY quota for `doctor`/`quota`/`status`/`runs`/`stats`/`agents` |
 | **`/agy:delegate` skill** | Any Claude Code session | Reliable structured delegation, `--diff`, `--isolated`, `--json-schema`, and returning full responses cleanly (works without Mods and on hosts without native agents) | Normal Claude turn + AGY quota |
 | **`/agy:migrate` skill** | Any Claude Code session | Two-turn dry-run-first migration of skills, commands, rules, `CLAUDE.md`, agents, MCP, and permissions, plus status, restore, and uninstall | Normal Claude turn (`scripts/migrate.mjs` itself is deterministic) |
 | **Direct CLI** (`scripts/agy.mjs`, `scripts/migrate.mjs`) | Terminal / scripts / CI | Automation, scripted `--diff`/`--json-schema` checks, direct `doctor`/`quota`/`runs`, and standalone migration | `0` Claude tokens |
@@ -63,6 +63,19 @@ Each run in the pane has buttons:
 - **Details** shows one run: model, mode and transport, token usage and the wrapper's budget (`budget` in the envelope or the live `budget` progress events), every recorded step (the last 40), policy decisions and violations, denied actions, warnings and changed files. When the envelope carries a unified diff (`changed_files.diff`), it is drawn as a diff of whole hunks, at most 6000 characters and 20 files, without any file a policy refused or a hunk cut short. **Back** returns to every run.
 
 Lines are cut to the pane's width and buttons stack below 60 columns; the desktop app's widget seat shows run headers only.
+
+Use `/agy-status` to see current work and cumulative native session usage.
+The pane keeps up to 50 detailed records, retaining active or unresolved runs even
+above that limit. Totals include completed turns after eviction and follow-ups on
+the same agent. `/agy-status json` shows counts with measured tokens and estimated
+prices. Missing measurements stay unknown. Sessions upgraded in place cannot recover
+details already evicted by older versions.
+
+Use `/agy-runs --incomplete` to find interruptions and `/agy-runs --id ID` to inspect
+a journal entry. The journal stores outcomes without answer transcripts. A RUNNING
+entry may still be active. Check `/agy-status` and local changes before resuming.
+`/agy-status cleanup` attempts to stop **all** tracked active and orphaned runs.
+A stop remains unresolved until confirmed. Recovery never starts a paid run automatically.
 
 `/agy-stats` (and `node scripts/agy.mjs stats`) summarizes the run journal without spending quota: counts by status, exit code, model, mode and transport, median, p95 and longest duration, token usage and policy denials where the journal records them, and the latest failures. `--since 7d` (`<N>m`, `<N>h`, `<N>d`, `<N>w` or an ISO date) limits the window, `--cwd <dir>` the workspace, `--failures N` the failure list (default 10), and `--json` prints the summary as JSON. It reads at most the newest 4 MiB and 5000 entries of the journal, which holds no prompt or response text.
 
@@ -79,7 +92,10 @@ For a local checkout, run `claude plugin install agy --marketplace "$PWD"` from 
 - **Claude Code CLI** (`>=2.1.275` for plugin installation and `userConfig`; `v2.1.299+` non-`--safe-mode` with `$.process` for the Zero-Haiku Mod)
 - **Git** (optional; required for `--diff` and workspace `changed_files` verification—checked by `doctor` under `git_check`)
 
-Version thresholds in this documentation reflect `agy 1.5.24` and were rechecked against `agy 1.5.25` on Windows 11 on 2026-12-05, plus the upstream behavior documented at that date. Re-run `doctor` and the upstream release notes after a major `agy` upgrade; this project does not control `agy` releases or model entitlement.
+Version 0.1.4 was checked on Windows with Claude Code 2.1.348 and AGY 1.5.31.
+The [capability baseline](docs/compatibility.md) records the tested flags. An interactive
+read-only review and the CLI canary succeeded. Run `/agy-doctor` on your own installation
+to check available features. Account access and model availability can vary.
 
 ## Known Limits
 
@@ -212,7 +228,7 @@ Four subcommands build on `run`. Each one starts `node scripts/agy.mjs run` as a
   ```bash
   node ./scripts/agy.mjs review --diff main --reviewers gemini-4-neon-high,gemini-4-carbon-high --focus "error handling"
   ```
-  Reviewers are AGY model names, at most six. Each reviewer runs `run --read-only` with a JSON schema for `{findings:[{file,line,severity,summary}]}`. Findings on the same file within three lines from different reviewers are reported as `agreements`, the rest as `single_reviewer`, and agreements with different severities also as `severity_conflicts`. Read-only reviewers use `stream-json`, including when the default is ACP. Review output lists omitted paths in `skipped_files`. A clean comparison returns `NO_CHANGES` (exit 0). If every change was skipped, `NO_REVIEWABLE_CHANGES` (exit 2) explains why no reviewer ran. Diff prompts exclude private paths on both sides of the comparison.
+  Reviewers are AGY model names, at most six. Each reviewer runs `run --read-only` with a JSON schema for `{findings:[{file,line,severity,summary}]}`. Agreements require similar wording from different reviewers on the same file. When both lines are known they must be within three lines. Zero means unknown. This grouping is a heuristic. Inspect each reviewer's evidence. Unmatched findings remain `single_reviewer`, and matched findings with different severities also appear in `severity_conflicts`. Read-only reviewers use `stream-json`, including when the default is ACP. Review output lists omitted paths in `skipped_files`. A clean comparison returns `NO_CHANGES` (exit 0). If every change was skipped, `NO_REVIEWABLE_CHANGES` (exit 2) explains why no reviewer ran. Diff prompts exclude private paths on both sides of the comparison.
 - **`route`**: picks a model for a task.
   ```bash
   node ./scripts/agy.mjs route --task "Fix the failing parser tests" --json
@@ -220,6 +236,11 @@ Four subcommands build on `run`. Each one starts `node scripts/agy.mjs run` as a
   Classifies the task as `review`, `research`, `implement`, `refactor`, `test-fix` or `docs`, then takes the first preferred model family in `scripts/lib/orchestrate/models.json` whose quota group has room. Quota comes from the zero-quota `quota` command, cached for ten minutes. Low quota lowers the effort, and an exhausted group moves to the next family. Exit `10` when no family has quota. `task --route auto` and `fanout --route auto` apply the route unless `--model` is given.
 
 `task --context-mcp` writes the bundle's metadata to a task context file and runs over ACP with `scripts/context-mcp.mjs` attached to the session as a read-only stdio MCP server. The server offers `get_project_rules`, `get_diff`, `read_file`, `search_files` (literal text only; a regular expression could stall the single-threaded server) and `get_task_context` over the same containment, credential-file and size rules as the bundle, and refuses `get_diff` once the repository's git configuration differs from when it started. AGY 1.5.25 attaches session `mcpServers`, lists the tools as `mcp_<server>_<tool>` and asks the client before each call, even in Auto mode. The run answers `allow_once` only for the read-only tools of the server it attached itself, under a per-run name (`claude-agy-context-<8 hex>`); every other client prompt in Auto mode is still rejected. Under `--enforce client`, `read_file` is judged by the Read rules like any read, `get_task_context` and `get_project_rules` are allowed, and `search_files` and `get_diff` are decided like any other request. The task context is served only from the `task-context.json` that `task` wrote into its own `claude-agy-task-*` temporary directory and only while it still has the SHA-256 recorded when `task` wrote it; a `CLAUDE_AGY_CONTEXT_MCP` value naming any other file attaches no server.
+
+The run budget's `measurement` distinguishes `live`, `final`, `unknown` and `not_started`.
+When a dispatched turn has no usage, its counters are null and shared budgets charge
+its reservation. A reported total without token categories can establish token use
+while leaving cost unknown. Costs shown in history are estimates at list prices.
 
 `task`, `fanout` and `review` accept `--budget-tokens <N>` and `--budget-cost <usd>` for all their child runs together. Each child starts with a share of what is left as its own `--max-tokens`/`--max-cost` (a fanout task as its own `--budget-*` for its attempts); children that start at the same time split it, and a child's unused share returns when it ends. Once the budget is spent no further attempt, task or reviewer starts: they are listed under `budget.skipped` and as `NOT_STARTED`. `task` exits `18` when its budget ran out, `fanout` when a task the budget stopped or never started kept it from succeeding, and `review` when the budget left no reviewer with an answer; a review that still has answers exits `0` with status `PARTIAL`. A child can overshoot its share by its last step, so the total can too. The envelope's `budget` reports `limits`, `used`, `remaining`, `exhausted` and `children_stopped`. A child whose usage cannot be read, because it was killed or crashed, counts as having spent its whole share, marked with `usage_incomplete` (and `cost_incomplete` for a cost budget), so retries of a failing child cannot each spend a share. `task --context-mcp` needs ACP and so refuses a budget.
 
@@ -234,16 +255,31 @@ The exact AGY build the wrapper was checked against, the safety-relevant flags i
 
 ## Plugin Configuration (`userConfig`)
 
-Configure defaults during plugin setup or in Claude Code settings via `.claude-plugin/plugin.json` (`18` options):
-`default_model`, `default_effort`, `default_transport` (`stream-json` default; `acp` is Auto-only and incompatible with read-only or permission sync), `timeout`, `stall_timeout` (`number`, default `900`), `digest_warn_chars` (`number`, default `12000`), `default_redact`, `default_journal`, `default_agent`, `native_turn_limit` (`number`, default `0`, disabled; valid range `0..10000`), `sync_claude_permissions` (`"off" | "deny-ask" | "all"`, default `"off"`), `enforcement` (`"agy"` default, or `"client"` for client-side enforcement of Auto roles over ACP), `auto_route` (`"flag"` default, or `"settings"` to request stream-json Auto through `agentMode` in the generated `--settings`), `containment` (`"off"` default, or `"bwrap"` to run AGY under bubblewrap on Linux and WSL2), `permission_answer_timeout` (`number`, seconds, default `120`, range `1..3600`), and the per-run budgets `max_tokens` (`number`, `0` disabled, up to `1000000000`), `max_cost` (`number`, US dollars, `0` disabled) and `min_quota` (`number`, percent, `0` disabled, up to `100`); see [Budgets](#budgets). `native_turn_limit` is a local per-Claude-session reservation budget: each new or resumed `(agentId, turnId)` AGY turn counts once, including concurrent dispatches; replayed steps do not. When capped, the parent receives the exact local `used/limit` reservation and an explicit `provider: not_launched` status. AGY quota is independent and remains unknown until `/agy-quota`. Permission bypasses are never configurable.
+Start with `/agy-doctor` to see which settings apply. Run
+`claude plugin configure agy@claude-agy` to list options. Substitute the marketplace
+name you installed from, such as `agy@chet-plugins`. Use `--values-stdin` to save a
+JSON object. The [configuration reference](skills/delegate/references/cli-and-docs.md#plugin-userconfig-defaults--precedence)
+covers all 18 options, precedence and which values a project may tighten.
+See [Budgets](#budgets) for token, cost and quota limits.
 
-Run `claude plugin configure agy@claude-agy` to list these options, and add `--values-stdin` with a JSON object to save values; the same values are accepted through `CLAUDE_PLUGIN_OPTION_*` variables.
+**Personal project presets.** In `agy-projects.json` next to your user-level Claude
+`settings.json`, map an absolute working directory to your preferred options. For example,
 
-**Precedence (highest to lowest):** Explicit CLI flags -> `CLAUDE_PLUGIN_OPTION_*` env vars -> Project `.claude/settings*.json` (`pluginConfigs["agy@..."].options`) -> User `~/.claude/settings.json` `pluginConfigs` -> Built-in defaults.
+```json
+{
+  "/work/store": { "default_model": "gemini-4-carbon-low", "default_effort": "high", "max_tokens": "12000" }
+}
+```
 
-Project settings cannot widen what a run may do: a repository's `.claude/settings*.json` cannot set `sync_claude_permissions`, `default_transport`, `enforcement`, `auto_route` or `containment`, nor `default_agent` (an agent the repository defines would become the default), `default_model` or `default_effort` (it could pick the most expensive model and effort for every run). It can turn `default_redact` and `default_journal` on but not off, can shorten `timeout`, `stall_timeout` and `permission_answer_timeout` but not lengthen, clear or disable them (a `stall_timeout` of `0` is ignored), can lower `max_tokens` and `max_cost` and raise `min_quota` but not loosen or clear them, and its `permissions.allow` rules are reported for review rather than passed to AGY. Project `deny` and `ask` rules still apply. A warning names each ignored key.
+Use the exact working directory, including on Windows (for example `D:/work/store`).
+The supported keys are `default_model`, `default_effort`, `max_tokens`, `max_cost`,
+`min_quota`, `review_concurrency` (1–6) and `review_max_diff_chars` (2000–400000).
+Explicit review flags override review defaults. Presets load after user settings and before
+project settings. They can only tighten budgets. Check effective layers with `/agy-doctor`. Use `/agy-doctor --support`
+for the existing shareable report that omits paths, raw errors, and settings.
 
-Configured client enforcement and permission sync are floors, like containment and budgets: `--enforce agy` cannot lower `enforcement: "client"` (except on a read-only run, which never uses client enforcement), and `--sync-claude-permissions` cannot lower `sync_claude_permissions` (`off` < `all` < `deny-ask`, since `all` adds allow rules). Both are usage errors that name the configured value, and the same holds for flags passed through `task`, `fanout` or `review` after `--`. `--sync-claude-permissions off` is accepted under client enforcement, which applies the rules itself. `CLAUDE_PLUGIN_OPTION_ENFORCEMENT` and `CLAUDE_PLUGIN_OPTION_SYNC_CLAUDE_PERMISSIONS` may raise but not lower a value from user settings.
+Use an explicit CLI flag for a single run. Environment variables can override project
+defaults. Permission, containment and budget limits still apply across all layers.
 
 ## Exit Codes & Troubleshooting
 

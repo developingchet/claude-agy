@@ -1,3 +1,4 @@
+import { normalizeUsage } from './budget/usage.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -389,12 +390,28 @@ function countOf(value) {
 export function journalResultFields(envelope) {
   const env = envelope && typeof envelope === 'object' ? envelope : {};
   const fields = {};
-  const usage = env.usage && typeof env.usage === 'object' ? env.usage : null;
+  const measured = env.budget?.used;
+  const usage = measured && Number.isFinite(measured.tokens)
+    ? { ...measured, total_tokens: measured.tokens } : env.usage;
+  const cost = env.budget?.used?.cost_usd;
+  if (typeof cost === 'number' && Number.isFinite(cost) && cost >= 0) fields.estimated_cost_usd = cost;
+  if (env.budget?.usage_incomplete === true) fields.usage_incomplete = true;
+  if (env.budget?.cost_incomplete === true) fields.cost_incomplete = true;
   if (usage) {
     const kept = {};
     for (const key of USAGE_TOKEN_KEYS) {
       const n = usage[key];
       if (typeof n === 'number' && Number.isFinite(n) && n >= 0) kept[key] = Math.round(n);
+    }
+    const normalized = normalizeUsage(usage);
+    if (normalized) {
+      if (normalized.input) kept.input_tokens ??= Math.round(normalized.input);
+      if (normalized.output) kept.output_tokens ??= Math.round(normalized.output);
+      if (normalized.thinking) kept.reasoning_tokens ??= Math.round(normalized.thinking);
+      if (normalized.cache_read) kept.cached_input_tokens ??= Math.round(normalized.cache_read);
+      if (!Object.keys(kept).length || normalized.tokens > normalized.input + normalized.output || typeof usage.totalTokens === 'number') {
+        kept.total_tokens ??= Math.round(normalized.tokens);
+      }
     }
     if (Object.keys(kept).length > 0) fields.usage = kept;
   }

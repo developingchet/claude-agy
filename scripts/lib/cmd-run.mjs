@@ -353,8 +353,12 @@ export async function cmdRun(argv) {
       budgetStopped: 'budgetStopped' in run && run.budgetStopped,
       conversationId: run.result?.conversation_id ?? run.conversationId ?? null,
     });
-    const budget = budgetPlan ? budgetReport(budgetPlan) : null;
-    if (budget && (budget.limits.tokens !== null || budget.limits.cost_usd !== null) && run.promptDispatched && !budget.live) {
+    const budget = budgetPlan ? budgetReport(budgetPlan, Boolean(run.promptDispatched)) : null;
+    if (budget?.usage_incomplete) {
+      preWarnings.push('No usage was reported. Shared budgets count the entire reservation as spent.');
+    } else if (budget?.cost_incomplete) {
+      preWarnings.push('Usage has no price breakdown. Shared cost budgets count the entire reservation as spent.');
+    } else if (budget && (budget.limits.tokens !== null || budget.limits.cost_usd !== null) && run.promptDispatched && !budget.live) {
       preWarnings.push('The CLI reported no usage while the turn ran, so the token or cost budget was checked only against the final result.');
     }
     const { output, responseNonce } = prepareRunOutput(run, outcome, opts, preWarnings);
