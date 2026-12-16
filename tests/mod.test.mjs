@@ -510,7 +510,9 @@ test('Mod 1. Static VM compliance audit (zero Node globals, zero timers, zero ha
   const imports = [...src.matchAll(/^import\s[\s\S]*?from\s+['"]([^'"]+)['"]/gm)].map((m) => m[1]);
   assert.deepEqual(imports, ['./run-detail.mjs']);
   const helperSrc = fs.readFileSync(RUN_DETAIL_PATH, 'utf8');
-  assert.equal(/^\s*import\s/m.test(helperSrc), false, 'run-detail.mjs imports nothing');
+  assert.deepEqual(helperSrc.match(/^import .*$/gm), ["import { normalizeUsage } from './usage.mjs';"]);
+  const usageSrc = fs.readFileSync(path.join(REPO_ROOT, 'hooks', 'usage.mjs'), 'utf8');
+  assert.doesNotMatch(usageSrc, /^\s*import|\b(?:process|Buffer|setTimeout)\b/m);
   assert.equal(/\bimport\s*\(|\brequire\s*\(|\bBuffer\b|\beval\s*\(|\bnew\s+Function\b/.test(helperSrc), false);
   assert.equal(/\b(?:setTimeout|setInterval|clearTimeout|clearInterval)\b/.test(helperSrc), false);
   assert.equal(/\bprocess\b/.test(helperSrc), false, 'run-detail.mjs has no process references');
@@ -1714,7 +1716,7 @@ test('Mod 11a. the run detail keeps whole hunks of files no policy refused, with
   assert.equal(pathless.text, '', 'a refused write without a path clears no file');
 
   const detail = summarizeEnvelope(env);
-  assert.deepEqual(detail.usage, { input_tokens: 1200, output_tokens: 345 });
+  assert.deepEqual(detail.usage, { input_tokens: 1200, output_tokens: 345, total_tokens: 1545 });
   assert.equal(detail.policyViolations[0].decision, 'deny');
   assert.equal(detail.diffOmitted, 1);
   assert.equal(summarizeEnvelope({ ok: true, warnings: ['bidi \u202e text\u0007'] }).warnings[0], 'bidi text');

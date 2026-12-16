@@ -1,3 +1,5 @@
+import { normalizeUsage } from './usage.mjs';
+
 // Data helpers for the AGY run pane and /agy-stats: what a finished run's
 // envelope leaves for the pane to show, the bounded diff drawn from it, and
 // the text summary of the run journal. Pure functions with no engine calls,
@@ -102,9 +104,11 @@ function deniedActionList(list, limit) {
 export function pickUsage(usage) {
   if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return null;
   const out = {};
+  const n = normalizeUsage(usage);
+  if (n) out.total_tokens = Math.round(n.tokens);
   for (const [key, value] of Object.entries(usage)) {
     if (Object.keys(out).length >= DETAIL_LIMITS.usageKeys) break;
-    if (!SCALAR_KEY_RE.test(key)) continue;
+    if (!SCALAR_KEY_RE.test(key) || Object.hasOwn(out, key)) continue;
     if (typeof value === 'number' && Number.isFinite(value) && value >= 0) out[key] = Math.round(value);
   }
   return Object.keys(out).length > 0 ? out : null;
@@ -529,18 +533,10 @@ export function groupDigits(n) {
  */
 export function usageLine(usage) {
   if (!usage || typeof usage !== 'object') return '';
-  const input = usage.input_tokens ?? usage.inputTokens ?? usage.prompt_tokens;
-  const output = usage.output_tokens ?? usage.outputTokens ?? usage.completion_tokens;
-  const total = usage.total_tokens ?? usage.totalTokens
-    ?? (Number.isFinite(input) || Number.isFinite(output) ? (input ?? 0) + (output ?? 0) : undefined);
-  const parts = [];
-  if (Number.isFinite(input)) parts.push(`in ${groupDigits(input)}`);
-  if (Number.isFinite(output)) parts.push(`out ${groupDigits(output)}`);
-  if (Number.isFinite(total)) parts.push(`total ${groupDigits(total)}`);
-  if (parts.length === 0) {
-    for (const [key, value] of Object.entries(usage)) parts.push(`${key} ${groupDigits(value)}`);
-  }
-  return parts.join(' | ');
+  const normalized = normalizeUsage(usage);
+  if (!normalized) return Object.entries(usage).map(([key, value]) => key + ' ' + groupDigits(value)).join(' | ');
+  return ['in ' + groupDigits(normalized.input), 'out ' + groupDigits(normalized.output),
+    'total ' + groupDigits(normalized.tokens)].join(' | ');
 }
 
 /**
@@ -639,11 +635,7 @@ export function sessionTotals(runs, archive = null) {
   for (const run of runs) {
     const budget = run.detail?.budget ?? run.liveBudget;
     const u = run.detail?.usage;
-    const parts = [u?.input_tokens ?? u?.inputTokens ?? u?.prompt_tokens,
-      u?.output_tokens ?? u?.outputTokens ?? u?.completion_tokens,
-      u?.thinking_tokens ?? u?.thinkingTokens ?? u?.reasoning_tokens];
-    const total = budget?.used?.tokens ?? u?.total_tokens ?? u?.totalTokens ??
-      (parts.some(Number.isFinite) ? parts.reduce((n, v) => n + (Number.isFinite(v) ? v : 0), 0) : null);
+    const total = budget?.used?.tokens ?? normalizeUsage(u)?.tokens;
     if (Number.isFinite(total) && total >= 0) { measured++; tokens += total; }
     const dollars = budget?.used?.cost_usd;
     if (Number.isFinite(dollars) && dollars >= 0) { priced++; cost += dollars; }

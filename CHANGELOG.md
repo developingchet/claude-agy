@@ -2,6 +2,9 @@
 
 ## 0.1.4
 
+- Combine split usage counters before retrying, retain incomplete reservations and share normalization with the session pane.
+- Group similar findings without asserting agreement. Preserve real a/ and b/ paths and require positive exit evidence for cleanup.
+
 - Refresh the AGY 1.5.31 compatibility baseline, first-review demo and cancellation walkthrough.
 
 - Inspect a run by ID, find interrupted work and set personal review defaults.

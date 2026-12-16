@@ -86,7 +86,7 @@ test('the meter counts each step once, keeps the larger of steps and totals, and
   assert.equal(meter.snapshot().used.tokens, 500);
   assert.equal(meter.observeStep(3, { input_tokens: 450, output_tokens: 50 }), null, 'exactly at the limit is not over it');
   assert.equal(meter.snapshot().used.tokens, 1000);
-  assert.equal(meter.observeTotal({ input_tokens: 900, output_tokens: 50 }, { final: true }), null, 'a smaller total does not lower usage');
+  assert.equal(meter.observeTotal({ input_tokens: 800, output_tokens: 50 }, { final: true }), null, 'a smaller total does not lower usage');
   assert.equal(meter.observeStep(5, { output_tokens: 1 }), 'tokens');
   const snap = meter.snapshot();
   assert.equal(snap.exceeded, 'tokens');
@@ -642,4 +642,23 @@ test('a quota exactly at the minimum, or a cache exactly at its age limit, still
     assert.equal(plan.quota.source, 'cache');
     assert.equal(plan.quota.remaining_percent, 25);
   });
+});
+
+test('wrapper, hook and history share aliases and lower bounds', async () => {
+  const { sessionTotals, summarizeEnvelope } = await import('../hooks/run-detail.mjs');
+  const { journalResultFields } = await import('../scripts/lib/journal.mjs');
+  const { normalizeUsage } = await import('../scripts/lib/budget/usage.mjs');
+  for (const usage of [{ promptTokenCount: 6, candidatesTokenCount: 4, totalTokenCount: 10 },
+    { input_tokens: 6, output_tokens: 4, total_tokens: 7 }, { total: 10 }]) {
+    assert.equal(sessionTotals([{ detail: summarizeEnvelope({ usage }) }]).tokens, 10);
+    assert.equal(normalizeUsage(journalResultFields({ usage }).usage).tokens, 10);
+    assert.equal(normalizeUsage(usage).tokens, 10);
+  }
+});
+
+test('a lower final sum cannot hide an increase in one counter', () => {
+  const meter = createBudgetMeter({ limits: { ...NO_LIMITS, tokens: 1000 } });
+  meter.observeStep(1, { input_tokens: 850, output_tokens: 150 });
+  assert.equal(meter.observeTotal({ input_tokens: 900, output_tokens: 50 }, { final: true }), 'tokens');
+  assert.equal(meter.snapshot().used.tokens, 1050);
 });

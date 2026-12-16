@@ -85,7 +85,7 @@ export function usageText() {
     '  fanout --tasks <tasks.json> [--concurrency N] [--merge-plan] [--keep]',
     '                                             Run independent tasks in their own git worktrees',
     '  review --diff <base> [--reviewers <model,...>]',
-    '                                             Read-only review by several reviewers, with agreement report',
+    '                                             Read-only review by several reviewers, with similar findings grouped',
     '  route --task <text> [--json]               Recommend model, effort and mode for a task',
     '  models [--refresh]                         List available agy models (24h local cache)',
     '  agents                                     List native agy agents',

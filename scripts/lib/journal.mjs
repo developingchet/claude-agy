@@ -409,8 +409,8 @@ export function journalResultFields(envelope) {
       if (normalized.output) kept.output_tokens ??= Math.round(normalized.output);
       if (normalized.thinking) kept.reasoning_tokens ??= Math.round(normalized.thinking);
       if (normalized.cache_read) kept.cached_input_tokens ??= Math.round(normalized.cache_read);
-      if (!Object.keys(kept).length || normalized.tokens > normalized.input + normalized.output || typeof usage.totalTokens === 'number') {
-        kept.total_tokens ??= Math.round(normalized.tokens);
+      if (kept.total_tokens !== undefined || !Object.keys(kept).length || normalized.tokens > normalized.input + normalized.output || typeof usage.totalTokens === 'number') {
+        kept.total_tokens = Math.round(normalized.tokens);
       }
     }
     if (Object.keys(kept).length > 0) fields.usage = kept;

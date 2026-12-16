@@ -198,6 +198,8 @@ Limits: tools the agent runs from the home directory (`~/.local/bin`, `~/.cargo/
 
 ### Budgets
 
+Step and final reports can contain different counters. The meter uses at least the combined input, output and thinking counts, or a larger reported total. Without final usage, a live measurement is a lower bound and the shared pool retains at least the reserved share. A confirmed final zero releases the share.
+
 ```bash
 node ./scripts/agy.mjs run --prompt-file /tmp/task.md --cwd "$PWD" --max-tokens 400000 --min-quota 20
 ```
@@ -228,7 +230,7 @@ Four subcommands build on `run`. Each one starts `node scripts/agy.mjs run` as a
   ```bash
   node ./scripts/agy.mjs review --diff main --reviewers gemini-4-neon-high,gemini-4-carbon-high --focus "error handling"
   ```
-  Reviewers are AGY model names, at most six. Each reviewer runs `run --read-only` with a JSON schema for `{findings:[{file,line,severity,summary}]}`. Agreements require similar wording from different reviewers on the same file. When both lines are known they must be within three lines. Zero means unknown. This grouping is a heuristic. Inspect each reviewer's evidence. Unmatched findings remain `single_reviewer`, and matched findings with different severities also appear in `severity_conflicts`. Read-only reviewers use `stream-json`, including when the default is ACP. Review output lists omitted paths in `skipped_files`. A clean comparison returns `NO_CHANGES` (exit 0). If every change was skipped, `NO_REVIEWABLE_CHANGES` (exit 2) explains why no reviewer ran. Diff prompts exclude private paths on both sides of the comparison.
+  Reviewers are AGY model names, at most six. Each reviewer runs `run --read-only` with a JSON schema for `{findings:[{file,line,severity,summary}]}`. The `similar_findings` list groups related wording on the same file. Opposite recommendations can share words. Compare each original explanation before drawing conclusions. The legacy `agreements` array stays empty. When both lines are known they must be within three lines. Zero means unknown. This grouping is a heuristic. Inspect each reviewer's evidence. Unmatched findings remain `single_reviewer`, and matched findings with different severities also appear in `severity_conflicts`. Read-only reviewers use `stream-json`, including when the default is ACP. Review output lists omitted paths in `skipped_files`. A clean comparison returns `NO_CHANGES` (exit 0). If every change was skipped, `NO_REVIEWABLE_CHANGES` (exit 2) explains why no reviewer ran. Diff prompts exclude private paths on both sides of the comparison.
 - **`route`**: picks a model for a task.
   ```bash
   node ./scripts/agy.mjs route --task "Fix the failing parser tests" --json

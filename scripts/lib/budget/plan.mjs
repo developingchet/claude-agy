@@ -28,14 +28,15 @@ export const BUDGET_STATUS = 'BUDGET_EXCEEDED';
 export function budgetReport(plan, dispatched = true) {
   const snapshot = plan.meter.snapshot();
   const unknown = dispatched && !plan.meter.observed();
-  const costUnknown = plan.limits.cost_usd !== null && (unknown || snapshot.used.cost_usd === null);
+  const partial = dispatched && snapshot.live && !plan.meter.finalObserved();
+  const costUnknown = plan.limits.cost_usd !== null && (unknown || partial || snapshot.used.cost_usd === null);
   return {
     ...snapshot,
     used: unknown
       ? { tokens: null, input_tokens: null, output_tokens: null, thinking_tokens: null, cache_read_tokens: null, cost_usd: null }
       : snapshot.used,
     measurement: !dispatched ? 'not_started' : unknown ? 'unknown' : snapshot.live ? 'live' : 'final',
-    ...(unknown ? { usage_incomplete: true } : {}),
+    ...(unknown || partial ? { usage_incomplete: true } : {}),
     ...(costUnknown ? { cost_incomplete: true } : {}),
     ...(plan.price ? { price: plan.price } : {}),
     ...(plan.quota ? { quota: plan.quota } : {}),

@@ -24,6 +24,20 @@ export function killNeedsStartTime(baseName) {
   return BWRAP_NAME_RE.test(baseName);
 }
 
+/** A denied or unsupported probe is not evidence that the PID exited. */
+export function confirmedGone(pid, probe = process.kill) {
+  try { probe(pid, 0); } catch (err) { return err?.code === 'ESRCH'; }
+  return false;
+}
+
+async function waitForExit(pid) {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    if (confirmedGone(pid)) return true;
+    if (attempt < 5) await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  return false;
+}
+
 export async function cmdKillPid(rest = []) {
   const { args: rawArgs, pretty } = stripFormatFlags(rest, false);
   const args = [];
@@ -71,6 +85,10 @@ export async function cmdKillPid(rest = []) {
     }
   }
   await killProcessTree({ pid, exitCode: null, signalCode: null, kill() {} });
+  if (!await waitForExit(pid)) {
+    emitJson({ ok: false, status: 'UNCONFIRMED', exit_code: EXIT.AGY_FAILED, pid }, pretty);
+    return EXIT.AGY_FAILED;
+  }
   emitJson({ ok: true, status: 'KILLED', exit_code: EXIT.SUCCESS, pid }, pretty);
   return EXIT.SUCCESS;
 }
@@ -148,49 +166,22 @@ export async function cmdKillPids(rest = []) {
   if (process.platform === 'win32' && approved.length > 0) {
     const args = ['/F', '/T'];
     for (const pid of approved) args.push('/PID', String(pid));
-    const res = spawnSync(TASKKILL_EXE, args, {
+    spawnSync(TASKKILL_EXE, args, {
       shell: false, windowsHide: true, encoding: 'utf8', timeout: 900,
     });
-    if (res.status === 0) {
-      killed.push(...approved);
-    } else if (trusted) {
-      // taskkill exits non-zero when any PID is already gone, though it still
-      // kills the rest. Report only what is verifiably gone; the caller keeps
-      // the rest as orphans instead of waiting on slow per-PID kills.
-      // Never send a second termination signal to a PID from the old snapshot.
-      try {
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
-      } catch {}
-      for (const pid of approved) {
-        let alive = false;
-        try {
-          process.kill(pid, 0);
-          alive = true;
-        } catch (err) {
-          alive = err?.code === 'EPERM';
-        }
-        if (alive) skipped.push({ pid, reason: 'still-running' });
-        else killed.push(pid);
-      }
-    } else {
-      for (const pid of approved) {
-        await killProcessTree({ pid, exitCode: null, signalCode: null, kill() {} });
-        killed.push(pid);
-      }
-    }
+    // Even a successful command must be followed by a liveness check.
+    // Never signal a PID again from an old identity snapshot.
+    await Promise.all(approved.map(async (pid) => {
+      if (await waitForExit(pid)) killed.push(pid);
+      else skipped.push({ pid, reason: 'exit-unconfirmed' });
+    }));
   } else {
     const pending = new Set(approved);
     await Promise.all(approved.map(async (pid) => {
       await killProcessTree({ pid, exitCode: null, signalCode: null, kill() {} });
       // Sending a signal alone is not proof of exit. Never signal a second time
       // while polling, and keep a PID with ambiguous permissions unresolved.
-      for (let attempt = 0; attempt < 6; attempt++) {
-        try { process.kill(pid, 0); } catch (err) {
-          if (err?.code === 'ESRCH') { pending.delete(pid); killed.push(pid); return; }
-          break;
-        }
-        if (attempt < 5) await new Promise(resolve => setTimeout(resolve, 20));
-      }
+      if (await waitForExit(pid)) { pending.delete(pid); killed.push(pid); }
     }));
     // A parent synchronously waiting for this helper cannot reap a dead child
     // until we return. A zombie still has a PID but can no longer execute.
@@ -207,6 +198,6 @@ export async function cmdKillPids(rest = []) {
       for (const pid of pending) skipped.push({ pid, reason: 'still-running' });
     }
   }
-  emitJson({ ok: true, status: 'KILLED', exit_code: EXIT.SUCCESS, killed, skipped }, pretty);
+  emitJson({ ok: true, status: skipped.length ? 'PARTIAL' : 'KILLED', exit_code: EXIT.SUCCESS, killed, skipped }, pretty);
   return EXIT.SUCCESS;
 }

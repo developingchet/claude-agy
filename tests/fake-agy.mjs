@@ -1299,7 +1299,7 @@ async function runScenario() {
     model,
     response: env.FAKE_AGY_RESPONSE ?? 'Task completed successfully.',
     structured_output: env.FAKE_AGY_STRUCTURED_JSON ? JSON.parse(env.FAKE_AGY_STRUCTURED_JSON) : null,
-    usage: env.FAKE_AGY_NO_USAGE === '1' ? undefined : stepUsage ?? { input_tokens: 10, output_tokens: 5 },
+    usage: env.FAKE_AGY_NO_USAGE === '1' ? undefined : env.FAKE_AGY_FINAL_USAGE_JSON ? JSON.parse(env.FAKE_AGY_FINAL_USAGE_JSON) : stepUsage ?? { input_tokens: 10, output_tokens: 5 },
   });
   process.exit(0);
 }

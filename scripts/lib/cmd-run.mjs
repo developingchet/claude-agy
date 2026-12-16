@@ -355,7 +355,9 @@ export async function cmdRun(argv) {
     });
     const budget = budgetPlan ? budgetReport(budgetPlan, Boolean(run.promptDispatched)) : null;
     if (budget?.usage_incomplete) {
-      preWarnings.push('No usage was reported. Shared budgets count the entire reservation as spent.');
+      preWarnings.push(budget.measurement === 'unknown'
+        ? 'No usage was reported. Shared budgets count the entire reservation as spent.'
+        : 'Only live usage was reported. Shared budgets retain at least the entire reservation.');
     } else if (budget?.cost_incomplete) {
       preWarnings.push('Usage has no price breakdown. Shared cost budgets count the entire reservation as spent.');
     } else if (budget && (budget.limits.tokens !== null || budget.limits.cost_usd !== null) && run.promptDispatched && !budget.live) {

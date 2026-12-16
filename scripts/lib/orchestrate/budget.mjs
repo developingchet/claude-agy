@@ -116,6 +116,12 @@ export function createSharedBudget(opts) {
       if (!active || !r) return;
       running.delete(r.id);
       const u = childUsage(envelope);
+      // Incomplete run measurements are lower bounds. Nested tasks have
+      // already retained the affected share and must not be charged twice.
+      if (envelope?.budget?.usage_incomplete && envelope.budget.measurement === 'live') {
+        if (r.tokens !== null) u.tokens = Math.max(u.tokens ?? 0, r.tokens);
+        if (r.cost_usd !== null) u.cost_usd = Math.max(u.cost_usd ?? 0, r.cost_usd);
+      }
       // Nested tasks have already charged missing reservations in their totals.
       if (envelope?.budget?.usage_incomplete) usageUnknown = true;
       if (envelope?.budget?.cost_incomplete) costUnknown = true;

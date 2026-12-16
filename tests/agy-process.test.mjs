@@ -272,3 +272,11 @@ test('53. killProcessTree leaves an exited child alone, and kill-pid/kill-pids r
     if (isPidAlive(sleeper.pid)) { try { process.kill(sleeper.pid, 'SIGKILL'); } catch {} }
   }
 });
+
+test('only definitive absence confirms a stopped PID', async () => {
+  const { confirmedGone } = await import('../scripts/lib/cmd-kill.mjs');
+  for (const code of ['ESRCH', 'EPERM', 'EACCES', 'EINVAL', 'UNKNOWN']) {
+    assert.equal(confirmedGone(42, () => { throw Object.assign(new Error(), { code }); }), code === 'ESRCH');
+  }
+  assert.equal(confirmedGone(42, () => true), false);
+});
