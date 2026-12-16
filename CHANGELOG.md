@@ -7,7 +7,7 @@
 - Inspect a run by ID, find interrupted work and set personal review defaults.
 - Reduce migration checkpoint serialization and separate run state transitions from engine calls.
 
-- Load the batch cleanup handler directly on session end to reduce startup time on mounted drives.
+- Load the batch cleanup handler directly on session end and allow up to five seconds for identity checks and termination, subject to the host deadline.
 - Keep missing usage distinct from zero, propagate incomplete shared budgets and label estimated costs.
 - Preserve late child PIDs, require confirmation before reporting cancellation, and retain partial migration details on final save failures.
 - Match reviews by subject as well as location, and normalize token aliases in run history.

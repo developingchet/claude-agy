@@ -1326,6 +1326,7 @@ test('Mod 5b. session.end writes cancel files and terminates all active runs in 
       const batchCalls = h.processRuns.filter((r) => r.argv.includes('kill-pids'));
       assert.equal(batchCalls.length, 1, 'session.end must use a single batched kill-pids call');
       assert.equal(path.basename(batchCalls[0].argv[1]), 'cleanup.mjs');
+      assert.equal(batchCalls[0].init.timeoutMs, 5000, 'allow for a cold identity snapshot and one batch stop');
       assert.ok(batchCalls[0].argv.includes(String(first.pid)));
       assert.ok(batchCalls[0].argv.includes(String(second.pid)));
 

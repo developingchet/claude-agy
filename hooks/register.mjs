@@ -1425,9 +1425,11 @@ async function cleanupAbortedRun($, run, finalStatus = 'aborted', neverStarted =
   return { confirmed: result.stopped === 1, agentId: run.agentId, pid: run.agyPid };
 }
 
-async function cleanupAllActiveRuns($, budgetMs = 1450) {
+// A cold Windows identity snapshot alone can take 3 s. Give the batch the
+// same bounded window as a single cancellation, subject to the host deadline.
+async function cleanupAllActiveRuns($) {
   const active = Object.values(await readRuns($)).filter((run) => run && (isActiveRun(run) || run.status === 'orphaned'));
-  return stopTrackedRuns($, active, budgetMs, 'aborted');
+  return stopTrackedRuns($, active, KILL_TIMEOUT_MS, 'aborted');
 }
 
 function formatTrackedRunLine(run) {
@@ -1456,7 +1458,7 @@ async function handleAgyStatusCommand($, rawArgs) {
   }
 
   if (action === 'cleanup') {
-    const summary = await cleanupAllActiveRuns($, KILL_TIMEOUT_MS);
+    const summary = await cleanupAllActiveRuns($);
     const lines = [];
     if (summary.attempted === 0) {
       lines.push('AGY run cleanup: no active or orphaned runs.');
