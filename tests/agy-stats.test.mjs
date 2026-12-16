@@ -172,3 +172,35 @@ test('stats subcommand: window, workspace filter, JSON output and refused flags'
     assert.match(help.stdout, /^Usage: node agy\.mjs stats/);
   });
 });
+
+test('stats keep camelCase counters without arbitrary payloads', () => {
+  assert.deepEqual(journalResultFields({ usage: { inputTokens: 120, outputTokens: 30, note: 'private' } }).usage,
+    { input_tokens: 120, output_tokens: 30 });
+});
+
+test('journal retains estimated cost and missing-usage coverage without keeping text', () => {
+  const usage = journalResultFields({ budget: { used: { tokens: 45, cost_usd: 0.002, text: 'private' } } });
+  assert.equal(usage.estimated_cost_usd, 0.002);
+  assert.equal(JSON.stringify(usage).includes('private'), false);
+  assert.equal(journalResultFields({ budget: { usage_incomplete: true } }).usage_incomplete, true);
+});
+
+test('runs inspects by exact ID and finds interruptions before limiting results', async () => {
+  await withTempDir(async dir => {
+    const env = { CLAUDE_AGY_CACHE_DIR: dir };
+    writeJournal(dir, [
+      { run_id: 'old', status: 'RUNNING', conversation_id: '--bad' },
+      { run_id: 'stop', status: 'ORPHANED', conversation_id: 'valid.1' },
+      { run_id: 'done', status: 'SUCCESS', duration_ms: 33 },
+    ]);
+    const pending = await runWrapperAsync(['runs', '--incomplete', '--limit', '1'], { env });
+    assert.deepEqual(pending.json.runs.map(r => r.run_id), ['stop']);
+    assert.match(pending.json.runs[0].recovery, /Once stopped/);
+    const one = await runWrapperAsync(['runs', '--id', 'old'], { env });
+    assert.equal(one.json.runs[0].conversation_id, null);
+    assert.match(one.json.runs[0].recovery, /No resume ID/);
+    const done = await runWrapperAsync(['runs', '--id=done'], { env });
+    assert.equal(done.json.runs[0].duration_ms, 33);
+    assert.equal(done.json.runs[0].recovery, null);
+  });
+});

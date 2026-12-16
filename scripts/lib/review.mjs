@@ -218,6 +218,7 @@ export function collectGitDiffContext({
   };
 
   const privatePaths = new Set();
+  const changedPaths = new Set();
 
   // List names without rename detection before asking Git for any patch.
   // Both sides of a rename, including a deletion from the base, get checked.
@@ -232,6 +233,7 @@ export function collectGitDiffContext({
         privatePaths.add(name);
         continue;
       }
+      changedPaths.add(name);
       const depth = name.split('/').length;
       if (!byDepth.has(depth)) byDepth.set(depth, []);
       byDepth.get(depth).push(name);
@@ -381,6 +383,7 @@ export function collectGitDiffContext({
     base_ref: baseRef,
     diff_text: combined,
     included_untracked: includedUntracked,
+    changed_paths: [...changedPaths, ...includedUntracked],
     skipped_files: skippedFiles,
     truncated,
     bytes: Buffer.byteLength(combined, 'utf8'),

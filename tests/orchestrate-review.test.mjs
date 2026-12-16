@@ -6,7 +6,7 @@ import test from 'node:test';
 import { aggregateFindings, normalizeFindings } from '../scripts/lib/orchestrate/second-opinion.mjs';
 import { initGitRepo, makeTempDir, removeTempDir, runWrapperAsync } from './helpers/agy-harness.mjs';
 
-test('findings on the same file and nearby lines from different reviewers agree', () => {
+test('findings on the same file and nearby lines from different reviewers are grouped by wording', () => {
   const result = aggregateFindings([
     { reviewer: 'r1', findings: [
       { file: 'src/a.js', line: 10, severity: 'high', summary: 'Null dereference when config is missing' },
@@ -21,13 +21,13 @@ test('findings on the same file and nearby lines from different reviewers agree'
       { file: 'src/b.js', line: null, severity: 'low', summary: 'unused import of fs' },
     ] },
   ]);
-  assert.equal(result.agreements.length, 2);
-  const crash = result.agreements[0];
+  assert.equal(result.similar_findings.length, 2);
+  const crash = result.similar_findings[0];
   assert.equal(crash.file, 'src/a.js');
   assert.equal(crash.severity, 'critical');
   assert.deepEqual(crash.severities, ['critical', 'high']);
   assert.deepEqual(crash.reviewers, ['r1', 'r2']);
-  assert.deepEqual(result.agreements[1].reviewers, ['r1', 'r3']);
+  assert.deepEqual(result.similar_findings[1].reviewers, ['r1', 'r3']);
   assert.deepEqual(result.severity_conflicts.map((c) => c.file), ['src/a.js']);
   assert.deepEqual(result.single_reviewer.map((c) => [c.file, c.reviewers]), [['src/a.js', ['r1']], ['src/c.js', ['r2']]]);
 });
@@ -42,7 +42,7 @@ test('reviewer output is normalised and malformed entries are dropped', () => {
     { file: 'c.js', line: -1, severity: 'low', summary: 'negative line' },
   ] }), [
     { file: 'src/a.js', line: 4, severity: 'high', summary: 'x' },
-    { file: 'src/b.js', line: null, severity: 'info', summary: 'y' },
+    { file: 'b/src/b.js', line: null, severity: 'info', summary: 'y' },
     { file: 'c.js', line: null, severity: 'low', summary: 'negative line' },
   ]);
 });
@@ -59,7 +59,7 @@ async function withReviewRepo(fn) {
   }
 }
 
-test('review sends the same diff to every reviewer read-only and reports agreement', async () => {
+test('review sends the same diff to every reviewer read-only and reports similar findings', async () => {
   await withReviewRepo(async ({ repo, record }) => {
     fs.appendFileSync(path.join(repo, 'app.js'), 'export const y = x / 0;\n');
     const res = await runWrapperAsync([
@@ -76,8 +76,8 @@ test('review sends the same diff to every reviewer read-only and reports agreeme
     assert.equal(res.code, 0, res.stdout + res.stderr);
     assert.equal(res.json.status, 'SUCCESS');
     assert.deepEqual(res.json.reviewers.map((r) => [r.id, r.ok, r.finding_count]), [['gemini-4-hydrogen-low', true, 1], ['gemini-4-carbon-low', true, 1]]);
-    assert.equal(res.json.agreements.length, 1);
-    assert.deepEqual(res.json.agreements[0].reviewers, ['gemini-4-hydrogen-low', 'gemini-4-carbon-low']);
+    assert.equal(res.json.similar_findings.length, 1);
+    assert.deepEqual(res.json.similar_findings[0].reviewers, ['gemini-4-hydrogen-low', 'gemini-4-carbon-low']);
     const recorded = JSON.parse(fs.readFileSync(record, 'utf8'));
     assert.equal(recorded.argv[recorded.argv.indexOf('--mode') + 1], 'plan');
     assert.ok(recorded.argv.includes('--json-schema'));
@@ -143,4 +143,44 @@ test('review reports binary-only changes and lists omissions alongside reviewabl
     assert.deepEqual(mixed.json.skipped_files, only.json.skipped_files);
     assert.equal(mixed.json.reviewers.length, 1);
   });
+});
+
+test('line zero is unknown and unrelated nearby findings stay independent', () => {
+  for (const line of [0, 31]) {
+    const findings = (summary, n) => normalizeFindings({ findings: [{ file: 'a.js', line: n, summary }] });
+    const a = findings('Invoice rounding', line);
+    if (!line) assert.equal(a[0].line, null);
+    const result = aggregateFindings([{ reviewer: 'a', findings: a }, { reviewer: 'b', findings: findings('Guest handling', line && line + 1) }]);
+    assert.equal(result.similar_findings.length, 0);
+  }
+});
+
+test('similar summaries cannot bridge distinct reports or differently cased paths', () => {
+  const row = (reviewer, file, summary) => ({ reviewer, findings: [{ file, summary, line: 1, severity: 'low' }] });
+  const result = aggregateFindings([
+    row('one', 'A.js', 'invoice rounding'),
+    row('two', 'A.js', 'invoice rounding customer address'),
+    row('three', 'A.js', 'customer address'),
+    row('four', 'a.js', 'invoice rounding'),
+  ]);
+  assert.deepEqual(result.similar_findings.map(g => g.reviewers), [['one', 'two']]);
+  assert.equal(result.single_reviewer.length, 2);
+});
+
+test('similarity preserves contrary evidence, Unicode and real a/ and b/ directories', () => {
+  const paths = new Set(['a/index.ts', 'b/index.ts', 'index.ts', 'src/i.ts']);
+  const row = (reviewer, file, summary) => ({ reviewer, findings: normalizeFindings({ findings: [{ file, summary, line: 11 }] }, paths) });
+  const result = aggregateFindings([
+    row('a', 'a/index.ts', 'Round invoice total up'),
+    row('b', 'b/index.ts', 'Round invoice total down'),
+    row('a', 'src/i.ts', 'Apply tax before discount'),
+    row('b', 'b/src/i.ts', 'Apply tax after discount'),
+    row('a', 'index.ts', 'Ошибка обработки скидки'),
+    row('b', 'index.ts', 'Ошибка обработки скидки'),
+  ]);
+  assert.deepEqual(result.agreements, []);
+  assert.equal(result.similar_findings.length, 2);
+  assert.deepEqual(result.single_reviewer.map(g => g.file), ['a/index.ts', 'b/index.ts']);
+  assert.deepEqual(result.similar_findings.find(g => g.file === 'src/i.ts').summaries.map(s => s.summary),
+    ['Apply tax before discount', 'Apply tax after discount']);
 });

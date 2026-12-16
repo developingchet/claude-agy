@@ -380,6 +380,8 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
     /** @type {number | null} */ max_tokens: null,
     /** @type {number | null} */ max_cost: null,
     /** @type {number | null} */ min_quota: null,
+    /** @type {number | null} */ review_concurrency: null,
+    /** @type {number | null} */ review_max_diff_chars: null,
   };
 
   const applyBudgetOption = (key, val, label, sourceLabel) => {
@@ -565,6 +567,10 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
   const fileLayers = [];
   if (userSettingsPath) {
     fileLayers.push({ kind: 'user', filePath: userSettingsPath });
+    // These overrides are read only next to the user's settings, never from a checkout.
+    if (cwd && includeProjectSettings) {
+      fileLayers.push({ kind: 'preset', filePath: path.join(path.dirname(userSettingsPath), 'agy-projects.json') });
+    }
   }
   if (projectSettingsPath && (!userSettingsPath || normPath(userSettingsPath) !== normPath(projectSettingsPath))) {
     fileLayers.push({ kind: 'project', filePath: projectSettingsPath });
@@ -576,6 +582,32 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
   for (const layer of fileLayers) {
     const doc = readPluginSettingsFile(layer.filePath, warnings);
     if (!doc) continue;
+    if (layer.kind === 'preset') {
+      const exact = Object.keys(doc).find(key => path.isAbsolute(key) && normPath(path.resolve(key)) === normPath(path.resolve(cwd)));
+      if (!exact) continue;
+      const preset = doc[exact];
+      const allowed = new Set(['default_model', 'default_effort', 'max_tokens', 'max_cost', 'min_quota',
+        'review_concurrency', 'review_max_diff_chars']);
+      if (!preset || typeof preset !== 'object' || Array.isArray(preset) || Object.keys(preset).some(key => !allowed.has(key))) {
+        fail(`Invalid AGY project preset. Allowed keys: ${[...allowed].join(', ')}.`);
+      }
+      const { review_concurrency, review_max_diff_chars, ...options } = preset;
+      const keys = applyOptionMap(options, 'user project preset');
+      if (review_concurrency !== undefined) {
+        const value = validateNonNegInt(review_concurrency, 'review_concurrency', { max: 6, rangeDesc: '1 to 6' });
+        if (value < 1) fail('review_concurrency must be 1 to 6');
+        parsed.review_concurrency = value;
+        keys.push('review_concurrency');
+      }
+      if (review_max_diff_chars !== undefined) {
+        const value = validateNonNegInt(review_max_diff_chars, 'review_max_diff_chars', { max: 400000, rangeDesc: '2000 to 400000' });
+        if (value < 2000) fail('review_max_diff_chars must be 2000 to 400000');
+        parsed.review_max_diff_chars = value;
+        keys.push('review_max_diff_chars');
+      }
+      sources.push({ kind: layer.kind, path: layer.filePath, plugin_key: 'agy', keys });
+      continue;
+    }
     const match = extractPluginConfigOptions(doc);
     if (!match) continue;
     const appliedKeys = applyOptionMap(match.options, `${layer.kind}:${layer.filePath}`, {

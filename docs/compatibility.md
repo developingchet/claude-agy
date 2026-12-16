@@ -10,7 +10,7 @@ A mode marked "refused" is one the wrapper offers but turns down on the recorded
 
 | CLI | Version tested | Recorded | Read-only | Write | ACP | Client enforcement | Sandbox | OS containment | Known issues |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Antigravity (`agy`) | 1.5.25 | 2026-12-07, win32 | yes | yes (Auto) | yes (Auto only) | yes | Auto mode's terminal sandbox on write runs; `agy acp --sandbox` under client enforcement | bwrap (Linux/WSL2); docker refused | [4](#known-issues) |
+| Antigravity (`agy`) | 1.5.31 | 2026-12-16, win32 | yes | yes (Auto) | yes (Auto only) | yes | Auto mode's terminal sandbox on write runs; `agy acp --sandbox` under client enforcement | bwrap (Linux/WSL2); docker refused | [4](#known-issues) |
 
 ## Capabilities
 

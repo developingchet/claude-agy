@@ -1,6 +1,6 @@
 import { EXIT, emitJson, fail, stripFormatFlags } from './cli.mjs';
 import { resolveCacheDirForIo, validateDirectoryPath } from './host-env.mjs';
-import { listRuns } from './journal.mjs';
+import { isConversationId, listRuns } from './journal.mjs';
 import { validateNonNegInt } from './plugin-config.mjs';
 
 const RUN_STATUSES = new Set([
@@ -10,6 +10,9 @@ const RUN_STATUSES = new Set([
   'ABORTED', 'ORPHANED', 'BUDGET_EXCEEDED',
 ]);
 
+// A missing final record alone cannot establish that the child exited.
+const unfinished = new Set(['RUNNING', 'ORPHANED', 'ABORTED', 'KILLED', 'EXTERNAL_KILL_OR_OOM', 'TIMEOUT', 'CANCELED']);
+
 export async function cmdRuns(rest = []) {
   const { args, pretty } = stripFormatFlags(rest, Boolean(process.stdout.isTTY));
   /** @type {string | null} */
@@ -17,6 +20,8 @@ export async function cmdRuns(rest = []) {
   /** @type {string | null} */
   let statusFilter = null;
   let limit = 20;
+  let id = '';
+  let incomplete = false;
   for (let i = 0; i < args.length; i += 1) {
     const tok = args[i];
     if (!tok.startsWith('-')) fail(`Unexpected argument for runs: ${tok}`);
@@ -28,7 +33,12 @@ export async function cmdRuns(rest = []) {
       i += 1;
       return args[i];
     };
-    if (flag === '--cwd') {
+    if (flag === '--id') {
+      id = nextVal();
+      if (!isConversationId(id)) fail('Invalid --id. Copy a run ID from the journal.');
+    } else if (tok === '--incomplete') {
+      incomplete = true;
+    } else if (flag === '--cwd') {
       cwdFilter = validateDirectoryPath(nextVal(), '--cwd');
     } else if (flag === '--limit') {
       limit = validateNonNegInt(nextVal(), '--limit', { rangeDesc: 'an integer >= 0' });
@@ -44,7 +54,17 @@ export async function cmdRuns(rest = []) {
     }
   }
   const cacheDir = resolveCacheDirForIo();
-  const runs = cacheDir ? listRuns(cacheDir, { cwd: cwdFilter, limit, status: statusFilter }) : [];
+  const history = cacheDir ? listRuns(cacheDir, { cwd: cwdFilter, limit: Infinity, status: statusFilter }) : [];
+  const runs = history.filter(entry => (!id || entry.run_id === id)
+    && (!incomplete || unfinished.has(entry.status))).slice(0, limit).map(entry => {
+    if (!id && !incomplete) return entry;
+    const pending = unfinished.has(entry.status);
+    const resume = isConversationId(entry.conversation_id) ? entry.conversation_id : null;
+    return { ...entry, conversation_id: resume, recovery: pending
+      ? 'Check /agy-status and inspect local changes before retrying. '
+        + (resume ? 'Once stopped, resume in the original directory.' : 'No resume ID recorded. Review work before starting again.')
+      : null };
+  });
   emitJson({ ok: true, status: 'SUCCESS', exit_code: EXIT.SUCCESS, runs }, pretty);
   return EXIT.SUCCESS;
 }

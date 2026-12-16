@@ -64,6 +64,9 @@ test('children that start together split what is left, and unused shares return 
   assert.equal(none.report(), null);
   assert.throws(() => createSharedBudget({ budgetTokens: null, budgetCost: 'lots' }), /--budget-cost/);
   assert.deepEqual(childUsage(null), { tokens: null, cost_usd: null });
+  for (const bad of [-1, NaN, Infinity]) {
+    assert.deepEqual(childUsage({ budget: { used: { tokens: bad, cost_usd: bad } } }), { tokens: null, cost_usd: null });
+  }
 });
 
 test('a child whose usage cannot be read is counted as having spent its whole share', () => {
@@ -181,7 +184,72 @@ test('review splits the budget between reviewers and skips those it cannot fund'
     assert.deepEqual(res.json.reviewers.map((r) => r.status), ['SUCCESS', 'SUCCESS', 'NOT_STARTED']);
     assert.deepEqual(res.json.reviewers.slice(0, 2).map((r) => r.budget.limits.tokens), [1200, 600]);
     assert.deepEqual(res.json.budget.skipped, ['gemini-4-neon-low']);
-    assert.equal(res.json.agreements.length, 1);
+    assert.equal(res.json.similar_findings.length, 1);
     assert.ok(res.json.warnings.some((w) => /review budget stopped a reviewer or kept one from starting/.test(w)));
   });
+});
+
+import { createBudgetMeter } from '../scripts/lib/budget/usage.mjs';
+import { budgetReport } from '../scripts/lib/budget/plan.mjs';
+
+test('missing measurements consume their reservation through nested tasks, explicit zero does not', () => {
+  for (const kind of ['unknown', 'zero', 'not_started', 'total']) {
+    const limits = { tokens: 1000, cost_usd: 0.01, min_quota_percent: null };
+    const meter = createBudgetMeter({ limits, rates: { input: 1, output: 10, thinking: 10, cache_read: 0.1 } });
+    if (kind === 'zero') meter.observeTotal({ input_tokens: 0 }, { final: true });
+    if (kind === 'total') meter.observeTotal({ total_tokens: 500 }, { final: true });
+    const inner = createSharedBudget({ budgetTokens: 1000, budgetCost: '0.01' });
+    const outer = createSharedBudget({ budgetTokens: 1000, budgetCost: '0.01' });
+    inner.settle(inner.reserve(), { budget: budgetReport({ limits, meter }, kind !== 'not_started') });
+    outer.settle(outer.reserve(), { budget: inner.report() });
+    assert.equal(Boolean(outer.report().usage_incomplete), kind === 'unknown');
+    assert.equal(Boolean(outer.report().cost_incomplete), ['unknown', 'total'].includes(kind));
+    assert.equal(outer.report().remaining.tokens, kind === 'total' ? 500 : kind === 'unknown' ? 0 : 1000);
+    assert.equal(Boolean(outer.reserve()), ['zero', 'not_started'].includes(kind));
+  }
+});
+
+test('a successful wrapper result without telemetry cannot fund another attempt', async () => {
+  await withRepo(async ({ dir, repo, cache }) => {
+    const prompt = path.join(dir, 'prompt.md');
+    fs.writeFileSync(prompt, 'Small task');
+    const pool = createSharedBudget({ budgetTokens: 1000 });
+    const reservation = pool.reserve();
+    const result = await runWrapperAsync(
+      ['run', '--prompt-file', prompt, '--cwd', repo, '--no-git-diff', ...pool.runArgs(reservation)],
+      { env: { FAKE_AGY_NO_USAGE: '1', CLAUDE_AGY_CACHE_DIR: cache } },
+    );
+    assert.equal(result.json.status, 'SUCCESS');
+    assert.equal(result.json.budget.measurement, 'unknown');
+    assert.equal(result.json.budget.used.tokens, null);
+    pool.settle(reservation, result.json);
+    assert.equal(pool.report().usage_incomplete, true);
+    assert.equal(pool.reserve(), null);
+  });
+});
+
+test('a final output counter combines with step input before any retry', async () => {
+  await withRepo(async ({ dir, repo }) => {
+    const res = await runWrapperAsync(['task', '--prompt', 'Check', '--cwd', repo, '--verify', failingCheck(dir),
+      '--retries', '1', '--budget-tokens', '1000', '--compact'], { env: {
+      FAKE_AGY_STEP_USAGE_JSON: '[{"input_tokens":600}]', FAKE_AGY_FINAL_USAGE_JSON: '{"output_tokens":550}',
+    } });
+    assert.equal(res.code, EXIT.BUDGET_EXCEEDED);
+    assert.equal(res.json.attempts.length, 1);
+    assert.equal(res.json.budget.used.tokens, 1150);
+    assert.equal(res.json.budget.remaining.tokens, 0);
+  });
+});
+
+test('a step without a final measurement retains its share once, even when nested', () => {
+  const limits = { tokens: 500, cost_usd: null, min_quota_percent: null };
+  const meter = createBudgetMeter({ limits });
+  meter.observeStep(1, { input_tokens: 30 });
+  const inner = createSharedBudget({ budgetTokens: 500 });
+  const outer = createSharedBudget({ budgetTokens: 1000 });
+  inner.settle(inner.reserve(), { budget: budgetReport({ limits, meter }) });
+  outer.settle(outer.reserve(2), { budget: inner.report() });
+  assert.equal(inner.reserve(), null);
+  assert.equal(outer.report().usage_incomplete, true);
+  assert.equal(outer.reserve().tokens, 500);
 });

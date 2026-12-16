@@ -1,3 +1,5 @@
+import { normalizeUsage } from './usage.mjs';
+
 // Data helpers for the AGY run pane and /agy-stats: what a finished run's
 // envelope leaves for the pane to show, the bounded diff drawn from it, and
 // the text summary of the run journal. Pure functions with no engine calls,
@@ -102,9 +104,11 @@ function deniedActionList(list, limit) {
 export function pickUsage(usage) {
   if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return null;
   const out = {};
+  const n = normalizeUsage(usage);
+  if (n) out.total_tokens = Math.round(n.tokens);
   for (const [key, value] of Object.entries(usage)) {
     if (Object.keys(out).length >= DETAIL_LIMITS.usageKeys) break;
-    if (!SCALAR_KEY_RE.test(key)) continue;
+    if (!SCALAR_KEY_RE.test(key) || Object.hasOwn(out, key)) continue;
     if (typeof value === 'number' && Number.isFinite(value) && value >= 0) out[key] = Math.round(value);
   }
   return Object.keys(out).length > 0 ? out : null;
@@ -132,7 +136,7 @@ function pickScalars(source) {
  * A run's token and cost budget as the wrapper reports it (`limits`, `used`,
  * `exceeded`), in the envelope's `budget` or a `budget` progress event.
  * @param {unknown} budget
- * @returns {{limits: Record<string, string | number | boolean> | null, used: Record<string, string | number | boolean> | null, exceeded: string | null} | null}
+ * @returns {{limits: Record<string, string | number | boolean> | null, used: Record<string, string | number | boolean> | null, exceeded: string | null, measurement?: string} | null}
  */
 export function summarizeBudget(budget) {
   if (!budget || typeof budget !== 'object' || Array.isArray(budget)) return null;
@@ -141,7 +145,9 @@ export function summarizeBudget(budget) {
   const used = pickScalars(b.used);
   const exceeded = typeof b.exceeded === 'string' && b.exceeded ? cleanText(b.exceeded, 60) : null;
   if (!limits && !used && !exceeded) return null;
-  return { limits, used, exceeded };
+  const measurement = b.measurement === 'unknown' || b.measurement === 'live' ||
+    b.measurement === 'final' || b.measurement === 'not_started' ? b.measurement : null;
+  return { limits, used, exceeded, ...(measurement ? { measurement } : {}) };
 }
 
 /**
@@ -153,11 +159,12 @@ export function budgetLine(budget) {
   if (!budget) return '';
   const fmt = (/** @type {Record<string, unknown> | null} */ o) => Object.entries(o ?? {})
     .filter(([, v]) => v !== null && v !== undefined)
-    .map(([k, v]) => `${k} ${typeof v === 'number' && Number.isInteger(v) ? groupDigits(v) : v}`)
+    .map(([k, v]) => `${k === 'cost_usd' && o === budget.used ? 'estimated USD' : k} ${typeof v === 'number' && Number.isInteger(v) ? groupDigits(v) : v}`)
     .join(', ');
   const parts = [];
   const used = fmt(budget.used);
   const limits = fmt(budget.limits);
+  if (budget.measurement) parts.push(`usage ${budget.measurement}`);
   if (used) parts.push(`used ${used}`);
   if (limits) parts.push(`limits ${limits}`);
   if (budget.exceeded) parts.push(`exceeded ${budget.exceeded}`);
@@ -526,18 +533,10 @@ export function groupDigits(n) {
  */
 export function usageLine(usage) {
   if (!usage || typeof usage !== 'object') return '';
-  const input = usage.input_tokens ?? usage.inputTokens ?? usage.prompt_tokens;
-  const output = usage.output_tokens ?? usage.outputTokens ?? usage.completion_tokens;
-  const total = usage.total_tokens ?? usage.totalTokens
-    ?? (Number.isFinite(input) || Number.isFinite(output) ? (input ?? 0) + (output ?? 0) : undefined);
-  const parts = [];
-  if (Number.isFinite(input)) parts.push(`in ${groupDigits(input)}`);
-  if (Number.isFinite(output)) parts.push(`out ${groupDigits(output)}`);
-  if (Number.isFinite(total)) parts.push(`total ${groupDigits(total)}`);
-  if (parts.length === 0) {
-    for (const [key, value] of Object.entries(usage)) parts.push(`${key} ${groupDigits(value)}`);
-  }
-  return parts.join(' | ');
+  const normalized = normalizeUsage(usage);
+  if (!normalized) return Object.entries(usage).map(([key, value]) => key + ' ' + groupDigits(value)).join(' | ');
+  return ['in ' + groupDigits(normalized.input), 'out ' + groupDigits(normalized.output),
+    'total ' + groupDigits(normalized.tokens)].join(' | ');
 }
 
 /**
@@ -622,4 +621,232 @@ export function formatStatsReport(parsed) {
   }
   if (parsed.journal?.truncated) lines.push('Only the newest part of a large journal was read.');
   return lines.join('\n');
+}
+
+/** Add the retained records to completed turns already evicted from the pane.
+ * @param {any[]} runs
+ * @param {{tracked:number, measured:number, tokens:number|null, priced:number, estimated_usd:number|null}|null} [archive]
+ */
+export function sessionTotals(runs, archive = null) {
+  let measured = archive?.measured ?? 0;
+  let tokens = archive?.tokens ?? 0;
+  let priced = archive?.priced ?? 0;
+  let cost = archive?.estimated_usd ?? 0;
+  for (const run of runs) {
+    const budget = run.detail?.budget ?? run.liveBudget;
+    const u = run.detail?.usage;
+    const total = budget?.used?.tokens ?? normalizeUsage(u)?.tokens;
+    if (Number.isFinite(total) && total >= 0) { measured++; tokens += total; }
+    const dollars = budget?.used?.cost_usd;
+    if (Number.isFinite(dollars) && dollars >= 0) { priced++; cost += dollars; }
+  }
+  return { tracked: runs.length + (archive?.tracked ?? 0), measured, tokens: measured ? tokens : null, priced, estimated_usd: priced ? Number(cost.toFixed(6)) : null,
+    unresolved: runs.filter(run => run.status === 'orphaned').length };
+}
+
+// Run lifecycle, cancellation reconciliation and progress events.
+// Bound the transcript shown in the run pane.
+export const RUN_TRANSCRIPT_LINES = 40;
+const MAX_TRACKED_RUNS = 50;
+
+// Characters that render as nothing or as blank space without being
+// whitespace: control and format characters (bidirectional marks, zero-width
+// characters, the Arabic letter mark U+061C, tag characters U+E0000-E007F),
+// line and paragraph separators, variation selectors, combining marks that
+// show nothing, and the Hangul and Braille blanks. Characters above U+FFFF
+// are matched as surrogate pairs.
+const HIDDEN_CHAR_RE = /[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb]|\udb40[\udc00-\udc7f\udd00-\uddef]|\ud804[\udcbd\udccd]|\ud80d[\udc30-\udc3f]|\ud82f[\udca0-\udca3]|\ud834[\udd73-\udd7a]/g;
+// Runs of more than three blanks are shown as a count, so a long run cannot
+// push the rest of a command out of view.
+const BLANK_RUN_RE = /[ \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]{4,}/g;
+
+// Invisible characters become visible escapes and long blank runs a marked
+// count, so a request cannot forge lines or hide text in the approval
+// question.
+export function visibleText(text) {
+  return String(text)
+    .replace(/\r\n|\r|\n/g, ' \u23CE ')
+    .replace(HIDDEN_CHAR_RE, (c) => {
+      const cp = c.codePointAt(0) ?? 0;
+      return cp > 0xffff ? `\\u{${cp.toString(16)}}` : `\\u${cp.toString(16).padStart(4, '0')}`;
+    })
+    .replace(BLANK_RUN_RE, (run) => ` [${run.length} blanks] `);
+}
+
+export function approvalTarget(approval) {
+  const paths = Array.isArray(approval.paths) ? approval.paths.filter((p) => typeof p === 'string') : [];
+  let target = approval.command || approval.url || '';
+  if (!target && paths.length > 0) {
+    const more = Number.isFinite(approval.path_count) && approval.path_count > paths.length ? ` and ${approval.path_count - paths.length} more` : '';
+    target = `${paths.join(', ')}${more}`;
+  }
+  if (!target) target = approval.path || '';
+  const tool = visibleText(approval.tool || 'tool');
+  return target ? `${tool}: ${visibleText(target)}` : tool;
+}
+
+export function pruneCompletedRuns(runs, maxEntries = MAX_TRACKED_RUNS) {
+  const keys = Object.keys(runs);
+  if (keys.length <= maxEntries) return runs;
+  const completed = [];
+  for (const key of keys) {
+    const entry = runs[key];
+    if (!entry || (entry.status !== 'running' && entry.status !== 'starting' && entry.status !== 'orphaned')) {
+      completed.push({ key, ts: Number.isFinite(entry?.updatedAt) ? entry.updatedAt : 0 });
+    }
+  }
+  const excess = keys.length - maxEntries;
+  if (excess <= 0 || completed.length === 0) return runs;
+  completed.sort((a, b) => a.ts - b.ts);
+  const toDrop = new Set(completed.slice(0, excess).map((c) => c.key));
+  const pruned = {};
+  for (const key of keys) {
+    if (!toDrop.has(key)) pruned[key] = runs[key];
+  }
+  return pruned;
+}
+
+// Store the rollup with the records in one compare-and-set operation. Read
+// pre-upgrade sessions in their original map form until the first eviction.
+export function unpackRunState(value) {
+  if (value?.schema === 2 && value.records && value.archived) return value;
+  return { records: value && typeof value === 'object' ? value : {}, archived: null };
+}
+
+export function nextRunState(value, mutator) {
+  const { records, archived } = unpackRunState(value);
+  const changed = mutator(records);
+  const retired = [];
+  for (const [id, prior] of Object.entries(records)) {
+    if (!prior || isActiveRun(prior) || prior.status === 'orphaned') continue;
+    const next = changed[id];
+    if (!next || next.status === 'starting' || next.turnId !== prior.turnId) retired.push(prior);
+  }
+  const kept = pruneCompletedRuns(changed);
+  for (const [id, record] of Object.entries(changed)) {
+    if (record && !Object.hasOwn(kept, id)) retired.push(record);
+  }
+  if (!archived && !retired.length) return kept;
+  return { schema: 2, records: kept, archived: sessionTotals(retired, archived) };
+}
+
+export function isActiveRun(run) {
+  return run.status === 'running' || run.status === 'starting';
+}
+
+// `<pid>@<start ms>` lets kill-pids refuse a PID the OS has since reused.
+export function killPidSpec(run) {
+  const started = run.agyStartedAt;
+  return Number.isSafeInteger(started) && started > 0 ? `${run.agyPid}@${started}` : String(run.agyPid);
+}
+
+export function sameRun(cur, run) {
+  return cur && cur.turnId === run.turnId && cur.startedAt === run.startedAt
+    && cur.cancelFile === run.cancelFile;
+}
+
+export function settleTrackedStops(all, active, signaled, confirmed, now, finalStatus, neverStarted) {
+  const stopped = new Set();
+  const unresolved = [];
+  const next = { ...all };
+  for (const run of active) {
+    const cur = all[run.agentId];
+    const same = sameRun(cur, run);
+    const tracked = same && (isActiveRun(cur) || cur.status === 'orphaned');
+    const unchanged = tracked && cur.agyPid === run.agyPid && cur.agyStartedAt === run.agyStartedAt;
+    const killed = unchanged && (neverStarted && !cur.agyPid || confirmed?.has(cur.agyPid));
+    if (killed) stopped.add(run.agentId);
+    else unresolved.push({ agentId: run.agentId, pid: same ? cur.agyPid : run.agyPid });
+    if (!tracked) continue;
+    const pending = !killed && !cur.agyPid && signaled.has(run.agentId);
+    next[run.agentId] = {
+      ...cur,
+      status: killed ? finalStatus : 'orphaned',
+      phase: killed ? (finalStatus === 'aborted' ? 'aborted' : 'done') : pending ? 'cancellation_requested' : 'orphaned',
+      cancelRequestedAt: signaled.has(run.agentId) ? now : cur.cancelRequestedAt ?? null,
+      activeTool: killed ? null : cur.activeTool ?? null,
+      agyPid: killed ? null : cur.agyPid ?? null,
+      agyStartedAt: killed ? null : cur.agyStartedAt ?? null,
+      updatedAt: now,
+    };
+  }
+  return { next, stopped, unresolved };
+}
+
+export function applyProgressEvent(currentRun, ev) {
+  const next = { ...currentRun, updatedAt: Date.now() };
+  const transcriptLine = progressEventToThinkingText(ev);
+  if (transcriptLine) {
+    next.transcript = [...(Array.isArray(currentRun.transcript) ? currentRun.transcript : []), transcriptLine.trim()]
+      .slice(-RUN_TRANSCRIPT_LINES);
+  }
+  if (ev.event === 'child_pid' && Number.isInteger(ev.pid) && ev.pid > 0) {
+    next.agyPid = ev.pid;
+    next.agyStartedAt = Number.isSafeInteger(ev.started_at) && ev.started_at > 0 ? ev.started_at : null;
+  } else if (ev.event === 'init') {
+    next.phase = 'init';
+    if (ev.model) next.model = ev.model;
+    if (ev.conversation_id) next.conversationId = ev.conversation_id;
+    if (ev.transport) next.transport = ev.transport;
+    if (ev.mode) next.mode = ev.mode;
+  } else if (ev.event === 'tool') {
+    next.phase = 'tool';
+    if (Number.isFinite(ev.step_index)) next.steps = Math.max(next.steps || 0, ev.step_index);
+    next.lastTool = ev.name || next.lastTool || null;
+    next.activeTool = ev.state === 'ACTIVE' ? (ev.name || 'tool') : null;
+    if (typeof ev.preview === 'string' && ev.preview) next.lastPreview = ev.preview;
+  } else if (ev.event === 'subagent') {
+    next.phase = 'subagent';
+    if (Number.isFinite(ev.count)) next.subagentCount = ev.count;
+    if (Number.isFinite(ev.active)) next.subagentActive = ev.active;
+  } else if (ev.event === 'budget') {
+    next.liveBudget = summarizeBudget(ev);
+  } else if (ev.event === 'heartbeat') {
+    if (Number.isFinite(ev.elapsed_ms)) next.elapsedMs = ev.elapsed_ms;
+    if (Number.isFinite(ev.steps)) next.steps = Math.max(next.steps || 0, ev.steps);
+  } else if (ev.event === 'permission_request') {
+    next.pendingApproval = {
+      id: typeof ev.id === 'string' ? ev.id : '',
+      tool: ev.tool || 'tool',
+      command: typeof ev.command === 'string' ? ev.command : '',
+      path: typeof ev.path === 'string' ? ev.path : '',
+      url: typeof ev.url === 'string' ? ev.url : '',
+    };
+  } else if (ev.event === 'permission_resolved') {
+    if (!next.pendingApproval || next.pendingApproval.id === ev.id) next.pendingApproval = null;
+  } else if (ev.event === 'done') {
+    next.phase = 'done';
+    next.pendingApproval = null;
+    next.activeTool = null;
+    next.agyPid = null;
+    next.agyStartedAt = null;
+    next.status = ev.exit_code === 0 ? 'done' : 'error';
+    if (Number.isFinite(ev.duration_ms)) next.durationMs = ev.duration_ms;
+    if (Number.isInteger(ev.exit_code)) next.exitCode = ev.exit_code;
+  }
+  return next;
+}
+
+export function progressEventToThinkingText(ev) {
+  if (ev.event === 'init') {
+    const mode = ev.mode || 'auto';
+    const model = ev.model ? ` | ${ev.model}` : '';
+    const transport = ev.transport ? ` | ${ev.transport}` : '';
+    return `[AGY ${mode}${model}${transport}] session initialized\n`;
+  }
+  if (ev.event === 'tool') {
+    const step = Number.isFinite(ev.step_index) ? `step ${ev.step_index}` : 'step';
+    const preview = ev.preview ? `: ${ev.preview}` : '';
+    return `[AGY ${step}] ${ev.name || 'tool'} (${ev.state || 'ACTIVE'})${preview}\n`;
+  }
+  if (ev.event === 'subagent') {
+    return `[AGY subagents] ${ev.active ?? 0}/${ev.count ?? 0} active\n`;
+  }
+  if (ev.event === 'permission_request') {
+    return `[AGY approval] waiting for the person: ${approvalTarget(ev)}\n`;
+  }
+  if (ev.event === 'permission_resolved') {
+    return `[AGY approval] ${ev.decision === 'allow' ? 'allowed' : 'denied'} (${ev.source || 'person'})\n`;
+  }
+  return '';
 }

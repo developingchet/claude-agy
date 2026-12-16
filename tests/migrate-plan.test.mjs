@@ -336,3 +336,32 @@ test('partial migration terminal output identifies completed work, backup and sc
     assert.ok(output.includes('--status --home ' + shellQuote(options.home) + ' --gemini-config ' + shellQuote(options.geminiConfig)));
   }
 });
+
+import { buildMigrationPlan } from '../scripts/lib/migrate/build-plan.mjs';
+import { executeMigrationPlan } from '../scripts/lib/migrate/apply.mjs';
+
+test('a failed final manifest write reports partial changes and recovery metadata', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    const options = parseCliArgs(['--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir]);
+    const plan = buildMigrationPlan(options);
+    const outcome = executeMigrationPlan(plan, options, {
+      afterSteps() { plan.paths.manifestPath = root; },
+    });
+    assert.equal(outcome.apply_state, 'partial');
+    assert.ok(outcome.applied_changes.length > 0);
+    assert.ok(Object.hasOwn(outcome, 'backup_dir'));
+  });
+});
+
+test('indexed manifest updates keep file ownership and replace a repeated path in place', async () => {
+  const { recordCreatedFile, recordModifiedFile } = await import('../scripts/lib/migrate/manifest.mjs');
+  const manifest = { created_files: [], modified_files: [] };
+  const created = new Map(), modified = new Map();
+  for (const hash of ['first', 'second']) {
+    recordCreatedFile(manifest, 'created', hash, created);
+    recordModifiedFile(manifest, 'existing', hash, 'overwritten', modified);
+  }
+  assert.deepEqual(manifest.created_files, [{ path: path.resolve('created'), sha256: 'second' }]);
+  assert.deepEqual(manifest.modified_files, [{ path: path.resolve('existing'), sha256: 'second', action: 'overwritten' }]);
+});

@@ -23,10 +23,21 @@ export const BUDGET_STATUS = 'BUDGET_EXCEEDED';
 
 /**
  * @param {BudgetPlan} plan
+ * @param {boolean} dispatched Whether a prompt was sent to the provider.
  */
-export function budgetReport(plan) {
+export function budgetReport(plan, dispatched = true) {
+  const snapshot = plan.meter.snapshot();
+  const unknown = dispatched && !plan.meter.observed();
+  const partial = dispatched && snapshot.live && !plan.meter.finalObserved();
+  const costUnknown = plan.limits.cost_usd !== null && (unknown || partial || snapshot.used.cost_usd === null);
   return {
-    ...plan.meter.snapshot(),
+    ...snapshot,
+    used: unknown
+      ? { tokens: null, input_tokens: null, output_tokens: null, thinking_tokens: null, cache_read_tokens: null, cost_usd: null }
+      : snapshot.used,
+    measurement: !dispatched ? 'not_started' : unknown ? 'unknown' : snapshot.live ? 'live' : 'final',
+    ...(unknown || partial ? { usage_incomplete: true } : {}),
+    ...(costUnknown ? { cost_incomplete: true } : {}),
     ...(plan.price ? { price: plan.price } : {}),
     ...(plan.quota ? { quota: plan.quota } : {}),
   };
@@ -39,7 +50,7 @@ export function budgetReport(plan) {
  */
 function refuseForQuota(plan, message) {
   plan.meter.refuse();
-  throw new CliError(message, EXIT.BUDGET_EXCEEDED, BUDGET_STATUS, { budget: budgetReport(plan) });
+  throw new CliError(message, EXIT.BUDGET_EXCEEDED, BUDGET_STATUS, { budget: budgetReport(plan, false) });
 }
 
 /**

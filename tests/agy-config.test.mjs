@@ -657,3 +657,30 @@ test('project settings can shorten time limits but not lengthen or disable them,
     assert.equal(addedLimits.parsed.stall_timeout, 300, 'a project may add a stall watchdog the user left off');
   });
 });
+
+test('project presets are exact, user-owned, budget tightening only and cannot change enforcement', async () => {
+  await withTempDir(async root => {
+    const env = { CLAUDE_CONFIG_DIR: root, CLAUDE_AGY_TEST_ISOLATED: '1' };
+    const cwd = path.join(root, 'project');
+    const file = path.join(root, 'agy-projects.json');
+    fs.mkdirSync(cwd);
+    fs.writeFileSync(path.join(root, 'settings.json'), JSON.stringify({ pluginConfigs: { agy: { options: { max_tokens: '300' } } } }));
+    fs.writeFileSync(file, JSON.stringify({ [cwd]: { default_model: 'flash', max_tokens: '700', default_effort: 'low' } }));
+    const cfg = loadPluginUserConfig({ cwd, env });
+    assert.equal(cfg.resolved.default_model, 'flash');
+    assert.equal(cfg.parsed.max_tokens, 300);
+    assert.equal(cfg.sources.at(-1).kind, 'preset');
+    assert.equal(loadPluginUserConfig({ cwd: root, env }).resolved.default_model, '');
+    assert.equal(loadPluginUserConfig({ cwd, env, includeProjectSettings: false }).resolved.default_model, '');
+    fs.writeFileSync(file, JSON.stringify({ [cwd]: { review_concurrency: '2', review_max_diff_chars: '6000' } }));
+    const review = loadPluginUserConfig({ cwd, env }).parsed;
+    assert.equal(review.review_concurrency, 2);
+    assert.equal(review.review_max_diff_chars, 6000);
+    for (const bad of [{ review_concurrency: 0 }, { review_max_diff_chars: 400001 }]) {
+      fs.writeFileSync(file, JSON.stringify({ [cwd]: bad }));
+      assert.throws(() => loadPluginUserConfig({ cwd, env }), /review_/);
+    }
+    fs.writeFileSync(file, JSON.stringify({ [cwd]: { enforcement: 'agy' } }));
+    assert.throws(() => loadPluginUserConfig({ cwd, env }), /Invalid AGY project preset/);
+  });
+});

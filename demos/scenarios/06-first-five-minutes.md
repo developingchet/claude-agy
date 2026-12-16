@@ -2,7 +2,9 @@
 
 ![Local install, AGY doctor success, and the first read-only review](../first-five-minutes.gif)
 
-**Recording:** 23s narrated excerpt. Observed: doctor exited 0 and the reviewer returned the coupon finding.
+**Reconstruction for 0.1.4.** The 23-second walkthrough uses a local install,
+an excerpt from the support report and a real read-only review on Claude Code 2.1.348.
+The example recorded 38,171 tokens with no price estimate. Counts depend on context.
 
 **Goal:** show a clean install, a zero-quota doctor success, and one real review.
 
@@ -21,7 +23,7 @@ Open a new session in a copy of the checkout fixture. Leave all plugin options u
 ## Prompts and commands
 
 ```text
-/agy-doctor
+/agy-doctor --support
 ```
 
 Then:
@@ -30,27 +32,20 @@ Then:
 Have AGY review checkout.mjs as a read-only subagent. What goes wrong with a 25% coupon?
 ```
 
-## Beats
-
-The times below pace a full take. The published GIF is a 23-second narrated excerpt of it, so its own timing is shorter.
+## What to watch for
 
 | Time | Screen |
 | --- | --- |
-| 0–8s | The local marketplace install succeeds |
-| 8–15s | A new session opens in the fixture |
-| 15–25s | `/agy-doctor` prints `AGY doctor: OK (exit 0)` |
-| 25–40s | The review prompt is entered; `agy:reviewer` returns the coupon finding |
-| 40–48s | `/agy-runs` shows one successful run |
-| 48–50s | End caption: “install, doctor, first review” |
+| 0–6s | Install from a local checkout and open a new session. |
+| 6–11s | The support report shows a successful configuration and model check. |
+| 11–17s | The reviewer identifies the coupon bug in the fixture. |
+| 17–23s | `/agy-status` shows completion, measured tokens and an unknown cost. |
 
 ## Pass condition
 
-- Installation succeeds from the local marketplace path.
-- Doctor exits 0 with `ok: true` and `status: SUCCESS`.
-- The reviewer identifies the wrong formula and the file.
-- `/agy-runs` contains the corresponding run.
-
-A green install alone is not the success criterion; the review must return the finding.
+Check that the reviewer finds the incorrect formula and exits successfully.
+The measured and priced run counts should match the available telemetry.
+Use `/agy-runs` for journal details when journaling is enabled.
 
 ## Sanitize
 

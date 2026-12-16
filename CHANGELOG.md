@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.4
+
+- Combine split usage counters before retrying, retain incomplete reservations and share normalization with the session pane.
+- Group similar findings without asserting agreement. Preserve real a/ and b/ paths and require positive exit evidence for cleanup.
+
+- Refresh the AGY 1.5.31 compatibility baseline, first-review demo and cancellation walkthrough.
+
+- Inspect a run by ID, find interrupted work and set personal review defaults.
+- Reduce migration checkpoint serialization and separate run state transitions from engine calls.
+
+- Load the batch cleanup handler directly on session end and allow up to five seconds for identity checks and termination, subject to the host deadline.
+- Keep missing usage distinct from zero, propagate incomplete shared budgets and label estimated costs.
+- Preserve late child PIDs, require confirmation before reporting cancellation, and retain partial migration details on final save failures.
+- Match reviews by subject as well as location, and normalize token aliases in run history.
+- Keep cumulative native usage when a follow-up replaces a run or old details leave the pane.
+- Add session usage coverage, content-free status JSON and exact-directory presets in user configuration.
+
 ## 0.1.3
 
 ### Fixed

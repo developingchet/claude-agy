@@ -3,9 +3,9 @@
   "clis": {
     "agy": {
       "display_name": "Antigravity",
-      "recorded_at": "2026-12-07",
+      "recorded_at": "2026-12-16",
       "platform": "win32",
-      "version": "1.5.25",
+      "version": "1.5.31",
       "help_ok": true,
       "help_args": [
         "--help"

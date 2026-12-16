@@ -189,9 +189,12 @@ export function saveManifest(manifestPath, manifest) {
   manifest.updated_at = new Date().toISOString();
   // Sign exactly what a later read parses back.
   const { integrity: _unused, ...body } = manifest;
-  const data = JSON.parse(JSON.stringify(body));
-  const signed = { ...data, integrity: { algorithm: MANIFEST_MAC_ALGORITHM, mac: computeManifestMac(context.key, data) } };
-  atomicWriteFileSync(manifestPath, `${JSON.stringify(signed, null, 2)}\n`, { mode: 0o600 });
+  // Serialize the growing body once. Preserve JSON's treatment of omitted fields
+  // and sign the exact value a reader will recover, as in earlier manifests.
+  const json = JSON.stringify(body, null, 2);
+  const integrity = { algorithm: MANIFEST_MAC_ALGORITHM, mac: computeManifestMac(context.key, JSON.parse(json)) };
+  const suffix = JSON.stringify({ integrity }, null, 2).slice(1);
+  atomicWriteFileSync(manifestPath, `${json.slice(0, -2)},${suffix}\n`, { mode: 0o600 });
 }
 
 export function ensureDirTracked(dirPath, manifest, manifestPath) {
@@ -281,15 +284,18 @@ export function createBackupSnapshot(backupsRoot, targetPaths, roots = []) {
   };
 }
 
-export function recordCreatedFile(manifest, filePath, hash) {
+/** @param {Map<string, any> | null} [index] */
+export function recordCreatedFile(manifest, filePath, hash, index = null) {
   const resolved = path.resolve(filePath);
   const norm = normalizePathForCompare(resolved);
-  const existing = manifest.created_files.find((f) => normalizePathForCompare(f.path) === norm);
+  const existing = index ? index.get(norm) : manifest.created_files.find((f) => normalizePathForCompare(f.path) === norm);
   if (existing) {
     existing.sha256 = hash;
     delete existing.unverified;
   } else {
-    manifest.created_files.push({ path: resolved, sha256: hash });
+    const record = { path: resolved, sha256: hash };
+    manifest.created_files.push(record);
+    index?.set(norm, record);
   }
 }
 
@@ -309,18 +315,21 @@ export function reverifyRecord(manifest, filePath, hash) {
   }
 }
 
-export function recordModifiedFile(manifest, filePath, hash, action = 'overwritten') {
+/** @param {Map<string, any> | null} [index] */
+export function recordModifiedFile(manifest, filePath, hash, action = 'overwritten', index = null) {
   if (!Array.isArray(manifest.modified_files)) {
     manifest.modified_files = [];
   }
   const resolved = path.resolve(filePath);
   const norm = normalizePathForCompare(resolved);
-  const existing = manifest.modified_files.find((f) => normalizePathForCompare(f.path) === norm);
+  const existing = index ? index.get(norm) : manifest.modified_files.find((f) => normalizePathForCompare(f.path) === norm);
   if (existing) {
     existing.sha256 = hash;
     existing.action = action;
     delete existing.unverified;
   } else {
-    manifest.modified_files.push({ path: resolved, sha256: hash, action });
+    const record = { path: resolved, sha256: hash, action };
+    manifest.modified_files.push(record);
+    index?.set(norm, record);
   }
 }

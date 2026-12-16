@@ -13,7 +13,7 @@
  * @property {number} output
  * @property {number} thinking
  * @property {number} cache_read
- * @property {number} tokens   input + output + thinking, or the reported total when only a total is given
+ * @property {number} tokens   input + output + thinking, or a higher total when the breakdown is incomplete
  */
 
 /**
@@ -31,59 +31,8 @@
  * @property {number} cache_read  USD per million cache-read tokens
  */
 
-const INPUT_KEYS = ['input_tokens', 'inputTokens', 'prompt_tokens', 'promptTokens', 'promptTokenCount', 'input'];
-const OUTPUT_KEYS = ['output_tokens', 'outputTokens', 'completion_tokens', 'completionTokens', 'candidatesTokenCount', 'output'];
-const THINKING_KEYS = [
-  'thinking_tokens', 'thinkingTokens', 'thought_tokens', 'thoughtTokens', 'thoughtsTokenCount',
-  'reasoning_tokens', 'reasoningTokens', 'reasoning_output_tokens', 'reasoning',
-];
-const CACHE_READ_KEYS = [
-  'cache_read_tokens', 'cacheReadTokens', 'cached_input_tokens', 'cachedInputTokens', 'cachedReadTokens',
-  'cache_read_input_tokens', 'cachedContentTokenCount',
-];
-const TOTAL_KEYS = ['total_tokens', 'totalTokens', 'totalTokenCount', 'total'];
-
-/**
- * @param {Record<string, unknown>} obj
- * @param {string[]} keys
- * @returns {number | null}
- */
-function pick(obj, keys) {
-  for (const key of keys) {
-    const v = obj[key];
-    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return v;
-  }
-  return null;
-}
-
-/**
- * Normalise one usage report. Returns null when it carries no token counter
- * (for example an ACP context-size update with only `used` and `size`).
- * @param {unknown} raw
- * @returns {TokenUsage | null}
- */
-export function normalizeUsage(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const obj = /** @type {Record<string, unknown>} */ (raw);
-  const input = pick(obj, INPUT_KEYS);
-  const output = pick(obj, OUTPUT_KEYS);
-  const thinking = pick(obj, THINKING_KEYS);
-  let cacheRead = pick(obj, CACHE_READ_KEYS);
-  const cache = obj.cache;
-  if (cacheRead === null && cache && typeof cache === 'object' && !Array.isArray(cache)) {
-    cacheRead = pick(/** @type {Record<string, unknown>} */ (cache), ['read']);
-  }
-  const total = pick(obj, TOTAL_KEYS);
-  if (input === null && output === null && thinking === null && total === null) return null;
-  const counted = (input ?? 0) + (output ?? 0) + (thinking ?? 0);
-  return {
-    input: input ?? 0,
-    output: output ?? 0,
-    thinking: thinking ?? 0,
-    cache_read: cacheRead ?? 0,
-    tokens: input === null && output === null && thinking === null ? /** @type {number} */ (total) : counted,
-  };
-}
+import { normalizeUsage } from '../../../hooks/usage.mjs';
+export { normalizeUsage };
 
 /** @returns {TokenUsage} */
 function zeroUsage() {
@@ -116,7 +65,9 @@ function maxUsage(a, b) {
     output: Math.max(a.output, b.output),
     thinking: Math.max(a.thinking, b.thinking),
     cache_read: Math.max(a.cache_read, b.cache_read),
-    tokens: Math.max(a.tokens, b.tokens),
+    // Final and step reports can provide complementary parts of one total.
+    tokens: Math.max(a.tokens, b.tokens, Math.max(a.input, b.input)
+      + Math.max(a.output, b.output) + Math.max(a.thinking, b.thinking)),
   };
 }
 
@@ -157,17 +108,16 @@ export function createBudgetMeter({ limits, rates = null }) {
   /** @type {Map<string, TokenUsage>} */
   const steps = new Map();
   let total = zeroUsage();
+  let sum = zeroUsage();
+  let observed = false;
+  let finalObserved = false;
   let live = false;
   /** @type {'tokens' | 'cost' | 'min_quota' | null} */
   let exceeded = null;
   /** @type {((snapshot: BudgetSnapshot) => void)[]} */
   const listeners = [];
 
-  const used = () => {
-    let sum = zeroUsage();
-    for (const u of steps.values()) sum = addUsage(sum, u);
-    return maxUsage(sum, total);
-  };
+  const used = () => maxUsage(sum, total);
 
   const check = () => {
     if (exceeded) return exceeded;
@@ -188,7 +138,7 @@ export function createBudgetMeter({ limits, rates = null }) {
         output_tokens: u.output,
         thinking_tokens: u.thinking,
         cache_read_tokens: u.cache_read,
-        cost_usd: rates ? estimateCostUsd(u, rates) : null,
+        cost_usd: rates && u.tokens <= u.input + u.output + u.thinking ? estimateCostUsd(u, rates) : null,
       },
       exceeded,
       live,
@@ -208,7 +158,9 @@ export function createBudgetMeter({ limits, rates = null }) {
    */
   const observe = (apply, final) => {
     if (!apply()) return exceeded;
+    observed = true;
     if (!final) live = true;
+    else finalObserved = true;
     const result = check();
     changed();
     return result;
@@ -224,6 +176,15 @@ export function createBudgetMeter({ limits, rates = null }) {
       return observe(() => {
         const u = normalizeUsage(raw);
         if (!u) return false;
+        const old = steps.get(String(key));
+        if (old) {
+          sum.input -= old.input;
+          sum.output -= old.output;
+          sum.thinking -= old.thinking;
+          sum.cache_read -= old.cache_read;
+          sum.tokens -= old.tokens;
+        }
+        sum = addUsage(sum, u);
         steps.set(String(key), u);
         return true;
       }, false);
@@ -245,6 +206,8 @@ export function createBudgetMeter({ limits, rates = null }) {
       exceeded = 'min_quota';
       changed();
     },
+    observed: () => observed,
+    finalObserved: () => finalObserved,
     exceeded: () => exceeded,
     snapshot,
     /** @param {(snapshot: BudgetSnapshot) => void} fn */
