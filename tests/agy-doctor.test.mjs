@@ -424,7 +424,7 @@ test('48. Actionable recovery hints on common failure paths', async () => {
 
     const permRo = await runWrapperAsync(
       ['run', '--read-only', '--cwd', dir, '--prompt-file', promptFile],
-      { cwd: dir, env: baseEnv({ FAKE_AGY_SCENARIO: 'permission_denied_actions', CLAUDE_AGY_CACHE_DIR: cacheDir }) },
+      { cwd: dir, env: baseEnv({ FAKE_AGY_SCENARIO: 'permission_denied_stopped', CLAUDE_AGY_CACHE_DIR: cacheDir }) },
     );
     assert.equal(permRo.code, EXIT.PERMISSION_DENIED);
     assert.match(permRo.json.error, /--read-only/i);
@@ -432,7 +432,7 @@ test('48. Actionable recovery hints on common failure paths', async () => {
 
     const permAuto = await runWrapperAsync(
       ['run', '--cwd', dir, '--prompt-file', promptFile],
-      { cwd: dir, env: baseEnv({ FAKE_AGY_SCENARIO: 'permission_denied_actions', CLAUDE_AGY_CACHE_DIR: cacheDir }) },
+      { cwd: dir, env: baseEnv({ FAKE_AGY_SCENARIO: 'permission_denied_stopped', CLAUDE_AGY_CACHE_DIR: cacheDir }) },
     );
     assert.equal(permAuto.code, EXIT.PERMISSION_DENIED);
     assert.match(permAuto.json.error, /Hint:.*settings\.json/i);

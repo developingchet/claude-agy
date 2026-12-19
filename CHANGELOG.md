@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.5
+
+### Fixed
+
+- A run that AGY completed after refusing one of its actions (a `SUCCESS` result with output, child exit `0` or a salvaged result) is reported as `SUCCESS` with exit `0` instead of `PERMISSION_DENIED`. The envelope keeps `denied_actions` and adds a warning with the number of refused actions. Exit `15` now means the run did not complete because of a refusal.
+
 ## 0.1.4
 
 - Combine split usage counters before retrying, retain incomplete reservations and share normalization with the session pane.
