@@ -906,6 +906,21 @@ async function runScenario() {
     process.exit(0);
   }
 
+  // The refusal ended the turn: AGY reports an ERROR result and exits non-zero.
+  if (scenario === 'permission_denied_stopped') {
+    writeJsonLine({ event: 'init', conversation_id: 'conv-perm-c', model });
+    writeJsonLine({ event: 'step_update', step: 1, status: 'running' });
+    writeJsonLine({
+      event: 'result',
+      status: 'ERROR',
+      conversation_id: 'conv-perm-c',
+      model,
+      denied_actions: ['run_command'],
+      response: 'Stopped when the command was denied.',
+    });
+    process.exit(1);
+  }
+
   if (scenario === 'permission_soft_denied_empty') {
     writeJsonLine({ event: 'init', conversation_id: 'conv-perm-b', model });
     process.stderr.write('jetski: no output produced — a tool required permission, so it was auto-denied\n');

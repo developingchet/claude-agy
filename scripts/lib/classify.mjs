@@ -32,6 +32,21 @@ const QUOTA_RESPONSE_RE = /(?:individual\s+)?quota\s+(?:reached|exceeded|exhaust
 const MODEL_UNAVAILABLE_RE = /(?:model[^\n]*not found|model[^\n]*unavailable|Available models:)/i;
 export const CLI_FLAG_ERROR_RE = /(?:Usage of agy|flag provided but not defined|unknown flag|invalid value\b[^\n]*\bfor flag)/i;
 
+/**
+ * The warning for a run that completed after AGY refused one or more of its
+ * actions. The refused actions themselves stay in `denied_actions`.
+ *
+ * @param {number} count  Entries in `denied_actions`; 0 when only a headless denial notice was seen.
+ * @returns {string}
+ */
+function completedDenialWarning(count) {
+  const plural = count > 1 ? 's' : '';
+  const refused = count > 0
+    ? `AGY refused ${count} action${plural} (see denied_actions)`
+    : 'AGY reported a refused action';
+  return `${refused}; the run continued past the refusal and completed. The response may lack what the refused action${plural} would have provided.`;
+}
+
 export function classifyOutcome(ctx) {
   const {
     canceled, autoUnavailable, autoUnavailableReason, initMissing, timedOut, timeoutKind,
@@ -123,6 +138,14 @@ export function classifyOutcome(ctx) {
   const softDenied = strongDenialNotice
     || (((!salvaged && childExitCode !== 0) || !hasOutput) && /permission[^\n]*denied/i.test(stderrText));
   if (deniedActions.length > 0 || softDenied) {
+    // A refused tool call does not end an AGY turn: the model can keep going
+    // and finish. Such a run is reported as a success with a warning; a
+    // refusal only fails the run when the run did not complete.
+    const completed = result?.status === 'SUCCESS' && hasOutput && (childExitCode === 0 || salvaged)
+      && (!parsedSchema || validateJsonSchema(structuredOutput, parsedSchema).valid);
+    if (completed) {
+      return { status: 'SUCCESS', exitCode: EXIT.SUCCESS, error: null, warning: completedDenialWarning(deniedActions.length) };
+    }
     const permError = readOnly
       ? 'Action denied by AGY read-only policy. Hint: Narrow the request, retry without tools when the task can be answered from the prompt, or add --allow-url only when the task needs a URL fetch. Do not drop --read-only to retry the same action.'
       : 'Action denied by AGY permission policy. Hint: Check ~/.gemini/antigravity-cli/settings.json, admin_settings.json, or --sync-claude-permissions rules for blocking deny/ask entries.';

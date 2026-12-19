@@ -4,7 +4,7 @@ description: "Routes AGY, Antigravity, and Gemini delegation requests from users
 license: MIT
 compatibility: "Requires Node.js >=22, authenticated agy (>=1.3.5 Linux/macOS/WSL; >=1.4.4 Win11 24H2+), and Claude Code."
 metadata:
-  version: "0.1.4"
+  version: "0.1.5"
   spec: "https://agentskills.io/specification"
 ---
 
@@ -78,7 +78,7 @@ Parse stdout JSON (`ok`, `status`, `exit_code`, `response`, `structured_output`,
 - **`10` (`QUOTA_EXHAUSTED`):** Stop without retrying; report exhaustion.
 - **`11` (`AUTH_REQUIRED`):** Ask user to run `agy login` interactively (include `auth_url`).
 - **`12` (`TIMEOUT`):** Keep partial `response` / `conversation_id`; offer `--resume <id>` or larger `--timeout`.
-- **`15` (`PERMISSION_DENIED`):** Report `denied_actions`; never bypass—narrow scope or policy.
+- **`15` (`PERMISSION_DENIED`):** The run did not complete because of a refusal. Report `denied_actions`; never bypass, narrow scope or policy instead. A run that completed despite a refused action exits `0`: return its output with its `denied_actions` and the refusal warning from `warnings`.
 - **`17` (`AUTO_UNAVAILABLE`):** Fail closed; suggest `--read-only` or OS/WSL2/`agy` upgrade. With status `CONTAINMENT_UNAVAILABLE`, `--contain bwrap` could not start on this host and nothing ran; never retry with `--contain off` unless the user asks.
 - **`18` (`BUDGET_EXCEEDED`):** Report `budget.used` against `budget.limits`; do not raise the budget or resume without the user's say.
 - **`130` (`CANCELED`):** Report cancellation cleanly.

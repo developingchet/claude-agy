@@ -135,9 +135,9 @@ test('5b. Nested stream-json envelope parses init, step_update and result payloa
 });
 
 // ---------------------------------------------------------------------------
-// 6. Permission soft-denial overrides agy exit 0 (exit 15)
+// 6. Permission denials: exit 15 when the run did not complete, a warning when it did
 // ---------------------------------------------------------------------------
-test('6a. Permission denied_actions on exit 0 yields exit 15 while preserving partial response', async () => {
+test('6a. A run that completes after a refused action succeeds with a warning and keeps denied_actions', async () => {
   await withTempDir(async (dir) => {
     const promptPath = writePromptFile(dir, 'Run blocked action.');
     const res = await runWrapperAsync(
@@ -145,22 +145,71 @@ test('6a. Permission denied_actions on exit 0 yields exit 15 while preserving pa
       { env: { FAKE_AGY_SCENARIO: 'permission_denied_actions' } },
     );
 
-    assert.equal(res.code, EXIT.PERMISSION_DENIED);
-    assert.equal(res.json?.ok, false);
-    assert.equal(res.json?.status, 'PERMISSION_DENIED');
+    assert.equal(res.code, EXIT.SUCCESS, res.stdout);
+    assert.equal(res.json?.ok, true);
+    assert.equal(res.json?.status, 'SUCCESS');
     assert.deepEqual(res.json?.denied_actions, ['run_command']);
     assert.equal(res.json?.response, 'Partial explanation before command was denied.');
+    assert.ok(
+      (res.json?.warnings ?? []).some((w) => /refused 1 action \(see denied_actions\); the run continued past the refusal and completed/.test(w)),
+      `Expected the completed-run denial warning, got: ${JSON.stringify(res.json?.warnings)}`,
+    );
 
-    const readOnlyDenial = classifyOutcome({
+    const readOnlyCompleted = classifyOutcome({
       readOnly: true,
-      result: { status: 'SUCCESS', response: 'Read-only attempt.', denied_actions: ['write_file'] },
+      result: { status: 'SUCCESS', response: 'Read-only review.', denied_actions: ['run_command', 'write_file'] },
       stderr: '',
       childExitCode: 0,
     });
-    assert.equal(readOnlyDenial.status, 'PERMISSION_DENIED');
-    assert.match(readOnlyDenial.error, /Narrow the request/);
-    assert.match(readOnlyDenial.error, /Do not drop --read-only/);
+    assert.equal(readOnlyCompleted.status, 'SUCCESS');
+    assert.equal(readOnlyCompleted.exitCode, EXIT.SUCCESS);
+    assert.equal(readOnlyCompleted.error, null);
+    assert.match(readOnlyCompleted.warning, /refused 2 actions/);
   });
+});
+
+test('6a2. A refusal still fails the run when the run did not complete', async () => {
+  await withTempDir(async (dir) => {
+    const promptPath = writePromptFile(dir, 'Run blocked action.');
+    const res = await runWrapperAsync(
+      ['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff'],
+      { env: { FAKE_AGY_SCENARIO: 'permission_denied_stopped' } },
+    );
+    assert.equal(res.code, EXIT.PERMISSION_DENIED, res.stdout);
+    assert.equal(res.json?.ok, false);
+    assert.equal(res.json?.status, 'PERMISSION_DENIED');
+    assert.deepEqual(res.json?.denied_actions, ['run_command']);
+    assert.equal(res.json?.response, 'Stopped when the command was denied.');
+  });
+
+  const denied = ['write_file'];
+  const incomplete = [
+    ['ERROR result', { result: { status: 'ERROR', response: 'Partial.', denied_actions: denied }, childExitCode: 0 }],
+    ['non-zero exit without salvage', { result: { status: 'SUCCESS', response: 'Partial.', denied_actions: denied }, childExitCode: 1 }],
+    ['no output', { result: { status: 'SUCCESS', response: '  ', denied_actions: denied }, childExitCode: 0 }],
+    ['no result', { result: null, stderr: 'auto-denied: blocked by permissions.allow policy', childExitCode: 0 }],
+    ['structured output failing --json-schema', {
+      result: { status: 'SUCCESS', structured_output: { ok: 'yes' }, denied_actions: denied },
+      childExitCode: 0,
+      parsedSchema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] },
+    }],
+  ];
+  for (const [label, ctx] of incomplete) {
+    const outcome = classifyOutcome({ stderr: '', ...ctx });
+    assert.equal(outcome.status, 'PERMISSION_DENIED', label);
+    assert.equal(outcome.exitCode, EXIT.PERMISSION_DENIED, label);
+    assert.equal(outcome.warning, undefined, label);
+  }
+
+  const readOnlyDenial = classifyOutcome({
+    readOnly: true,
+    result: { status: 'ERROR', response: 'Read-only attempt.', denied_actions: ['write_file'] },
+    stderr: '',
+    childExitCode: 0,
+  });
+  assert.equal(readOnlyDenial.status, 'PERMISSION_DENIED');
+  assert.match(readOnlyDenial.error, /Narrow the request/);
+  assert.match(readOnlyDenial.error, /Do not drop --read-only/);
 });
 
 test('6b. Soft-denied empty response on exit 0 yields exit 15 and does not write --output-file', async () => {
@@ -181,18 +230,22 @@ test('6b. Soft-denied empty response on exit 0 yields exit 15 and does not write
 });
 
 // ---------------------------------------------------------------------------
-// 6c. Soft-denied action with a successful partial response still surfaces exit 15
+// 6c. A headless denial notice in a run that completed is a warning
 // ---------------------------------------------------------------------------
-test('6c. Soft-denied action on exit 0 preserves the partial response and reports exit 15', async () => {
+test('6c. A soft-denied action in a completed run keeps the response and reports a warning', async () => {
   await withTempDir(async (dir) => {
     const promptPath = writePromptFile(dir, 'Read what you can.');
     const res = await runWrapperAsync(
       ['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff'],
       { env: { FAKE_AGY_SCENARIO: 'soft_denied_success' } },
     );
-    assert.equal(res.code, EXIT.PERMISSION_DENIED);
-    assert.equal(res.json?.status, 'PERMISSION_DENIED');
+    assert.equal(res.code, EXIT.SUCCESS, res.stdout);
+    assert.equal(res.json?.status, 'SUCCESS');
     assert.equal(res.json?.response, 'Completed the readable part.');
+    assert.ok(
+      (res.json?.warnings ?? []).some((w) => /AGY reported a refused action; the run continued past the refusal and completed/.test(w)),
+      `Expected the completed-run denial warning, got: ${JSON.stringify(res.json?.warnings)}`,
+    );
   });
 });
 
@@ -372,12 +425,18 @@ test('16e2. A permission-denied result ends a hanging process without waiting fo
         },
       },
     );
-    assert.equal(res.code, EXIT.PERMISSION_DENIED);
-    assert.equal(res.json?.status, 'PERMISSION_DENIED');
+    // The SUCCESS result arrived before the hang, so the run completed.
+    assert.equal(res.code, EXIT.SUCCESS, res.stdout);
+    assert.equal(res.json?.status, 'SUCCESS');
     assert.equal(res.json?.response, 'Partial explanation before the command was denied.');
+    assert.deepEqual(res.json?.denied_actions, ['run_command']);
     assert.ok(
       (res.json?.warnings ?? []).some((w) => /permission-denied result left the process running/i.test(w)),
       `Expected the denied-result exit warning, got: ${JSON.stringify(res.json?.warnings)}`,
+    );
+    assert.ok(
+      (res.json?.warnings ?? []).some((w) => /the run continued past the refusal and completed/.test(w)),
+      `Expected the completed-run denial warning, got: ${JSON.stringify(res.json?.warnings)}`,
     );
   });
 });
