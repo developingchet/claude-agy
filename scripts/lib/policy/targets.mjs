@@ -400,7 +400,8 @@ export function fileTargets(parsed, shell, ctx) {
     };
     for (const r of cmd.redirections) {
       if (r.kind !== 'file' || !r.target || isNullDevice(r.target, shell)) continue;
-      // Windows opens the device for a plain `nul` whatever the shell.
+      // On Windows a line is read as PowerShell and as Bash. `nul` is the device
+      // in the first; Git Bash writes a file of that name, which no rule needs.
       if (platformOf(ctx) === 'win32' && /^nul$/i.test(r.target.value)) continue;
       add(r.output ? 'Edit' : 'Read', r.target, false);
     }
