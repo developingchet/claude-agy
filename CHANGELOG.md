@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `task --rollback-on-fail` removes only files the task created. A file that only an uncommitted `.gitignore` edit ignores, or that was staged with `git add -f`, is no longer deleted. Ignored files that the task deleted, changed or moved are listed in the new `rollback.unrestored`, with `rollback.ok` false, instead of a successful rollback.
+- `task` and `fanout` keep the Git LFS filter when it is configured in git's system config, as Git for Windows does. LFS files are no longer listed as modified, rolled back to pointer text or committed as plain blobs. Only the values `git lfs install` writes are taken over, and a changed `.lfsconfig` now counts as a changed git configuration.
+- A `--verify` command returns when it exits, and `--verify-timeout` ends it, also when a background process it started keeps the output open.
+- `task` without `--rollback-on-fail` starts during an unfinished merge or beside an embedded repository without a commit, with a warning and without a diff.
+
 ## 0.1.5
 
 ### Fixed

@@ -6,7 +6,8 @@
 // nothing the agent could have planted may make git execute it:
 // - every call runs with an empty private hooks directory, fsmonitor off, an
 //   empty global attributes file, a private system config that carries only
-//   the real one's line-ending settings (GIT_CONFIG_SYSTEM), no inherited
+//   the real one's line-ending settings and the stock Git LFS filter
+//   (GIT_CONFIG_SYSTEM), no inherited
 //   GIT_* variables, no auto gc or maintenance, and --no-textconv
 //   --no-ext-diff on diffs;
 // - git never descends into a submodule: status and diff run with
@@ -17,8 +18,8 @@
 // - filter, diff and merge drivers cannot be switched off as a class, so a
 //   RepoGuard records, at a moment the tree is trusted, the git directory and
 //   hashes of everything that can define or select one (the repository and
-//   worktree config and the files they include, info/attributes, every
-//   .gitattributes, the worktree's .git pointer and commondir, and the same
+//   worktree config and the files they include, .lfsconfig, info/attributes,
+//   every .gitattributes, the worktree's .git pointer and commondir, and the same
 //   files of every submodule: its config, config.worktree and info/attributes
 //   under modules/, its .git pointer and the .gitattributes in its work
 //   tree). Commands that read or write the agent-touched work tree check the
@@ -40,11 +41,28 @@ import { parsePorcelainStatus } from '../git-snapshot.mjs';
 import { filterEnv } from '../host-env.mjs';
 import { redactSecrets } from '../review.mjs';
 import { isInsideRoot, realPathSafe } from '../util.mjs';
+import { changedIgnoredEntries, fileSystemTime, recordIgnoredEntries, removeCreatedFiles } from './rollback-files.mjs';
 
 export const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const REF_RE = /^[A-Za-z0-9._/@~^-]+$/;
-const CARRIED_SYSTEM_KEYS = ['core.autocrlf', 'core.eol', 'core.longpaths', 'core.symlinks'];
+const CORE_SETTING_RE = /^[A-Za-z0-9]+$/;
+// Settings read from the real system config, with the values that may be
+// carried over. The filter values are the ones `git lfs install` writes; Git
+// for Windows ships them in its system config. Any other command stays out.
+/** @type {Record<string, RegExp>} */
+const SYSTEM_SETTINGS = {
+  'core.autocrlf': CORE_SETTING_RE,
+  'core.eol': CORE_SETTING_RE,
+  'core.longpaths': CORE_SETTING_RE,
+  'core.symlinks': CORE_SETTING_RE,
+  'filter.lfs.clean': /^git-lfs clean -- %f$/,
+  'filter.lfs.smudge': /^git-lfs smudge (?:--skip )?-- %f$/,
+  'filter.lfs.process': /^git-lfs filter-process(?: --skip)?$/,
+  'filter.lfs.required': /^(?:true|false)$/,
+};
+const CARRIED_SYSTEM_KEYS = Object.keys(SYSTEM_SETTINGS);
 const GITLINK_MODE = '160000';
+const MAX_NAMED_FILES = 5;
 // Directories of a submodule's git directory that hold no configuration and
 // can be large; the walk for submodule config files does not enter them.
 const MODULE_DATA_DIRS = new Set(['objects', 'refs', 'logs', 'hooks', 'lfs', 'rr-cache']);
@@ -82,6 +100,8 @@ export { SUBMODULE_ISOLATION_CONFIG, withSubmodulesIgnored };
  * @property {string|null} commit
  * @property {boolean} dirty
  * @property {RepoGuard} guard
+ * @property {import('./rollback-files.mjs').IgnoredEntry[]|null} ignored paths git ignored when the snapshot was taken, null when they could not be listed
+ * @property {number} takenAt file system time just before the snapshot
  *
  * @typedef {{env?: NodeJS.ProcessEnv, extraEnv?: Record<string, string>, timeout?: number, input?: string, repo?: RepoGuard|null}} GitOptions
  */
@@ -101,10 +121,25 @@ export class GitIntegrityError extends Error {
 let guardFiles = null;
 
 /**
+ * Config text for one setting of the real system config, or null when its
+ * value is not one of those carried over.
+ * @param {string} key
+ * @param {string} value
+ * @returns {string|null}
+ */
+export function carriedSystemSetting(key, value) {
+  if (!Object.hasOwn(SYSTEM_SETTINGS, key) || !SYSTEM_SETTINGS[key].test(value)) return null;
+  const [section, ...rest] = key.split('.');
+  const name = rest.pop();
+  return `[${section}${rest.length ? ` "${rest.join('.')}"` : ''}]\n\t${name} = ${value}\n`;
+}
+
+/**
  * Private empty hooks directory, empty attributes file and system config
  * for this process. The system config holds only the real system config's
- * line-ending settings, so they keep system precedence below the
- * repository's own values and nothing else from it is read.
+ * line-ending settings and stock Git LFS filter, so they keep system
+ * precedence below the repository's own values and nothing else from it is
+ * read.
  */
 function guardPaths() {
   if (guardFiles) return guardFiles;
@@ -128,9 +163,10 @@ function guardPaths() {
       timeout: 10000,
     });
     const value = typeof res.stdout === 'string' ? res.stdout.trim() : '';
-    if (res.status === 0 && /^[A-Za-z0-9]+$/.test(value)) lines.push(`\t${key.slice('core.'.length)} = ${value}`);
+    const setting = res.status === 0 ? carriedSystemSetting(key, value) : null;
+    if (setting) lines.push(setting);
   }
-  fs.writeFileSync(systemConfig, lines.length ? `[core]\n${lines.join('\n')}\n` : '');
+  fs.writeFileSync(systemConfig, lines.join(''));
   guardFiles = { dir, hooks, attributes, systemConfig };
   return guardFiles;
 }
@@ -400,6 +436,7 @@ function guardedFileHashes(root, gitDir, commonDir) {
   add(path.join(gitDir, 'config.worktree'));
   add(path.join(gitDir, 'commondir'));
   add(path.join(commonDir, 'info', 'attributes'));
+  add(path.join(root, '.lfsconfig'));
   for (const p of includedConfigFiles(root, gitDir, commonDir)) add(p);
   const ls = gitOk(root, ['ls-files', '-z', '--cached', '--others', '--', ':(glob)**/.gitattributes'], { repo, timeout: 300000 });
   for (const rel of new Set(ls.split('\0').filter(Boolean))) add(path.join(root, rel));
@@ -563,8 +600,29 @@ function literalPathspec(rel) {
 }
 
 /**
- * Tree of the work tree as `git add -A` would stage it, built in a private
- * index so the real index stays as it is. Submodules are recorded by the
+ * Adds the files the real index tracks although an ignore rule matches them
+ * (`git add -f`), which `git add -A` leaves out of a private index.
+ * @param {string} root
+ * @param {RepoGuard|null} repo
+ * @param {GitOptions} opts options that select the private index
+ */
+function stageForceAddedFiles(root, repo, opts) {
+  const list = (/** @type {GitOptions} */ o) => gitOk(root, ['ls-files', '-z', '--stage'], { ...o, timeout: 300000 })
+    .split('\0')
+    .filter((rec) => rec.includes('\t') && !rec.startsWith(`${GITLINK_MODE} `))
+    .map((rec) => rec.slice(rec.indexOf('\t') + 1));
+  const staged = new Set(list(opts));
+  const missing = [...new Set(list({ repo }))].filter((rel) => {
+    if (staged.has(rel)) return false;
+    try { return !fs.lstatSync(path.join(root, rel)).isDirectory(); } catch { return false; }
+  });
+  if (missing.length > 0) gitOk(root, ['update-index', '--add', '-z', '--stdin'], { ...opts, input: `${missing.join('\0')}\0` });
+}
+
+/**
+ * Tree of the work tree as `git add -A` would stage it, files staged with
+ * `git add -f` included, built in a private index so the real index stays as
+ * it is. Submodules are recorded by the
  * commit checked out in them, never by asking git whether they changed. With
  * a guard, the guard is checked first.
  * @param {string} root
@@ -582,6 +640,7 @@ export function workTreeTree(root, head, { repo = null } = {}) {
     const excluded = links.map((link) => `:(top,literal,exclude)${link.path}`);
     gitOk(root, ['add', '-A', '--', '.', ...excluded], { extraEnv, repo, timeout: 300000 });
     if (links.length > 0) stageGitlinks(root, links, { extraEnv, repo, timeout: 300000 });
+    stageForceAddedFiles(root, repo, { extraEnv, repo, timeout: 300000 });
     return gitOk(root, ['write-tree'], { extraEnv, repo }).trim();
   } finally {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
@@ -589,14 +648,29 @@ export function workTreeTree(root, head, { repo = null } = {}) {
 }
 
 /**
+ * Paths git ignores in a work tree, with a directory that an ignore rule
+ * matches listed as one path.
+ * @param {RepoGuard} repo
+ * @returns {string[]|null} null when git cannot list them
+ */
+function ignoredPaths(repo) {
+  const res = git(repo.root, ['status', '--porcelain=v1', '-z', '-uall', '--ignored=matching'], { repo, timeout: 300000 });
+  if (res.status !== 0) return null;
+  return parsePorcelainStatus(res.stdout).filter(({ xy }) => xy === '!!').map(({ filePath }) => filePath);
+}
+
+/**
  * Record the repository state so it can be restored later. The snapshot is
- * a dangling commit object; no ref, index or file changes.
+ * a dangling commit object and a list of the ignored paths, which the commit
+ * leaves out; no ref, index or file changes.
  * @param {string} cwd
  * @returns {Snapshot}
  */
 export function createSnapshot(cwd) {
   const guard = captureRepoGuard(cwd);
   if (!guard) throw new Error('not inside a git work tree');
+  const takenAt = fileSystemTime(guard.gitDir);
+  const ignored = ignoredPaths(guard);
   const state = /** @type {RepoState} */ (repoState(cwd, { repo: guard }));
   const indexTree = gitOk(guard.root, ['write-tree'], { repo: guard }).trim();
   const workTree = workTreeTree(guard.root, state.head, { repo: guard });
@@ -617,15 +691,22 @@ export function createSnapshot(cwd) {
     commit,
     dirty: !state.clean,
     guard,
+    ignored: ignored && recordIgnoredEntries(guard.root, ignored),
+    takenAt,
   };
 }
 
 /**
- * Put the work tree, index, branch and HEAD back to a snapshot. Files the
- * task created are removed unless git ignores them. Refuses when the guard
- * finds a changed git configuration.
+ * Put the work tree, index, branch and HEAD back to a snapshot, without
+ * letting git delete a file on the way: HEAD and the index move first, the
+ * snapshot's files are written over the task's, and then the untracked files
+ * the task created are removed. Files git ignores stay as the task left
+ * them. Refuses when the guard finds a changed git configuration.
+ *
+ * `ok` is false when a file could not be put back; `performed` tells whether
+ * the tracked state was restored, and `unrestored` lists those files.
  * @param {Snapshot} snap
- * @returns {{ok: boolean, steps: string[], error: string|null, changed?: string[]}}
+ * @returns {{ok: boolean, performed: boolean, steps: string[], error: string|null, unrestored?: import('./rollback-files.mjs').LeftoverFile[], changed?: string[]}}
  */
 export function restoreSnapshot(snap) {
   /** @type {string[]} */
@@ -640,23 +721,66 @@ export function restoreSnapshot(snap) {
     assertRepoUnchanged(repo);
     const current = git(snap.root, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { repo });
     const currentBranch = current.status === 0 ? current.stdout.trim() : null;
-    if (snap.branch && currentBranch !== snap.branch) run(['checkout', '--force', snap.branch]);
-    else if (!snap.branch) run(['checkout', '--force', '--detach', snap.head]);
-    run(['reset', '--hard', snap.head]);
-    run(['clean', '-fd']);
+    if (snap.branch && currentBranch !== snap.branch) run(['symbolic-ref', 'HEAD', `refs/heads/${snap.branch}`]);
+    else if (!snap.branch) run(['update-ref', '--no-deref', 'HEAD', snap.head]);
     if (snap.dirty) {
-      run(['read-tree', '-u', '--reset', snap.workTree]);
-      run(['read-tree', snap.indexTree]);
+      run(['reset', '--mixed', '--quiet', snap.head]);
+      run(['read-tree', '--reset', snap.workTree]);
+      // Exits 1 when a file differs, which checkout-index then writes.
+      git(snap.root, ['update-index', '-q', '--refresh'], { repo, timeout: 300000 });
+      run(['checkout-index', '--all', '--force', '--quiet']);
+    } else {
+      // With HEAD's entries alone in the index, the reset has none to delete.
+      run(['read-tree', '--reset', snap.head]);
+      run(['reset', '--hard', snap.head]);
     }
-    return { ok: true, steps, error: null };
+    const unrestored = settleUntrackedFiles(snap, steps);
+    if (snap.dirty) run(['read-tree', snap.indexTree]);
+    return {
+      ok: unrestored.length === 0,
+      performed: true,
+      steps,
+      error: unrestored.length > 0 ? describeUnrestored(unrestored) : null,
+      ...(unrestored.length > 0 ? { unrestored } : {}),
+    };
   } catch (err) {
     return {
       ok: false,
+      performed: false,
       steps,
       error: err?.message || String(err),
       ...(err instanceof GitIntegrityError ? { changed: err.changed } : {}),
     };
   }
+}
+
+/**
+ * Remove the untracked files the task created and list what the rollback
+ * cannot put back.
+ * @param {Snapshot} snap
+ * @param {string[]} steps
+ * @returns {import('./rollback-files.mjs').LeftoverFile[]}
+ */
+function settleUntrackedFiles(snap, steps) {
+  const untracked = gitOk(snap.root, ['ls-files', '-z', '--others', '--exclude-standard'], { repo: snap.guard, timeout: 300000 })
+    .split('\0')
+    .filter(Boolean);
+  if (!snap.ignored) {
+    return untracked.map((rel) => ({ path: rel, reason: 'left in place: the files git ignored before the task are not known' }));
+  }
+  const { removed, left } = removeCreatedFiles(snap.root, untracked, { ignored: snap.ignored, since: snap.takenAt });
+  if (removed > 0) steps.push(`remove ${removed} file(s) the task created`);
+  return [...left, ...changedIgnoredEntries(snap.root, snap.ignored)];
+}
+
+/**
+ * @param {import('./rollback-files.mjs').LeftoverFile[]} unrestored
+ * @returns {string}
+ */
+function describeUnrestored(unrestored) {
+  const shown = unrestored.slice(0, MAX_NAMED_FILES).map(({ path: rel, reason }) => `${rel} (${reason})`).join('; ');
+  const more = unrestored.length > MAX_NAMED_FILES ? `; and ${unrestored.length - MAX_NAMED_FILES} more` : '';
+  return `${unrestored.length} file(s) are not as they were before the task: ${shown}${more}`;
 }
 
 /**

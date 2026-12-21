@@ -7,6 +7,7 @@ import test from 'node:test';
 import {
   GitIntegrityError,
   captureRepoGuard,
+  carriedSystemSetting,
   createSnapshot,
   git,
   guardChanges,
@@ -72,7 +73,7 @@ test('snapshot, work-tree tree and restore run no repository hook or fsmonitor',
     workTreeTree(snap.root, headOf(snap.guard), { repo: snap.guard });
     const res = restoreSnapshot(snap);
     assert.equal(res.ok, true, res.error);
-    assert.ok(res.steps.some((s) => s.startsWith('git checkout --force')), 'restore checked the branch out again');
+    assert.ok(res.steps.some((s) => s.startsWith('git symbolic-ref HEAD')), 'restore put HEAD back on its branch');
     assert.deepEqual(fired(), []);
     assert.equal(fs.readFileSync(path.join(repo, 'a.txt'), 'utf8'), 'a\n');
     assert.ok(!fs.existsSync(path.join(repo, 'new.txt')));
@@ -339,4 +340,227 @@ test('diff-files consumes the source field of a staged rename', () => {
   } finally {
     removeTempDir(repo);
   }
+});
+
+function setupIgnored(committedIgnore = 'build/\n') {
+  const { dir, repo } = setup();
+  fs.writeFileSync(path.join(repo, '.gitignore'), committedIgnore);
+  runGit(repo, ['add', '.gitignore']);
+  runGit(repo, ['commit', '-q', '-m', 'ignore rules']);
+  const file = (rel) => path.join(repo, ...rel.split('/'));
+  const write = (rel, content) => {
+    fs.mkdirSync(path.dirname(file(rel)), { recursive: true });
+    fs.writeFileSync(file(rel), content);
+  };
+  const read = (rel) => fs.readFileSync(file(rel), 'utf8');
+  return { dir, repo, file, write, read };
+}
+
+test('restore keeps files that only an uncommitted .gitignore edit ignores', () => {
+  const { dir, repo, file, write, read } = setupIgnored();
+  try {
+    write('.gitignore', 'build/\nlocal-notes/\nlocal.cfg\n');
+    write('local-notes/n.md', 'notes\n');
+    write('local.cfg', 'cfg\n');
+    write('mine.txt', 'mine\n');
+    const before = runGit(repo, ['status', '--porcelain']);
+    const snap = createSnapshot(repo);
+    write('agent/deep/new.txt', 'agent\n');
+    write('mine.txt', 'agent\n');
+    fs.rmSync(file('a.txt'));
+    write('.gitignore', '');
+    const res = restoreSnapshot(snap);
+    assert.equal(res.ok, true, res.error);
+    assert.equal(read('local-notes/n.md'), 'notes\n');
+    assert.equal(read('local.cfg'), 'cfg\n');
+    assert.equal(read('mine.txt'), 'mine\n');
+    assert.equal(read('a.txt'), 'a\n');
+    assert.equal(read('.gitignore'), 'build/\nlocal-notes/\nlocal.cfg\n');
+    assert.equal(fs.existsSync(file('agent')), false, 'the directories the task created are gone');
+    assert.equal(runGit(repo, ['status', '--porcelain']), before);
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+test('restore keeps ignored files after the task committed them and moved to another branch', () => {
+  const { dir, repo, write, read } = setupIgnored('local.cfg\n');
+  try {
+    write('local.cfg', 'cfg\n');
+    const head = runGit(repo, ['rev-parse', 'HEAD']);
+    const snap = createSnapshot(repo);
+    runGit(repo, ['checkout', '-q', '-b', 'agent']);
+    write('new.txt', 'agent\n');
+    runGit(repo, ['add', '-f', 'local.cfg', 'new.txt']);
+    runGit(repo, ['commit', '-q', '-m', 'agent']);
+    const res = restoreSnapshot(snap);
+    assert.equal(res.ok, true, res.error);
+    assert.equal(read('local.cfg'), 'cfg\n');
+    assert.equal(fs.existsSync(path.join(repo, 'new.txt')), false);
+    assert.equal(runGit(repo, ['rev-parse', 'HEAD']), head);
+    assert.equal(runGit(repo, ['symbolic-ref', '--short', 'HEAD']).trim(), snap.branch);
+    assert.equal(runGit(repo, ['status', '--porcelain']), '');
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+test('restore brings back a file staged with git add -f, later edits included', () => {
+  const { dir, repo, file, write, read } = setupIgnored('local.cfg\n');
+  try {
+    write('local.cfg', 'staged\n');
+    runGit(repo, ['add', '-f', 'local.cfg']);
+    write('local.cfg', 'edited\n');
+    const before = runGit(repo, ['status', '--porcelain']);
+    const snap = createSnapshot(repo);
+    fs.rmSync(file('local.cfg'));
+    const res = restoreSnapshot(snap);
+    assert.equal(res.ok, true, res.error);
+    assert.equal(read('local.cfg'), 'edited\n');
+    assert.equal(runGit(repo, ['status', '--porcelain']), before);
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+test('restore reports ignored files the task deleted, changed or moved instead of success', () => {
+  const { dir, repo, file, write, read } = setupIgnored('*.cfg\nbuild/\nlocal-notes/\n');
+  try {
+    write('gone.cfg', 'gone\n');
+    write('changed.cfg', 'before\n');
+    write('same.cfg', 'same\n');
+    write('build/out.js', 'out\n');
+    write('local-notes/n.md', 'notes\n');
+    const snap = createSnapshot(repo);
+    assert.deepEqual(snap.ignored.map((e) => e.path).sort(), ['build/', 'changed.cfg', 'gone.cfg', 'local-notes/', 'same.cfg']);
+    fs.rmSync(file('gone.cfg'));
+    write('changed.cfg', 'after the task\n');
+    write('build/out.js', 'rebuilt\n');
+    fs.renameSync(file('local-notes'), file('notes'));
+    write('agent.txt', 'agent\n');
+    const res = restoreSnapshot(snap);
+    assert.equal(res.performed, true);
+    assert.equal(res.ok, false);
+    assert.deepEqual(res.unrestored.map((u) => u.path).sort(), ['changed.cfg', 'gone.cfg', 'local-notes/', 'notes/n.md']);
+    assert.match(res.error, /4 file\(s\) are not as they were/);
+    assert.equal(read('notes/n.md'), 'notes\n', 'the only copy of a moved file stays');
+    assert.equal(fs.existsSync(file('agent.txt')), false);
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+test('restore removes a link the task created and nothing behind it', () => {
+  const { dir, repo, file } = setupIgnored();
+  try {
+    const outside = path.join(dir, 'outside');
+    fs.mkdirSync(outside);
+    const snap = createSnapshot(repo);
+    fs.writeFileSync(path.join(outside, 'theirs.txt'), 'theirs\n');
+    fs.symlinkSync(outside, file('via'), process.platform === 'win32' ? 'junction' : 'dir');
+    const res = restoreSnapshot(snap);
+    assert.equal(res.ok, true, res.error);
+    assert.throws(() => fs.lstatSync(file('via')), { code: 'ENOENT' });
+    assert.equal(fs.readFileSync(path.join(outside, 'theirs.txt'), 'utf8'), 'theirs\n');
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+test('only the stock Git LFS filter and plain core settings are read from the system config', () => {
+  assert.equal(carriedSystemSetting('core.autocrlf', 'true'), '[core]\n\tautocrlf = true\n');
+  assert.equal(carriedSystemSetting('filter.lfs.clean', 'git-lfs clean -- %f'), '[filter "lfs"]\n\tclean = git-lfs clean -- %f\n');
+  assert.equal(carriedSystemSetting('filter.lfs.process', 'git-lfs filter-process'), '[filter "lfs"]\n\tprocess = git-lfs filter-process\n');
+  assert.equal(carriedSystemSetting('filter.lfs.required', 'true'), '[filter "lfs"]\n\trequired = true\n');
+  for (const [key, value] of [
+    ['filter.lfs.clean', '/opt/tools/git-lfs clean -- %f'],
+    ['filter.lfs.smudge', 'git-lfs smudge -- %f; id'],
+    ['filter.lfs.process', 'sh -c id'],
+    ['filter.other.clean', 'git-lfs clean -- %f'],
+    ['core.autocrlf', 'true\n[alias]'],
+    ['core.fsmonitor', 'true'],
+  ]) assert.equal(carriedSystemSetting(key, value), null, `${key} = ${value}`);
+});
+
+const systemLfs = spawnSync('git', ['config', '--system', '--get', 'filter.lfs.process'], { encoding: 'utf8' }).stdout?.trim() === 'git-lfs filter-process'
+  && spawnSync('git', ['lfs', 'version'], { encoding: 'utf8' }).status === 0;
+
+test('a Git LFS file is unchanged in the snapshot tree and restored with its content', { skip: !systemLfs && 'Git LFS is not configured in the system git config' }, () => {
+  const { dir, repo } = setup();
+  try {
+    const file = path.join(repo, 'm.bin');
+    fs.writeFileSync(path.join(repo, '.gitattributes'), '*.bin filter=lfs diff=lfs merge=lfs -text\n');
+    fs.writeFileSync(file, 'large content\n');
+    runGit(repo, ['add', '-A']);
+    runGit(repo, ['commit', '-q', '-m', 'lfs']);
+    assert.match(runGit(repo, ['show', 'HEAD:m.bin']), /^version https:\/\/git-lfs/);
+    const snap = createSnapshot(repo);
+    assert.equal(snap.workTree, runGit(repo, ['rev-parse', 'HEAD^{tree}']).trim());
+    fs.writeFileSync(file, 'agent\n');
+    const res = restoreSnapshot(snap);
+    assert.equal(res.ok, true, res.error);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'large content\n');
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+async function withTaskRepo(fn) {
+  const dir = makeTempDir('claude-agy-gitguard-');
+  try {
+    const repo = path.join(dir, 'repo');
+    fs.mkdirSync(repo);
+    initGitRepo(repo, { 'a.js': 'export const a = 1;\n' });
+    const check = path.join(dir, 'fail.mjs');
+    fs.writeFileSync(check, 'process.exit(1);\n');
+    await fn(repo, `node '${fwd(check)}'`);
+  } finally {
+    removeTempDir(dir);
+  }
+}
+
+test('task runs during an unfinished merge without a diff, and refuses only when it must be able to roll back', async () => {
+  await withTaskRepo(async (repo, failingCheck) => {
+    const main = runGit(repo, ['symbolic-ref', '--short', 'HEAD']).trim();
+    runGit(repo, ['checkout', '-q', '-b', 'theirs']);
+    fs.writeFileSync(path.join(repo, 'a.js'), 'export const a = 3;\n');
+    runGit(repo, ['commit', '-q', '-am', 'theirs']);
+    runGit(repo, ['checkout', '-q', main]);
+    fs.writeFileSync(path.join(repo, 'a.js'), 'export const a = 4;\n');
+    runGit(repo, ['commit', '-q', '-am', 'ours']);
+    assert.throws(() => runGit(repo, ['merge', 'theirs']));
+
+    const args = ['task', '--prompt', 'Resolve the conflict', '--cwd', repo, '--verify', 'git --version', '--compact'];
+    const env = { FAKE_AGY_MUTATE_JSON: JSON.stringify([{ op: 'append', path: '.git/config', content: '[alias]\n\tx = status\n' }]) };
+    const res = await runWrapperAsync(args, { env, timeoutMs: 90000 });
+    assert.equal(res.code, 0, res.stdout + res.stderr);
+    assert.equal(res.json.status, 'SUCCESS');
+    assert.equal(res.json.diff_stat, null);
+    assert.ok(res.json.warnings.some((w) => /could not be snapshotted, so the task has no diff/.test(w)), JSON.stringify(res.json.warnings));
+    assert.deepEqual(res.json.git_config_changed.map((p) => path.basename(p)), ['config'], 'the git configuration is still watched');
+
+    const refused = await runWrapperAsync([...args, '--rollback-on-fail', '--allow-dirty'], { timeoutMs: 60000 });
+    assert.notEqual(refused.code, 0);
+    assert.match(refused.stdout + refused.stderr, /write-tree failed/);
+  });
+});
+
+test('task reports an ignored file it could not restore as an incomplete rollback', async () => {
+  await withTaskRepo(async (repo, failingCheck) => {
+    fs.writeFileSync(path.join(repo, '.gitignore'), 'local.cfg\n');
+    runGit(repo, ['add', '.gitignore']);
+    runGit(repo, ['commit', '-q', '-m', 'ignore']);
+    fs.writeFileSync(path.join(repo, 'local.cfg'), 'mine\n');
+    const res = await runWrapperAsync([
+      'task', '--prompt', 'Change things', '--cwd', repo, '--verify', failingCheck, '--retries', '0', '--rollback-on-fail', '--compact',
+    ], {
+      env: { FAKE_AGY_MUTATE_JSON: JSON.stringify([{ op: 'delete', path: 'local.cfg' }, { op: 'write', path: 'new.txt', content: 'new\n' }]) },
+      timeoutMs: 90000,
+    });
+    assert.equal(res.json.rollback.performed, true, res.stdout + res.stderr);
+    assert.equal(res.json.rollback.ok, false);
+    assert.deepEqual(res.json.rollback.unrestored.map((u) => u.path), ['local.cfg']);
+    assert.ok(res.json.warnings.some((w) => /rollback incomplete: .*local\.cfg/.test(w)));
+    assert.ok(!fs.existsSync(path.join(repo, 'new.txt')));
+  });
 });

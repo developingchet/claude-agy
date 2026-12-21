@@ -24,9 +24,11 @@ import { runAgySubcommand, summarizeRun } from './child-run.mjs';
 import {
   GitIntegrityError,
   boundedDiff,
+  captureRepoGuard,
   changedBetween,
   createSnapshot,
   diffStat,
+  guardChanges,
   headOf,
   isSafeRef,
   repoState,
@@ -168,6 +170,30 @@ export function verifyContainment(cwd, seen, env) {
 }
 
 /**
+ * Snapshot the workspace before the first attempt. A repository in the middle
+ * of a merge, or with an embedded repository that has no commit, cannot be
+ * snapshotted. That ends a task that must be able to roll back; any other
+ * task runs without a diff, and its git configuration is still watched.
+ * @param {string} cwd
+ * @param {{required: boolean, warnings: string[]}} opts
+ * @returns {{snapshot: import('./git-ops.mjs').Snapshot|null, guard: import('./git-ops.mjs').RepoGuard|null}}
+ */
+function takeSnapshot(cwd, { required, warnings }) {
+  try {
+    const snapshot = createSnapshot(cwd);
+    return { snapshot, guard: snapshot.guard };
+  } catch (err) {
+    if (required) throw err;
+    warnings.push(`the workspace could not be snapshotted, so the task has no diff: ${err?.message || err}`);
+    try {
+      return { snapshot: null, guard: captureRepoGuard(cwd) };
+    } catch {
+      return { snapshot: null, guard: null };
+    }
+  }
+}
+
+/**
  * Run the task loop and build the envelope.
  * @param {Record<string, any>} opts
  * @param {string[]} passthrough
@@ -211,7 +237,9 @@ export async function runTask(opts, passthrough, { env = process.env } = {}) {
   };
   if (opts.model && seen.model) fail('--model is given both to task and after "--"');
 
-  const snapshot = state && !opts.dryRun ? createSnapshot(cwd) : null;
+  const { snapshot, guard: repoGuard } = state && !opts.dryRun
+    ? takeSnapshot(cwd, { required: Boolean(opts.rollbackOnFail), warnings })
+    : { snapshot: null, guard: null };
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-agy-task-'));
   const bundle = buildContextBundle({
     cwd,
@@ -361,15 +389,19 @@ export async function runTask(opts, passthrough, { env = process.env } = {}) {
       if (err instanceof GitIntegrityError) gitConfigChanged = err.changed;
       warnings.push(`could not compute the task's diff: ${err?.message || err}`);
     }
+  } else if (repoGuard) {
+    const changed = guardChanges(repoGuard);
+    if (changed.length > 0) gitConfigChanged = changed;
   }
 
   /** @type {any} */
   let rollback = { requested: Boolean(opts.rollbackOnFail), performed: false };
   if (opts.rollbackOnFail && finalStatus !== 'SUCCESS' && snapshot) {
     const res = restoreSnapshot(snapshot);
-    rollback = { requested: true, performed: res.ok, ok: res.ok, steps: res.steps, error: res.error, snapshot_commit: snapshot.commit };
+    rollback = { requested: true, performed: res.performed, ok: res.ok, steps: res.steps, error: res.error, ...(res.unrestored ? { unrestored: res.unrestored } : {}), snapshot_commit: snapshot.commit };
     if (res.changed) gitConfigChanged = res.changed;
-    if (!res.ok) warnings.push(`rollback failed: ${res.error}; the snapshot commit ${snapshot.commit} holds the state before the task`);
+    if (res.unrestored) warnings.push(`rollback incomplete: ${res.error}`);
+    else if (!res.ok) warnings.push(`rollback failed: ${res.error}; the snapshot commit ${snapshot.commit} holds the state before the task`);
   }
 
   const verification = last?.verification ?? [];
