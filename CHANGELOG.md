@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
+
+### Changed
+
+What to expect after updating from 0.1.5; the reasons are under Fixed.
+
+- Under client enforcement more commands ask, also when an allow rule names the program: options that are not known to be harmless for `tar`, `rsync`, `ssh`, `make`, `sqlite3`, `go`, `git` and the other listed programs, commands fed to `sqlite3`, `gdb`, vim, `sftp` or `ssh` through a pipe or redirection, and file operands that a deny or ask path rule may cover.
+- Permission sync and migration no longer translate an allow rule with a wildcard after `rg`, `sort`, `split`, `fd` or `fdfind`.
+- A user settings or `agy-projects.json` file that cannot be parsed, and `--allow-unsandboxed=<value>`, stop the run with an error.
+- `task --rollback-on-fail` refuses a work tree with an open merge, cherry-pick, revert or rebase, and reports `rollback.ok` false when any path could not be restored or checked.
+- Migration leaves a private MCP server out of a repository unless git ignores `.agents/mcp_config.json`.
 
 ### Fixed
 
