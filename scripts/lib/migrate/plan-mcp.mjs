@@ -7,16 +7,92 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { MCP_LAUNCHER_SOURCE_PATH } from './constants.mjs';
+import { unsafeDestinationReason } from './destination-guard.mjs';
 import { isRegularFile, normalizePathForCompare, readJsonSafe, safeRealpath } from './fs-utils.mjs';
 import { getClaudeDesktopConfigCandidates, transformMcpServer } from './mcp-transform.mjs';
 import { resolveContainedDestination, resolveContainedRealpath } from './path-guard.mjs';
+import {
+  carriesCredential,
+  isIgnoredByGit,
+  recordedWorkspaceServers,
+  workspaceServerHash,
+} from './workspace-mcp.mjs';
+
+const WORKSPACE_MCP_REL = '.agents/mcp_config.json';
+
+/**
+ * A stager for one workspace server definition. Adding a server to a file is
+ * safe whatever else the file holds, and one that is already there is replaced
+ * only when it is still as migration wrote it. `privateSource` marks
+ * definitions git does not share: a credential in one goes only to a file git
+ * ignores.
+ */
+function createWorkspaceServerStager({ mcpCtx, options, warnings, youCheck }) {
+  const ignoredTargets = new Map();
+  const isTargetIgnored = (repoRoot) => {
+    if (!ignoredTargets.has(repoRoot)) ignoredTargets.set(repoRoot, isIgnoredByGit(repoRoot, WORKSPACE_MCP_REL));
+    return ignoredTargets.get(repoRoot);
+  };
+
+  return (draft, { name, config, repoRoot, sourceLabel, privateSource, targetPath }) => {
+    const target = `${name} (${sourceLabel})`;
+    const servers = draft.doc.mcpServers;
+    const current = Object.prototype.hasOwnProperty.call(servers, name) ? servers[name] : null;
+    const recordedHash = draft.recorded.get(name) || null;
+    const collision = () => warnings.push({
+      category: 'mcp_collision',
+      target,
+      message: `Workspace MCP server "${name}" already exists in ${targetPath}; keeping the existing definition.`,
+    });
+    if (draft.claimed.has(name)) {
+      if (current) collision();
+      return;
+    }
+    draft.claimed.add(name);
+    if (options.sync && recordedHash && !current) {
+      warnings.push({
+        category: 'mcp',
+        target,
+        message: `Workspace MCP server "${name}" was removed from ${targetPath} after migration, so --sync leaves it out.`,
+      });
+      return;
+    }
+    if (privateSource && carriesCredential(config) && !isTargetIgnored(repoRoot)) {
+      const item = {
+        category: 'mcp_private_secret',
+        target,
+        message: `Workspace MCP server "${name}" ${current ? 'was left as it is' : 'was not migrated'}: it holds a credential that only your own configuration has, and git would track ${targetPath}. Add ${WORKSPACE_MCP_REL} to the repository's .gitignore or .git/info/exclude and run the migration again.`,
+      };
+      warnings.push(item);
+      youCheck.push({ ...item });
+      return;
+    }
+    const convert = (ctx) => transformMcpServer(name, config, sourceLabel, ctx, {
+      rewritePluginRoot: false,
+      destination: targetPath,
+    });
+    if (current) {
+      const next = convert({ existingAgyServerNames: mcpCtx.existingAgyServerNames, warnings: [], youCheck: [] });
+      const currentHash = workspaceServerHash(current);
+      if (next && workspaceServerHash(next) === currentHash) return;
+      if (recordedHash !== currentHash) {
+        collision();
+        return;
+      }
+    }
+    const transformed = convert(mcpCtx);
+    if (!transformed) return;
+    servers[name] = transformed;
+    draft.written.push({ name, sha256: workspaceServerHash(transformed) });
+  };
+}
 
 /**
  * MCP Servers (Safe Selective Reuse -> plugins/claude-user/mcp_config.json)
  */
 export function planMcpServers(ctx) {
-  const { claudeJson, claudeUserPluginDir, existingAgyServerNames, flags, options, parity, paths,
-    resolvedRepos, stageTextFile, warnings, youCheck } = ctx;
+  const { claudeJson, claudeUserPluginDir, existingAgyServerNames, filesToWrite, flags, options, parity,
+    paths, resolvedRepos, stageTextFile, unchangedItems, unreadableSources, warnings, youCheck } = ctx;
   const migratedMcpServers = {};
   const migratedMcpSources = new Map();
   const mcpCtx = { existingAgyServerNames, warnings, youCheck };
@@ -27,6 +103,7 @@ export function planMcpServers(ctx) {
       parity.mcp_servers.discovered += 1;
       const transformed = transformMcpServer(name, serverMap[name], sourceLabel, mcpCtx, {
         rewritePluginRoot: false,
+        destination: path.join(claudeUserPluginDir, 'mcp_config.json'),
       });
       if (!transformed) continue;
       if (Object.prototype.hasOwnProperty.call(migratedMcpServers, name)) {
@@ -46,15 +123,20 @@ export function planMcpServers(ctx) {
   // servers belong in the global claude-user plugin. Both project sources feed
   // one draft per target so the second source cannot overwrite the first.
   const workspaceMcpDrafts = new Map();
-  const stageWorkspaceMcpMap = (repoRoot, serverMap, sourceLabel) => {
+  const recordedServers = options.includeRepos ? recordedWorkspaceServers(paths) : new Map();
+  const stageWorkspaceServer = createWorkspaceServerStager({ mcpCtx, options, warnings, youCheck });
+  const stageWorkspaceMcpMap = (repoRoot, serverMap, sourceLabel, privateSource) => {
     if (!serverMap || typeof serverMap !== 'object' || Array.isArray(serverMap)) return;
     const rootReal = safeRealpath(repoRoot);
     const targetPath = resolveContainedDestination(rootReal, path.join(repoRoot, '.agents', 'mcp_config.json'));
-    if (!targetPath) {
+    const refusal = targetPath
+      ? unsafeDestinationReason(path.join(rootReal, '.agents', 'mcp_config.json'), paths)
+      : '.agents resolves outside the repository root';
+    if (!targetPath || refusal) {
       warnings.push({
         category: 'project_containment',
         target: path.join(repoRoot, '.agents', 'mcp_config.json'),
-        message: 'Skipped workspace MCP servers because .agents resolves outside the repository root.',
+        message: `Skipped workspace MCP servers: ${refusal}.`,
       });
       return;
     }
@@ -76,39 +158,45 @@ export function planMcpServers(ctx) {
       if (!doc.mcpServers || typeof doc.mcpServers !== 'object' || Array.isArray(doc.mcpServers)) {
         doc.mcpServers = {};
       }
-      draft = { doc, added: 0 };
+      draft = {
+        doc,
+        written: [],
+        claimed: new Set(),
+        recorded: recordedServers.get(normalizePathForCompare(targetPath)) || new Map(),
+      };
       workspaceMcpDrafts.set(targetPath, draft);
     }
     for (const name of Object.keys(serverMap).sort()) {
       parity.mcp_servers.discovered += 1;
-      if (Object.prototype.hasOwnProperty.call(draft.doc.mcpServers, name)) {
-        warnings.push({
-          category: 'mcp_collision',
-          target: `${name} (${sourceLabel})`,
-          message: `Workspace MCP server "${name}" already exists in ${targetPath}; keeping the existing definition.`,
-        });
-        continue;
-      }
-      const transformed = transformMcpServer(name, serverMap[name], sourceLabel, mcpCtx, {
-        rewritePluginRoot: false,
-      });
-      if (!transformed) continue;
-      draft.doc.mcpServers[name] = transformed;
-      draft.added += 1;
+      stageWorkspaceServer(draft, { name, config: serverMap[name], repoRoot, sourceLabel, privateSource, targetPath });
     }
   };
 
   const flushWorkspaceMcpDrafts = () => {
     for (const [targetPath, draft] of workspaceMcpDrafts) {
-      if (draft.added === 0) continue;
-      const status = stageTextFile(
+      if (draft.written.length === 0) {
+        if (isRegularFile(targetPath)) {
+          unchangedItems.push({
+            category: 'workspace_mcp',
+            target: targetPath,
+            detail: 'No workspace-scoped MCP server to add or update',
+          });
+        }
+        continue;
+      }
+      stageTextFile(
         targetPath,
         `${JSON.stringify(draft.doc, null, 2)}\n`,
         'workspace_mcp',
-        `Stage ${draft.added} workspace-scoped MCP server(s)`
+        `Stage ${draft.written.length} workspace-scoped MCP server(s)`
       );
-      if (status === 'unchanged') parity.mcp_servers.unchanged += draft.added;
-      else parity.mcp_servers.planned += draft.added;
+      // The content starts from the file as it is, so writing it keeps every
+      // server and setting the user has there.
+      Object.assign(filesToWrite[filesToWrite.length - 1], {
+        workspace_servers: draft.written,
+        merges_existing: true,
+      });
+      parity.mcp_servers.planned += draft.written.length;
     }
   };
 
@@ -131,7 +219,7 @@ export function planMcpServers(ctx) {
         });
         continue;
       }
-      stageWorkspaceMcpMap(repoRoot, projData.mcpServers, `~/.claude.json#projects[${projKey}]`);
+      stageWorkspaceMcpMap(repoRoot, projData.mcpServers, `~/.claude.json#projects[${projKey}]`, true);
     }
   }
 
@@ -142,6 +230,7 @@ export function planMcpServers(ctx) {
     if (parsed.ok && parsed.data && parsed.data.mcpServers) {
       ingestMcpMap(parsed.data.mcpServers, '~/.claude/mcp.json');
     } else if (!parsed.ok) {
+      unreadableSources.push(userClaudeMcpPath);
       warnings.push({
         category: 'mcp',
         target: userClaudeMcpPath,
@@ -157,6 +246,7 @@ export function planMcpServers(ctx) {
     if (parsed.ok && parsed.data && parsed.data.mcpServers) {
       ingestMcpMap(parsed.data.mcpServers, desktopPath);
     } else if (!parsed.ok) {
+      unreadableSources.push(desktopPath);
       warnings.push({
         category: 'mcp',
         target: desktopPath,
@@ -182,8 +272,9 @@ export function planMcpServers(ctx) {
       }
       const parsed = readJsonSafe(containedMcpPath);
       if (parsed.ok && parsed.data && parsed.data.mcpServers) {
-        stageWorkspaceMcpMap(repoRoot, parsed.data.mcpServers, containedMcpPath);
+        stageWorkspaceMcpMap(repoRoot, parsed.data.mcpServers, containedMcpPath, isIgnoredByGit(repoRoot, '.mcp.json'));
       } else if (!parsed.ok) {
+        unreadableSources.push(containedMcpPath);
         warnings.push({
           category: 'mcp',
           target: containedMcpPath,

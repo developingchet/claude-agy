@@ -3,6 +3,7 @@
  * AGENTS.md, .claude/rules, .claude/commands and .claude/agents.
  */
 
+import fs from 'node:fs';
 import path from 'node:path';
 
 import {
@@ -11,6 +12,7 @@ import {
   convertRuleToAgyReference,
 } from './asset-convert.mjs';
 import { AGY_RULE_MAX_BYTES } from './constants.mjs';
+import { isBroadDirectory, linkBelowRoot, unsafeDestinationReason } from './destination-guard.mjs';
 import { allocateUniqueSlug, hasCircularAgentsReference } from './frontmatter.mjs';
 import {
   isDirectory,
@@ -30,11 +32,33 @@ import {
 } from './path-guard.mjs';
 import { walkSafeContainedDirectory } from './plugin-discovery.mjs';
 
+const AGENTS_LINE_CATEGORY = Object.freeze({ claude_md: 'project_claude_md', rule: 'project_claude_rule' });
+
+/**
+ * @param {string[]} lines
+ * @param {boolean} fileExists
+ */
+export function agentsMdDetail(lines, fileExists) {
+  return fileExists
+    ? `Append ${lines.join(', ')} to existing AGENTS.md`
+    : `Create AGENTS.md referencing ${lines.join(', ')}`;
+}
+
+// Whether two paths name one file, through a symlink or a hard link.
+function isSameFile(a, b) {
+  try {
+    const [left, right] = [a, b].map((file) => fs.statSync(file, { bigint: true }));
+    return left.dev === right.dev && left.ino === right.ino && left.ino !== 0n;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Project Assets (ONLY when --include-repos is passed)
  */
 export function planProjectAssets(ctx) {
-  const { agentsMdAppends, claudeJson, deferredRepoStayAgents, denySetLower, options, parity,
+  const { agentsMdAppends, claudeJson, deferredRepoStayAgents, denySetLower, options, parity, paths,
     skippedDenied, stageTextFile, unchangedItems, warnings, youCheck } = ctx;
   const resolvedRepos = [];
   if (options.includeRepos) {
@@ -72,6 +96,14 @@ export function planProjectAssets(ctx) {
         }
         continue;
       }
+      if (isBroadDirectory(resolved, paths.homeDir)) {
+        warnings.push({
+          category: 'repos',
+          target: resolved,
+          message: 'Skipped this repository: migration never writes into the filesystem root, the home directory or a directory that holds it.',
+        });
+        continue;
+      }
       resolvedRepos.push(resolved);
     }
 
@@ -91,7 +123,29 @@ export function planProjectAssets(ctx) {
         });
         continue;
       }
+      const projectPluginRefusal = unsafeDestinationReason(
+        path.join(repoRootReal, '.agents', 'plugins', 'claude-project'),
+        paths,
+      );
+      if (projectPluginRefusal) {
+        warnings.push({
+          category: 'project_containment',
+          target: path.join(repoRoot, '.agents'),
+          message: `Skipped project assets of ${repoRoot}: ${projectPluginRefusal}.`,
+        });
+        continue;
+      }
       let needsRepoProjectPlugin = false;
+      const repoAgentsMd = path.join(repoRootReal, 'AGENTS.md');
+      const skipAgentsMdItself = (file, refLine) => {
+        if (!isSameFile(file, repoAgentsMd)) return false;
+        warnings.push({
+          category: 'circular_include',
+          target: file,
+          message: `Skipped ${refLine}: the file and AGENTS.md are the same file.`,
+        });
+        return true;
+      };
       const usedRepoCmdSlugs = new Set();
       const usedRepoRuleSlugs = new Set();
       const usedRepoAgentSlugs = new Set();
@@ -105,6 +159,7 @@ export function planProjectAssets(ctx) {
       for (const src of claudeMdSources) {
         if (!isRegularFile(src.file)) continue;
         parity.claude_md.discovered += 1;
+        if (skipAgentsMdItself(src.file, src.refLine)) continue;
         const content = readUtf8Safe(src.file);
         if (hasCircularAgentsReference(content)) {
           warnings.push({
@@ -193,6 +248,7 @@ export function planProjectAssets(ctx) {
                 });
                 continue;
               }
+              if (skipAgentsMdItself(rf.source, `@[${relRef}](${relRef})`)) continue;
               linesToEnsure.push({ refLine: `@[${relRef}](${relRef})`, kind: 'rule' });
             }
           }
@@ -206,6 +262,12 @@ export function planProjectAssets(ctx) {
             category: 'project_containment',
             target: path.join(repoRoot, 'AGENTS.md'),
             message: 'Skipped AGENTS.md updates because the file resolves outside the repository root (symlink or junction).',
+          });
+        } else if (linkBelowRoot(repoRootReal, repoAgentsMd)) {
+          warnings.push({
+            category: 'project_containment',
+            target: path.join(repoRoot, 'AGENTS.md'),
+            message: `Skipped AGENTS.md updates because AGENTS.md is a link, which migration does not write through. Add ${linesToEnsure.map((item) => item.refLine).join(', ')} by hand where AGY should read it.`,
           });
         } else {
         const agentsExists = isRegularFile(agentsMdPath);
@@ -230,20 +292,21 @@ export function planProjectAssets(ctx) {
 
         const missingLines = missingItems.map((item) => item.refLine);
         if (missingLines.length === 0) {
-          unchangedItems.push({
-            category: 'project_claude_md',
-            target: agentsMdPath,
-            detail: 'AGENTS.md already references all project CLAUDE.md and always-on rule files',
-          });
+          for (const kind of new Set(unchangedItemsForRepo.map((item) => item.kind))) {
+            unchangedItems.push({
+              category: AGENTS_LINE_CATEGORY[kind],
+              target: agentsMdPath,
+              detail: `AGENTS.md already references all project ${kind === 'rule' ? 'always-on rule' : 'CLAUDE.md'} files`,
+            });
+          }
         } else {
           agentsMdAppends.push({
             path: path.resolve(agentsMdPath),
             lines: missingLines,
             create_if_missing: !agentsExists,
-            category: 'project_claude_md',
-            detail: agentsExists
-              ? `Append ${missingLines.join(', ')} to existing AGENTS.md`
-              : `Create AGENTS.md referencing ${missingLines.join(', ')}`,
+            line_categories: missingItems.map((item) => AGENTS_LINE_CATEGORY[item.kind]),
+            category: AGENTS_LINE_CATEGORY[missingItems[0].kind],
+            detail: agentsMdDetail(missingLines, agentsExists),
           });
         }
         }

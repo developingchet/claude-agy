@@ -44,7 +44,7 @@ function findClaudeEnvVars(value, found = new Set()) {
 
 export function transformMcpServer(name, rawConfig, sourceLabel, ctx, options = {}) {
   const { existingAgyServerNames, warnings, youCheck } = ctx;
-  const { rewritePluginRoot = false } = options;
+  const { rewritePluginRoot = false, destination = 'the migrated MCP configuration' } = options;
 
   if (!rawConfig || typeof rawConfig !== 'object' || Array.isArray(rawConfig)) {
     warnings.push({
@@ -137,7 +137,7 @@ export function transformMcpServer(name, rawConfig, sourceLabel, ctx, options = 
       youCheck.push({
         category: 'mcp_secrets',
         target: `${name} (${sourceLabel})`,
-        message: `Review sensitive env key(s) copied into isolated claude-user MCP config: ${secretKeys.join(', ')}.`,
+        message: `Review sensitive env key(s) copied into ${destination}: ${secretKeys.join(', ')}.`,
       });
     }
   }

@@ -1,5 +1,5 @@
-// How Claude Code sources are read: frontmatter forms, tool limits and what a
-// converted asset cannot carry over.
+// How Claude Code sources are read: unreadable indexes, frontmatter forms, tool
+// limits, execute bits and what a converted asset cannot carry over.
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -23,7 +23,55 @@ import {
 } from './helpers/migrate-fixtures.mjs';
 
 const pluginDir = (fx, name) => path.join(fx.geminiConfigDir, 'plugins', name);
+const targets = (list) => list.map((item) => path.resolve(item.target));
 const frontmatter = (...lines) => parseFrontmatter(['---', ...lines, '---', 'Body.', ''].join('\n'));
+
+test('sync removes nothing while a file that names its sources cannot be read', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    dryRunAndApply(fixtureArgs(fx));
+    const index = path.join(fx.claudeDir, 'plugins', 'installed_plugins.json');
+    const text = fs.readFileSync(index, 'utf8');
+    fs.writeFileSync(index, text.slice(0, 40));
+    fs.rmSync(path.join(fx.claudeDir, 'skills', 'good-skill'), { recursive: true });
+    const removedSkill = path.join(pluginDir(fx, 'claude-user'), 'skills', 'good-skill', 'SKILL.md');
+
+    const broken = runMigrateCli(fixtureArgs(fx, '--sync'));
+    assert.equal(broken.code, 0, broken.stdout);
+    assert.deepEqual(broken.json.sync.removed, []);
+    const kept = broken.json.sync.source_removed_kept;
+    assert.ok(targets(kept).includes(removedSkill));
+    assert.ok(kept.every((item) => item.reason.includes('installed_plugins.json could not be read')));
+
+    fs.writeFileSync(index, text);
+    assert.deepEqual(targets(runMigrateCli(fixtureArgs(fx, '--sync')).json.sync.removed), [removedSkill]);
+  });
+});
+
+test('copied scripts keep their execute bits', { skip: process.platform === 'win32' && 'Windows has no execute bits' }, async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    const skill = path.join(fx.claudeDir, 'skills', 'good-skill');
+    writeText(path.join(skill, 'scripts', 'run.sh'), '#!/bin/sh\necho ok\n');
+    writeText(path.join(skill, 'notes.txt'), 'notes\n');
+    fs.chmodSync(path.join(skill, 'scripts', 'run.sh'), 0o755);
+    dryRunAndApply(fixtureArgs(fx));
+    const copied = path.join(pluginDir(fx, 'claude-user'), 'skills', 'good-skill');
+    const script = path.join(copied, 'scripts', 'run.sh');
+    const executable = (file) => (fs.statSync(file).mode & 0o111) !== 0;
+    assert.equal(executable(script), true);
+    assert.equal(executable(path.join(copied, 'notes.txt')), false);
+    assert.deepEqual(runMigrateCli(fixtureArgs(fx, '--sync')).json.planned_changes, []);
+
+    // A copy without them is repaired by a migration and by a sync.
+    for (const flags of [[], ['--sync']]) {
+      fs.chmodSync(script, 0o644);
+      const { dry } = dryRunAndApply(fixtureArgs(fx, ...flags));
+      assert.ok(targets(dry.planned_changes).includes(script));
+      assert.equal(executable(script), true);
+    }
+  });
+});
 
 test('an agent whose listed tools have no AGY equivalent is not migrated with the default tools', async () => {
   for (const [tools, reason] of [
@@ -81,5 +129,16 @@ test('a deny rule AGY may not enforce is reported and marked in MIGRATION_NOTES.
     const notes = fs.readFileSync(path.join(pluginDir(fx, 'claude-user'), 'MIGRATION_NOTES.md'), 'utf8');
     assert.match(notes, /`Read\(\/\/\*\*\/\*\.secret\)` -> .*may not be enforced/);
     assert.doesNotMatch(notes, /`Bash\(rm -rf:\*\)` -> .*may not be enforced/);
+  });
+});
+
+test('a plugin MCP server that loads files beside its script is reported', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    const support = () => runMigrateCli(fixtureArgs(fx)).json.compatibility_warnings
+      .filter((item) => item.category === 'plugin_mcp_support').map((item) => item.message);
+    assert.deepEqual(support(), []);
+    writeText(path.join(fx.plugMktA, 'server.js'), "import { run } from './lib/run.js';\nrun();\n");
+    assert.match(support().join('\n'), /Only server\.js is copied for MCP server "helper-a-mcp"/);
   });
 });

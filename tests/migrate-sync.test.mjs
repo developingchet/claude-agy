@@ -427,7 +427,9 @@ test('migrate, edit a source, sync, apply and uninstall restores a clean profile
     assert.equal(done.code, 0, done.stdout);
 
     assert.equal(fs.existsSync(path.join(fx.geminiConfigDir, 'plugins', 'claude-user')), false);
-    assert.equal(fs.existsSync(path.join(fx.geminiRoot, '.claude-agy-migrate', 'manifest.json')), false);
+    const left = readManifest(fx);
+    assert.equal(left.apply_state, 'uninstalled');
+    assert.deepEqual([...left.created_files, ...left.modified_files, ...left.appended_lines], []);
     assert.equal(fs.readFileSync(path.join(fx.geminiConfigDir, 'mcp_config.json'), 'utf8'), agyMcpBefore);
     assert.equal(fs.readFileSync(path.join(fx.repoNormal, 'AGENTS.md'), 'utf8'), agentsBefore);
     assert.equal(fs.existsSync(path.join(fx.repoCircular, '.agents')), false);

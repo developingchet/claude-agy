@@ -7,9 +7,12 @@ import test from 'node:test';
 
 import {
   buildSyntheticFixture,
+  dryRunAndApply,
+  fixtureArgs,
   runMigrateCli,
   withTempDir,
   writeJson,
+  writeSignedManifest,
   writeText,
 } from './helpers/migrate-fixtures.mjs';
 
@@ -198,5 +201,109 @@ test('migrate 15: --use-native-import strips inline plugin.json hooks, backs up 
       false,
       'Overwritten pre-existing plugin.json must NOT be tracked in manifest.created_files',
     );
+  });
+});
+
+// A fake AGY that imports one plugin with a skill into the named directories.
+function fakeImport(root, dirNames, skillText = 'Lint\n') {
+  const file = path.join(root, 'fake-agy-named.mjs');
+  writeText(file, [
+    "import fs from 'node:fs';",
+    "import path from 'node:path';",
+    "const out = path.join(process.env.HOME, '.gemini', 'config', 'plugins');",
+    `for (const name of ${JSON.stringify(dirNames)}) {`,
+    "  fs.mkdirSync(path.join(out, name, 'skills', 'lint'), { recursive: true });",
+    "  fs.writeFileSync(path.join(out, name, 'plugin.json'), JSON.stringify({ name }));",
+    `  fs.writeFileSync(path.join(out, name, 'skills', 'lint', 'SKILL.md'), ${JSON.stringify(skillText)});`,
+    '}',
+  ].join('\n'));
+  return { AGY_BIN: file };
+}
+
+// Native import flags that leave helper@mkt-a as the only plugin.
+const oneHelper = (fx) => fixtureArgs(fx, '--use-native-import', '--exclude', 'helper@mkt-b');
+
+test('a native import is installed where the dry-run said, whatever directory name AGY used', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    const own = path.join(fx.geminiConfigDir, 'plugins', 'helper', 'plugin.json');
+    writeJson(own, { name: 'helper', mine: true });
+    const { dry } = dryRunAndApply(oneHelper(fx), fakeImport(root, ['helper']));
+    const planned = dry.planned_changes.find((change) => change.type === 'native_plugin_import').target;
+    assert.equal(fs.readFileSync(path.join(planned, 'skills', 'lint', 'SKILL.md'), 'utf8'), 'Lint\n');
+    assert.equal(JSON.parse(fs.readFileSync(own, 'utf8')).mine, true);
+    assert.equal(fs.existsSync(path.join(path.dirname(own), 'skills')), false);
+  });
+});
+
+test('a native import that matches no single planned plugin installs and writes nothing', async () => {
+  for (const [names, reason] of [
+    [['something-else'], /matches no single planned plugin/],
+    [['helper', 'claude-helper'], /produced both/],
+  ]) {
+    await withTempDir(async (root) => {
+      const fx = buildSyntheticFixture(root);
+      const env = fakeImport(root, names);
+      const dry = runMigrateCli(oneHelper(fx), env);
+      const applied = runMigrateCli([...oneHelper(fx), '--apply', '--plan-id', dry.json.plan_id], env);
+      assert.equal(applied.code, 1, applied.stdout);
+      assert.match(applied.json.error, reason);
+      assert.deepEqual(applied.json.applied_changes, []);
+      assert.equal(fs.existsSync(path.join(fx.geminiConfigDir, 'plugins')), false);
+    });
+  }
+});
+
+test('a native import never writes or deletes through a link, and its dry-run says so', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    const elsewhere = path.join(root, 'elsewhere');
+    writeText(path.join(elsewhere, 'hooks.json'), '{"hooks":{}}\n');
+    fs.mkdirSync(path.join(fx.geminiConfigDir, 'plugins'), { recursive: true });
+    fs.symlinkSync(elsewhere, path.join(fx.geminiConfigDir, 'plugins', 'claude-helper-mkt-a'), 'junction');
+    const env = fakeImport(root, ['claude-helper-mkt-a']);
+    const dry = runMigrateCli(oneHelper(fx), env);
+    assert.match(dry.json.refused_destinations[0].reason, /symlink or junction/);
+    assert.ok(dry.json.you_check.some((item) => /removes the active hook file/.test(item.message)));
+    const applied = runMigrateCli([...oneHelper(fx), '--apply', '--plan-id', dry.json.plan_id], env);
+    assert.equal(applied.code, 1, applied.stdout);
+    assert.deepEqual(fs.readdirSync(elsewhere), ['hooks.json']);
+  });
+
+  // A link deeper than the plugin directory shows only once AGY's files are known.
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    const elsewhere = path.join(root, 'elsewhere');
+    fs.mkdirSync(elsewhere);
+    const target = path.join(fx.geminiConfigDir, 'plugins', 'claude-helper-mkt-a');
+    fs.mkdirSync(target, { recursive: true });
+    fs.symlinkSync(elsewhere, path.join(target, 'skills'), 'junction');
+    const env = fakeImport(root, ['claude-helper-mkt-a']);
+    const dry = runMigrateCli(oneHelper(fx), env);
+    const applied = runMigrateCli([...oneHelper(fx), '--apply', '--plan-id', dry.json.plan_id], env);
+    assert.match(applied.json.error, /Refusing to write .*symlink or junction/);
+    assert.deepEqual(applied.json.applied_changes, []);
+    assert.deepEqual(fs.readdirSync(elsewhere), []);
+  });
+});
+
+test('uninstall removes a plugin that was imported natively more than once', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    dryRunAndApply(oneHelper(fx), fakeImport(root, ['helper'], 'First\n'));
+    dryRunAndApply(oneHelper(fx), fakeImport(root, ['helper'], 'Second\n'));
+    const manifestPath = path.join(fx.geminiRoot, '.claude-agy-migrate', 'manifest.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    assert.deepEqual(manifest.modified_files, []);
+
+    // Records as versions that listed such a file twice left them.
+    const skill = manifest.created_files.find((rec) => /lint.SKILL\.md$/.test(rec.path));
+    manifest.modified_files.push({ path: skill.path, sha256: skill.sha256, action: 'overwritten' });
+    skill.sha256 = '0'.repeat(64);
+    writeSignedManifest(manifestPath, fx.homeDir, manifest);
+
+    const { applied } = dryRunAndApply(fixtureArgs(fx, '--uninstall'));
+    assert.deepEqual(applied.skipped_modified_files, []);
+    assert.equal(fs.existsSync(path.join(fx.geminiConfigDir, 'plugins', 'claude-helper-mkt-a')), false);
   });
 });

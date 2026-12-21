@@ -97,6 +97,7 @@ export function buildStatusReport(options = {}) {
     `JSON entries: ${manifest.modified_json_entries.length}`,
     `Permission rules: ${manifest.modified_permission_rules.length}`,
     `Appended lines: ${manifest.appended_lines.length}`,
+    `Workspace MCP servers: ${manifest.workspace_mcp_servers.length}`,
     `Backups: ${backups.length}`,
   ];
   for (const backup of backups) {
@@ -130,6 +131,7 @@ export function buildStatusReport(options = {}) {
       modified_json_entries: manifest.modified_json_entries.length,
       modified_permission_rules: manifest.modified_permission_rules.length,
       appended_lines: manifest.appended_lines.length,
+      workspace_mcp_servers: manifest.workspace_mcp_servers.length,
       backups: manifest.backups.length,
     },
     backups: backups.map((backup) => ({

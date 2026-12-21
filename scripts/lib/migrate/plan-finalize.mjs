@@ -4,18 +4,43 @@
 
 import path from 'node:path';
 
-import { onlyCategorySet } from './cli-args.mjs';
-import { computePlanId, safeRealpath } from './fs-utils.mjs';
+import { isLeftOutByOnly, onlyCategorySet } from './cli-args.mjs';
+import { unsafeDestinationReason } from './destination-guard.mjs';
+import { computePlanId, executeBits, safeRealpath } from './fs-utils.mjs';
 import { filterPlanByOnly } from './only-filter.mjs';
 import { isInsideRoot } from './path-guard.mjs';
+
+/**
+ * Planned destinations the guard of every write refuses. An apply with one of
+ * them stops before its first write.
+ * @param {string[]} targets
+ * @param {any} paths  runtime paths
+ */
+function refusedDestinations(targets, paths) {
+  return [...new Set(targets)]
+    .map((target) => ({ path: target, reason: unsafeDestinationReason(target, paths) }))
+    .filter((item) => item.reason !== null)
+    .sort((a, b) => a.path.localeCompare(b.path));
+}
+
+function refusalWarnings(refused) {
+  const byReason = new Map();
+  for (const { path: target, reason } of refused) byReason.set(reason, [...(byReason.get(reason) || []), target]);
+  return [...byReason].map(([reason, targets]) => ({
+    category: 'destination_refused',
+    target: targets[0],
+    message: `An apply refuses this plan and writes nothing: ${reason}. It affects ${targets.length} planned destination(s), ${targets[0]}${targets.length > 1 ? ' and others' : ''}.`,
+  }));
+}
 
 export function finalizeMigrationPlan(ctx) {
   const { agentsMdAppends, applyPermissions, copiedPluginFiles, effectiveAgentsMode, excludeList,
     filesToWrite, jsonMerges, nativePluginImports, options, parity, parityMatrix, paths,
-    permissionMerges, resolvedRepos, skippedDenied, staysBehind, unchangedItems, useNativeImport,
-    warnings, youCheck } = ctx;
-  filterPlanByOnly({
-    onlyCategories: onlyCategorySet(options.only),
+    permissionMerges, resolvedRepos, skippedDenied, staysBehind, unchangedItems, unreadableSources,
+    useNativeImport, warnings, youCheck } = ctx;
+  const onlyCategories = onlyCategorySet(options.only);
+  const retainedTargets = filterPlanByOnly({
+    onlyCategories,
     filesToWrite,
     copiedPluginFiles,
     jsonMerges,
@@ -44,6 +69,21 @@ export function finalizeMigrationPlan(ctx) {
     const root = repoRootsReal.find((candidate) => isInsideRoot(candidate, absolute));
     if (root) op.containment_root = root;
   }
+  for (const op of copiedPluginFiles) {
+    const bits = executeBits(op.source);
+    if (bits !== 0) op.execute_bits = bits;
+  }
+
+  const refused = refusedDestinations([
+    ...jsonMerges.map((m) => m.path),
+    ...permissionMerges.map((pm) => pm.path),
+    ...nativePluginImports.map((ni) => ni.targetPluginDir),
+    ...filesToWrite.map((f) => f.path),
+    ...copiedPluginFiles.map((f) => f.target),
+    ...agentsMdAppends.map((a) => a.path),
+  ], paths);
+  // --sync reports each of these as a conflict of its own instead.
+  if (!options.sync) warnings.push(...refusalWarnings(refused));
 
   const planHashPayload = {
     mode: 'migrate',
@@ -60,6 +100,7 @@ export function finalizeMigrationPlan(ctx) {
       source: f.source,
       target: f.target,
       sha256: f.sha256,
+      execute_bits: f.execute_bits,
     })),
     json_merges: jsonMerges.map((m) => ({
       path: m.path,
@@ -86,6 +127,7 @@ export function finalizeMigrationPlan(ctx) {
       create_if_missing: a.create_if_missing,
       containment_root: a.containment_root || null,
     })),
+    refused_destinations: refused.length > 0 ? refused : undefined,
   };
 
   const planId = computePlanId(planHashPayload);
@@ -134,9 +176,12 @@ export function finalizeMigrationPlan(ctx) {
       agents_md_appends: agentsMdAppends,
     },
     planned_changes: plannedChanges,
+    refused_destinations: refused,
     unchanged: unchangedItems,
+    retained_targets: retainedTargets,
+    unreadable_sources: unreadableSources,
     compatibility_warnings: warnings,
-    you_check: youCheck,
+    you_check: youCheck.filter((item) => !isLeftOutByOnly(item.category, onlyCategories)),
     stays_behind: staysBehind,
     skipped_denied: skippedDenied,
     parity_matrix: parityMatrix,

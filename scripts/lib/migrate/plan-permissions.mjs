@@ -65,7 +65,8 @@ export function planUserHooks(ctx) {
  */
 export function planPermissions(ctx) {
   const { applyPermissions, claudeUserPluginDir, flags, loadedSettings, options, parity, paths,
-    permissionMerges, resolvedRepos, stageTextFile, unchangedItems, warnings, youCheck } = ctx;
+    permissionMerges, resolvedRepos, stageTextFile, unchangedItems, unreadableSources, warnings,
+    youCheck } = ctx;
   const permSources = [...loadedSettings];
   if (options.includeRepos) {
     for (const repoRoot of resolvedRepos) {
@@ -87,6 +88,7 @@ export function planPermissions(ctx) {
         if (parsed.ok && parsed.data && typeof parsed.data === 'object') {
           permSources.push({ path: settingsReal, label: repoSettingsPath, scope: 'project', repoRoot: repoRootReal, data: parsed.data });
         } else if (!parsed.ok) {
+          unreadableSources.push(repoSettingsPath);
           warnings.push({
             category: 'settings',
             target: repoSettingsPath,

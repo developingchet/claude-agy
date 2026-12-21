@@ -155,6 +155,10 @@ function runUninstallApply(options) {
   return { exitCode: 0, stdout: renderMigrationOutput(envelope, options) };
 }
 
+function canApply(plan) {
+  return plan.planned_changes.length > 0 && plan.refused_destinations.length === 0;
+}
+
 function runMigrateDryRun(options) {
   const plan = buildMigrationPlan(options);
   const envelope = {
@@ -166,6 +170,7 @@ function runMigrateDryRun(options) {
     plan_id: plan.plan_id,
     summary: formatMigrateSummary('dry-run', plan, null, options),
     planned_changes: plan.planned_changes,
+    refused_destinations: plan.refused_destinations,
     unchanged: plan.unchanged,
     compatibility_warnings: plan.compatibility_warnings,
     you_check: plan.you_check,
@@ -173,7 +178,7 @@ function runMigrateDryRun(options) {
     skipped_denied: plan.skipped_denied,
     parity_matrix: plan.parity_matrix,
     manifest_path: plan.paths.manifestPath,
-    next_command: plan.planned_changes.length > 0 ? buildNextCommand(options, plan.plan_id, false) : null,
+    next_command: canApply(plan) ? buildNextCommand(options, plan.plan_id, false) : null,
   };
   if (options.json) {
     envelope.operations = publicPlanOperations(plan.operations);
@@ -199,9 +204,8 @@ function migrateApplyFailure(result, options) {
   } else if (result.plan) {
     failure.plan_id = result.plan.plan_id;
     failure.current_plan_summary = formatMigrateSummary('dry-run', result.plan, null, options);
-    failure.next_command = result.plan.planned_changes.length > 0
-      ? buildNextCommand(options, result.plan.plan_id, false)
-      : null;
+    failure.refused_destinations = result.plan.refused_destinations;
+    failure.next_command = canApply(result.plan) ? buildNextCommand(options, result.plan.plan_id, false) : null;
   }
   return {
     exitCode: result.exitCode,

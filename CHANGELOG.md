@@ -8,9 +8,16 @@
 - `task` and `fanout` keep the Git LFS filter when it is configured in git's system config, as Git for Windows does. LFS files are no longer listed as modified, rolled back to pointer text or committed as plain blobs. Only the values `git lfs install` writes are taken over, and a changed `.lfsconfig` now counts as a changed git configuration.
 - A `--verify` command returns when it exits, and `--verify-timeout` ends it, also when a background process it started keeps the output open.
 - `task` without `--rollback-on-fail` starts during an unfinished merge or beside an embedded repository without a commit, with a warning and without a diff.
+- `migrate --uninstall` removes only the MCP servers migration wrote and keeps servers added by hand, also between two migrations. It backs up every file it removes and keeps the signed manifest, so `--restore` works for every listed backup after an uninstall. It also removes a natively imported plugin that was imported more than once and an `AGENTS.md` that a later migration extended.
+- A migration dry-run lists destinations that apply would refuse, such as a path behind a symlink or junction, in `refused_destinations`. It prints no apply command for such a plan, and an apply writes nothing. A home directory under git, or a repository whose `.agents` is a link, is skipped with a warning.
+- `migrate --use-native-import` installs each plugin where the dry-run said. It stops before any change when AGY's output matches no single planned plugin, and it never writes or deletes through a link.
+- `migrate --sync` changes nothing after a migration limited with `--only`, and removes nothing while a Claude Code file that names the sources cannot be read. It updates workspace MCP servers that migration wrote and nobody edited.
+- `migrate --only` covers every category, and its review items leave out groups that were not selected.
 - An agent whose listed tools have no AGY equivalent is skipped with a warning instead of getting AGY's default tools.
+- A private MCP server that holds a credential (local scope, or a git-ignored `.mcp.json`) is written to a repository only when git ignores `.agents/mcp_config.json`.
 - Migrated deny and ask rules that AGY may not enforce are listed under `you_check` and marked in `MIGRATION_NOTES.md`.
 - Migration reads YAML block scalars and multi-line values in frontmatter as their text.
+- Migration keeps the execute bits of copied scripts and never adds a reference to a `CLAUDE.md` that is the same file as `AGENTS.md`.
 
 ## 0.1.5
 

@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { removableNamespaceRoot, unsafeDestinationReason } from './destination-guard.mjs';
-import { normalizePathForCompare, sha256Hex } from './fs-utils.mjs';
+import { executeBits, normalizePathForCompare, sha256Hex } from './fs-utils.mjs';
 import { shellQuote } from './output.mjs';
 
 /**
@@ -151,7 +151,15 @@ export function classifyFileWrites(operations, tracked, takeSource, paths) {
     const norm = normalizePathForCompare(target);
     const state = destinationState(target);
     const rec = tracked.get(norm);
-    const decision = decideFile(freshHash, state, rec, takeSource.has(norm), unsafeDestinationReason(target, paths));
+    // Content that starts from the file as it is replaces no edit, so the
+    // current hash takes the place of the recorded one.
+    const base = op.merges_existing && state.kind === 'file' && (!rec || rec.trusted)
+      ? /** @type {TrackedFile} */ ({ path: target, kind: 'modified', trusted: true, sha256: state.sha256 })
+      : rec;
+    let decision = decideFile(freshHash, state, base, takeSource.has(norm), unsafeDestinationReason(target, paths));
+    if (decision.status === 'unchanged' && rec?.trusted && op.execute_bits && executeBits(target) === 0) {
+      decision = { status: 'updated', write: true };
+    }
     if (decision.status === 'unchanged') {
       if (rec && !rec.trusted) {
         reverified.push({ path: target, sha256: freshHash });
@@ -254,12 +262,13 @@ export function filterEntryOperations(operations, manifest) {
  * (plugins/claude-* or a resolved repository's .agents/plugins/claude-project),
  * has no link on the way, and still hashes to the recorded content. An edited
  * one is kept and reported. Files migration overwrote are never removed here,
- * because the original belongs to the user.
+ * because the original belongs to the user. While a Claude Code file that names
+ * sources cannot be read, a missing source proves nothing, so every file stays.
  *
  * @param {{ created: TrackedFile[], modified: TrackedFile[], produced: Set<string>,
- *   paths: any, planRepos: string[], mixed: boolean }} input
+ *   paths: any, planRepos: string[], mixed: boolean, unreadableSources: string[] }} input
  */
-export function classifyRemovals({ created, modified, produced, paths, planRepos, mixed }) {
+export function classifyRemovals({ created, modified, produced, paths, planRepos, mixed, unreadableSources }) {
   const removals = [];
   const forgotten = [];
   /** @type {{ removed: object[], source_removed_kept: object[], forgotten: object[] }} */
@@ -279,6 +288,12 @@ export function classifyRemovals({ created, modified, produced, paths, planRepos
       continue;
     }
     const state = destinationState(target);
+    if (unreadableSources.length > 0) {
+      if (state.kind !== 'missing') {
+        keep(target, `this plan does not produce it, but ${unreadableSources.join(', ')} could not be read, so its source may still exist; repair that file and run --sync again`);
+      }
+      continue;
+    }
     if (state.kind === 'missing') {
       forgotten.push({ path: target });
       report.forgotten.push({ target });
@@ -298,7 +313,7 @@ export function classifyRemovals({ created, modified, produced, paths, planRepos
 
   for (const rec of modified) {
     if (rec.action !== 'overwritten') continue;
-    if (produced.has(normalizePathForCompare(rec.path))) continue;
+    if (produced.has(normalizePathForCompare(rec.path)) || unreadableSources.length > 0) continue;
     youCheck.push({
       category: 'sync_source_removed',
       target: rec.path,

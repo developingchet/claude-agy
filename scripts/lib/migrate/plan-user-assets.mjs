@@ -16,6 +16,7 @@ import {
 import {
   isDirectory,
   isRegularFile,
+  isSameCopy,
   pathExists,
   readUtf8Safe,
   safeSlug,
@@ -136,7 +137,7 @@ export function planStandaloneSkills(ctx) {
           const buf = fs.readFileSync(sf.source);
           const hash = sha256Hex(buf);
           const targetResolved = path.join(claudeUserPluginDir, 'skills', entryName, ...sf.relPath.split('/'));
-          if (isRegularFile(targetResolved) && sha256Hex(fs.readFileSync(targetResolved)) === hash) {
+          if (isSameCopy(targetResolved, sf.source, hash)) {
             unchangedItems.push({
               category: 'standalone_skill',
               target: targetResolved,

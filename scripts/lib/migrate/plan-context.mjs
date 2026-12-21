@@ -168,12 +168,13 @@ function createJsonPointerStager({ excludeList, warnings, unchangedItems, jsonMe
   };
 }
 
-function readClaudeJson(paths, warnings) {
+function readClaudeJson(paths, warnings, unreadableSources) {
   if (!isRegularFile(paths.claudeJsonPath)) return null;
   const parsed = readJsonSafe(paths.claudeJsonPath);
   if (parsed.ok && parsed.data && typeof parsed.data === 'object' && !Array.isArray(parsed.data)) {
     return parsed.data;
   }
+  unreadableSources.push(paths.claudeJsonPath);
   if (!parsed.ok) {
     warnings.push({
       category: 'claude_json',
@@ -185,7 +186,7 @@ function readClaudeJson(paths, warnings) {
 }
 
 // Read ~/.claude/settings.json and ~/.claude/settings.local.json, in that order.
-function loadUserSettings(paths, warnings) {
+function loadUserSettings(paths, warnings, unreadableSources) {
   const settingsFiles = [
     { path: path.join(paths.claudeDir, 'settings.json'), label: '~/.claude/settings.json' },
     { path: path.join(paths.claudeDir, 'settings.local.json'), label: '~/.claude/settings.local.json' },
@@ -197,6 +198,7 @@ function loadUserSettings(paths, warnings) {
       if (parsed.ok && parsed.data && typeof parsed.data === 'object' && !Array.isArray(parsed.data)) {
         loadedSettings.push({ ...sf, scope: 'user', data: parsed.data });
       } else if (!parsed.ok) {
+        unreadableSources.push(sf.path);
         warnings.push({
           category: 'settings',
           target: sf.path,
@@ -253,8 +255,9 @@ export function createPlanContext(options) {
   const filesToWrite = []; // { path, content, action: 'create'|'update', category, detail }
   const jsonMerges = []; // { path, path_key: 'entries', entry, category, detail }
   const effectiveAgentsMode = resolveAgentsMode(options, useJsonRegistry, paths, warnings);
-  const claudeJson = readClaudeJson(paths, warnings);
-  const loadedSettings = loadUserSettings(paths, warnings);
+  const unreadableSources = []; // Claude Code files that name other sources and could not be parsed
+  const claudeJson = readClaudeJson(paths, warnings, unreadableSources);
+  const loadedSettings = loadUserSettings(paths, warnings, unreadableSources);
 
   return {
     options,
@@ -265,6 +268,7 @@ export function createPlanContext(options) {
     applyPermissions,
     useNativeImport: Boolean(options.useNativeImport),
     warnings,
+    unreadableSources,
     youCheck: [],
     staysBehind: [],
     skippedDenied: [],
