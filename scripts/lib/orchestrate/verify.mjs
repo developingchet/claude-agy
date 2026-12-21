@@ -25,7 +25,12 @@ export const VERIFY_LIMITS = Object.freeze({
   maxTimeoutSec: 3600,
   maxOutputChars: 8000,
   maxCaptureBytes: 4 * 1024 * 1024,
+  // How long to wait for the rest of the output once the command has exited
+  // or was stopped. A process it left behind can hold the pipes open.
+  outputGraceMs: 2000,
 });
+/** @type {NodeJS.Signals[]} */
+const STOP_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 
 /**
  * @typedef {object} VerifyResult
@@ -183,8 +188,10 @@ export function runVerifyCommand(line, argv, { cwd, env = buildCleanEnv(), timeo
       return;
     }
     // Under containment the child is bubblewrap; killing it ends every
-    // process in the sandbox.
-    const child = spawn(launch.command, launch.args, { cwd, env: launch.env, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    // process in the sandbox. On POSIX the command leads its own process
+    // group, so a timeout also ends what it started.
+    const ownGroup = process.platform !== 'win32';
+    const child = spawn(launch.command, launch.args, { cwd, env: launch.env, shell: false, windowsHide: true, detached: ownGroup, stdio: ['ignore', 'pipe', 'pipe'] });
     /** @type {Buffer[]} */
     const chunks = [];
     let bytes = 0;
@@ -201,12 +208,32 @@ export function runVerifyCommand(line, argv, { cwd, env = buildCleanEnv(), timeo
     };
     child.stdout.on('data', collect);
     child.stderr.on('data', collect);
-    const timer = setTimeout(() => { timedOut = true; void killProcessTree(child); }, Math.max(1, timeoutSec) * 1000);
+    /** @type {NodeJS.Timeout|undefined} */
+    let graceTimer;
+    const settleSoon = () => {
+      clearTimeout(graceTimer);
+      graceTimer = setTimeout(() => finish(child.exitCode, null), VERIFY_LIMITS.outputGraceMs);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      void killProcessTree(child).finally(settleSoon);
+    }, Math.max(1, timeoutSec) * 1000);
     timer.unref?.();
+    // A signal from the terminal reaches only this process's own group.
+    const onStop = (/** @type {NodeJS.Signals} */ signal) => {
+      for (const name of STOP_SIGNALS) process.off(name, onStop);
+      try { process.kill(-(/** @type {number} */ (child.pid)), 'SIGKILL'); } catch {}
+      process.kill(process.pid, signal);
+    };
+    if (ownGroup && child.pid) for (const name of STOP_SIGNALS) process.on(name, onStop);
     const finish = (/** @type {number|null} */ code, /** @type {string|null} */ error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(graceTimer);
+      for (const name of STOP_SIGNALS) process.off(name, onStop);
+      child.stdout.destroy();
+      child.stderr.destroy();
       const all = redactSecrets(Buffer.concat(chunks).toString('utf8')).text;
       const truncated = dropped || all.length > maxOutputChars;
       const output = all.length > maxOutputChars ? all.slice(all.length - maxOutputChars) : all;
@@ -223,6 +250,10 @@ export function runVerifyCommand(line, argv, { cwd, env = buildCleanEnv(), timeo
       });
     };
     child.on('error', (/** @type {NodeJS.ErrnoException} */ err) => finish(null, err?.code === 'ENOENT' ? `program not found: ${argv[0]}` : (err?.message || String(err))));
+    child.on('exit', () => {
+      clearTimeout(timer);
+      settleSoon();
+    });
     child.on('close', (code) => finish(code, null));
   });
 }
