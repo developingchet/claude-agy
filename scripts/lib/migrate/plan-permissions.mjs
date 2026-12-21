@@ -167,12 +167,15 @@ export function planPermissions(ctx) {
         const allBases = permissionContexts.get(`${bucketKey}\0${rawRule}`) || [{ ctx: null, scope: 'user' }];
         const bases = onlyScopes ? allBases.filter((b) => onlyScopes.has(b.scope)) : allBases;
         let translatedAny = false;
+        /** @type {string | null} */
+        let unmatched = null;
         /** @type {import('./permission-rules.mjs').PermissionRefusal | null} */
         let lastFailure = null;
         for (const base of bases) {
           const tr = translateClaudePermissionRule(rawRule, bucketKey, base.ctx);
           if (tr.ok) {
             translatedAny = true;
+            unmatched = unmatched ?? tr.unmatched;
             for (const rule of tr.rules) {
               if (seen.has(rule)) continue;
               seen.add(rule);
@@ -181,6 +184,15 @@ export function planPermissions(ctx) {
           } else {
             lastFailure = tr;
           }
+        }
+        if (unmatched && !quiet) {
+          const item = {
+            category: 'permissions_unenforced',
+            target: paths.geminiCliSettingsPath,
+            message: `permissions.${bucketKey} rule "${rawRule}" may not be enforced: ${unmatched}.`,
+          };
+          warnings.push(item);
+          youCheck.push({ ...item });
         }
         if (translatedAny) continue;
         if (quiet) continue;

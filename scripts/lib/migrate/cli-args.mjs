@@ -22,7 +22,7 @@ const ONLY_GROUPS = Object.freeze({
   claude_md: ['user_claude_md', 'project_claude_md', 'claude_md_size', 'circular_include'],
   agents: [
     'custom_agent', 'custom_agents', 'project_agent', 'agent_link_frontmatter',
-    'agent_collision', 'agent_symlink',
+    'agent_collision', 'agent_symlink', 'agent_tools_unmapped',
   ],
   mcp: [
     'mcp', 'mcp_servers', 'mcp_launcher', 'workspace_mcp', 'agy_mcp_config', 'plugin_mcp',
@@ -34,7 +34,7 @@ const ONLY_GROUPS = Object.freeze({
     'disabled_plugin', 'plugin_scope',
   ],
   hooks: ['hooks', 'hooks_unmapped', 'plugin_hooks'],
-  permissions: ['permissions', 'permissions_merge', 'permissions_widening'],
+  permissions: ['permissions', 'permissions_merge', 'permissions_widening', 'permissions_unenforced'],
   memory: ['user_memory_chunked', 'user_memory_collision', 'user_memory_symlink', 'private_auto_memory'],
   settings: ['settings', 'claude_settings', 'claude_json', 'agy_settings'],
 });

@@ -8,6 +8,9 @@
 - `task` and `fanout` keep the Git LFS filter when it is configured in git's system config, as Git for Windows does. LFS files are no longer listed as modified, rolled back to pointer text or committed as plain blobs. Only the values `git lfs install` writes are taken over, and a changed `.lfsconfig` now counts as a changed git configuration.
 - A `--verify` command returns when it exits, and `--verify-timeout` ends it, also when a background process it started keeps the output open.
 - `task` without `--rollback-on-fail` starts during an unfinished merge or beside an embedded repository without a commit, with a warning and without a diff.
+- An agent whose listed tools have no AGY equivalent is skipped with a warning instead of getting AGY's default tools.
+- Migrated deny and ask rules that AGY may not enforce are listed under `you_check` and marked in `MIGRATION_NOTES.md`.
+- Migration reads YAML block scalars and multi-line values in frontmatter as their text.
 
 ## 0.1.5
 

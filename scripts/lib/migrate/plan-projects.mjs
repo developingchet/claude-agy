@@ -35,7 +35,7 @@ import { walkSafeContainedDirectory } from './plugin-discovery.mjs';
  */
 export function planProjectAssets(ctx) {
   const { agentsMdAppends, claudeJson, deferredRepoStayAgents, denySetLower, options, parity,
-    skippedDenied, stageTextFile, unchangedItems, warnings } = ctx;
+    skippedDenied, stageTextFile, unchangedItems, warnings, youCheck } = ctx;
   const resolvedRepos = [];
   if (options.includeRepos) {
     const rawRepoCandidates = [];
@@ -379,7 +379,8 @@ export function planProjectAssets(ctx) {
                 message: `Project agent "${af.relPath}" collided with "${baseSlug}"; written as agents/${finalSlug}.md.`,
               });
             }
-            const converted = convertCustomAgentMarkdown(finalSlug, readUtf8Safe(af.source), af.source, warnings);
+            const converted = convertCustomAgentMarkdown(finalSlug, readUtf8Safe(af.source), af.source, warnings, youCheck);
+            if (!converted) continue;
             needsRepoProjectPlugin = true;
             const st = stageTextFile(
               path.join(repoProjectPluginDir, 'agents', `${finalSlug}.md`),
