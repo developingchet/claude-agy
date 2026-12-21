@@ -67,6 +67,15 @@ export function applyMigrationPlan(options = {}) {
   if (plan.planned_changes.length === 0) {
     return { ok: true, exitCode: 0, plan, backup_dir: null, applied_changes: [] };
   }
+  if (plan.refused_destinations.length > 0) {
+    const { path: target, reason } = plan.refused_destinations[0];
+    return {
+      ok: false,
+      exitCode: 1,
+      error: `Nothing was written: refusing to write ${target}: ${reason}. See refused_destinations for all ${plan.refused_destinations.length} affected path(s).`,
+      plan,
+    };
+  }
   return executeMigrationPlan(plan, options, { recordOptions: pickMigrationOptions(options) });
 }
 
@@ -171,12 +180,8 @@ export function executeMigrationPlan(plan, options, hooks = {}) {
   };
 
   try {
-    applyJsonMerges(stepContext);
-    applyPermissionMerges(stepContext);
-    writeTextFiles(stepContext);
-    copyPluginFiles(stepContext);
-
-    // Optional native plugin import (`agy plugin import claude` in an isolated temp HOME)
+    // Optional native plugin import (`agy plugin import claude` in an isolated temp HOME).
+    // It runs first because only AGY's output shows whether it can be installed.
     if (operations.native_plugin_imports && operations.native_plugin_imports.length > 0) {
       const { lowerSet: denySetLower } = buildExcludeList(options.excludes || []);
       nativeBackupRecord = executeNativePluginImports(
@@ -189,6 +194,10 @@ export function executeMigrationPlan(plan, options, hooks = {}) {
       );
     }
 
+    applyJsonMerges(stepContext);
+    applyPermissionMerges(stepContext);
+    writeTextFiles(stepContext);
+    copyPluginFiles(stepContext);
     appendAgentsMd(stepContext);
     if (hooks.afterSteps) hooks.afterSteps(manifest, appliedChanges);
     manifest.last_plan_id = plan.plan_id;

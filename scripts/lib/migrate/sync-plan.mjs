@@ -89,6 +89,7 @@ function producedTargets(base) {
     ...ops.files_to_write.map((f) => f.path),
     ...ops.copied_plugin_files.map((f) => f.target),
     ...base.unchanged.map((u) => u.target).filter((t) => typeof t === 'string'),
+    ...base.retained_targets,
   ].map((target) => normalizePathForCompare(target)));
 }
 
@@ -124,8 +125,11 @@ function syncHashPayload(recorded, operations, expected, trust) {
     migration_options: recorded,
     files_to_write: operations.files_to_write.map((f) => ({
       path: f.path, action: f.action, content: f.content, containment_root: f.containment_root || null,
+      workspace_servers: f.workspace_servers || null,
     })),
-    copied_plugin_files: operations.copied_plugin_files.map((f) => ({ source: f.source, target: f.target, sha256: f.sha256 })),
+    copied_plugin_files: operations.copied_plugin_files.map((f) => ({
+      source: f.source, target: f.target, sha256: f.sha256, execute_bits: f.execute_bits,
+    })),
     json_merges: operations.json_merges.map((m) => ({ path: m.path, path_key: m.path_key, entry: m.entry })),
     permission_merges: operations.permission_merges.map((pm) => ({
       path: pm.path, mode: pm.mode, allow: pm.allow, ask: pm.ask, deny: pm.deny,
@@ -254,6 +258,7 @@ export function buildSyncPlan(options = {}) {
     paths: base.paths,
     planRepos: base.resolved_repos || [],
     mixed: manifest.migration_options_mixed === true,
+    unreadableSources: base.unreadable_sources,
   });
 
   const expected = files.expected;

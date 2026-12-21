@@ -116,6 +116,37 @@ export function readJsonSafe(filePath, { allowEmptyObject = false } = {}) {
   }
 }
 
+/**
+ * The execute bits of a file, 0 on Windows and for a file nobody may run.
+ * @param {string} file
+ */
+export function executeBits(file) {
+  if (process.platform === 'win32') return 0;
+  try {
+    return fs.statSync(file).mode & 0o111;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Whether a copy has the source's content and can be run like it.
+ * @param {string} target
+ * @param {string} source
+ * @param {string} sourceHash
+ */
+export function isSameCopy(target, source, sourceHash) {
+  return isRegularFile(target)
+    && sha256Hex(fs.readFileSync(target)) === sourceHash
+    && (executeBits(source) === 0 || executeBits(target) !== 0);
+}
+
+/**
+ * @param {string} targetPath
+ * @param {string | NodeJS.ArrayBufferView} content
+ * @param {{ mode?: number, executeBits?: number }} [opts]  `executeBits` are
+ *   added for the classes that may read the file
+ */
 export function atomicWriteFileSync(targetPath, content, opts = {}) {
   const resolved = path.resolve(targetPath);
   const dir = path.dirname(resolved);
@@ -131,6 +162,10 @@ export function atomicWriteFileSync(targetPath, content, opts = {}) {
       try { fs.chmodSync(tmpPath, mode); } catch {}
     } else {
       fs.writeFileSync(tmpPath, content);
+      if (opts.executeBits) {
+        const written = fs.statSync(tmpPath).mode & 0o777;
+        fs.chmodSync(tmpPath, written | (((written & 0o444) >> 2) & opts.executeBits));
+      }
     }
     const maxAttempts = 6;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {

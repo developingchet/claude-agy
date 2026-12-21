@@ -16,6 +16,7 @@ import {
 import {
   isDirectory,
   isRegularFile,
+  isSameCopy,
   normalizePathForCompare,
   pathExists,
   readJsonSafe,
@@ -25,7 +26,7 @@ import {
   sha256Hex,
   toPosixPath,
 } from './fs-utils.mjs';
-import { convertHooksObject } from './hooks.mjs';
+import { convertHooksObject, findPreExistingActiveHookFiles } from './hooks.mjs';
 import { transformMcpServer } from './mcp-transform.mjs';
 import { isDeniedName, isInsideRoot, resolveContainedRealpath } from './path-guard.mjs';
 import {
@@ -36,13 +37,28 @@ import {
 } from './plugin-discovery.mjs';
 
 /**
+ * Whether a bundled server script loads other files that sit beside it. Only
+ * the script itself is copied, so such a server fails to start in AGY.
+ * @param {string} file
+ */
+function loadsSiblingFiles(file) {
+  if (/\.(?:[cm]?js|[cm]?ts)$/i.test(file)) {
+    return /(?:\bfrom|\bimport|\bimport\s*\(|\brequire\s*\()\s*['"]\.{1,2}\//.test(readUtf8Safe(file));
+  }
+  if (!/\.py$/i.test(file)) return false;
+  return [...readUtf8Safe(file).matchAll(/^[ \t]*(?:from|import)[ \t]+(\.*)([A-Za-z_]\w*)?/gm)].some(([, dots, name]) => (
+    dots !== '' || (name && ['.py', ''].some((suffix) => pathExists(path.join(path.dirname(file), `${name}${suffix}`))))
+  ));
+}
+
+/**
  * Installed Claude Plugins (~/.claude/plugins/)
  */
 export function planInstalledPlugins(ctx) {
   const { copiedPluginFiles, denySetLower, enabledPluginsMap, mcpCtx, nativePluginImports, parity,
     paths, skippedDenied, stageJsonArrayPointer, stageTextFile, staysBehind, unchangedItems,
-    useJsonRegistry, useNativeImport, warnings, youCheck } = ctx;
-  const installedPlugins = discoverInstalledPlugins(paths, enabledPluginsMap, warnings);
+    unreadableSources, useJsonRegistry, useNativeImport, warnings, youCheck } = ctx;
+  const installedPlugins = discoverInstalledPlugins(paths, enabledPluginsMap, warnings, unreadableSources);
   parity.plugins.discovered = installedPlugins.length;
   const usedPluginSlugs = new Set(['claude-user']);
   const stagedSupportFiles = new Set();
@@ -132,6 +148,15 @@ export function planInstalledPlugins(ctx) {
         detail: `Stage ${plugin.fullKey} into isolated temp HOME/USERPROFILE, import via official \`agy plugin import claude\`, enforce self-delegation denylist, and rewrite any imported hooks.json to disabled hooks.proposed.json`,
       });
       parity.plugins.planned += 1;
+      for (const hook of findPreExistingActiveHookFiles(targetPluginDir, new Set())) {
+        const item = {
+          category: 'plugin_hooks',
+          target: hook.path,
+          message: `Apply backs up and removes the active hook file ${hook.path}: hooks of a migrated plugin stay disabled.`,
+        };
+        warnings.push(item);
+        youCheck.push({ ...item });
+      }
       continue;
     }
 
@@ -215,7 +240,7 @@ export function planInstalledPlugins(ctx) {
             const buf = fs.readFileSync(sf.source);
             const hash = sha256Hex(buf);
             const targetResolved = path.resolve(sf.target);
-            if (isRegularFile(targetResolved) && sha256Hex(fs.readFileSync(targetResolved)) === hash) {
+            if (isSameCopy(targetResolved, sf.source, hash)) {
               unchangedItems.push({
                 category: 'plugin_skill',
                 target: targetResolved,
@@ -398,6 +423,13 @@ export function planInstalledPlugins(ctx) {
               category: 'plugin_mcp_support',
               detail: `Copy ${rel} required by ${srvName} MCP server`,
             });
+            if (loadsSiblingFiles(sourceReal)) {
+              warnings.push({
+                category: 'plugin_mcp_support',
+                target: `${plugin.fullKey}/${srvName}`,
+                message: `Only ${rel} is copied for MCP server "${srvName}", but it loads other files of the plugin. Copy those to ${path.dirname(dest)} by hand, or the server will not start.`,
+              });
+            }
           }
         }
         return null;
@@ -410,7 +442,7 @@ export function planInstalledPlugins(ctx) {
           pluginRawMcp[srvName],
           `${plugin.fullKey}/.mcp.json`,
           mcpCtx,
-          { rewritePluginRoot: true }
+          { rewritePluginRoot: true, destination: path.join(targetPluginDir, 'mcp_config.json') }
         );
         if (transformed) {
           const missing = stagePluginRootReferences(srvName, transformed);

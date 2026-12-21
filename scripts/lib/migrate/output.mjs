@@ -19,6 +19,7 @@ export function publicPlanOperations(operations) {
   for (const removal of clone.json_entry_removals || []) delete removal.next_content;
   for (const removal of clone.permission_rule_removals || []) delete removal.next_content;
   for (const removal of clone.agents_line_removals || []) delete removal.next_content;
+  for (const removal of clone.mcp_server_removals || []) delete removal.next_content;
   return clone;
 }
 
@@ -120,19 +121,16 @@ function formatHumanEnvelope(envelope, options) {
     }
     if (applied.length > 50) lines.push(`- ... and ${applied.length - 50} more`);
   }
-  const warnings = envelope.compatibility_warnings || [];
-  if (warnings.length > 0) {
-    lines.push(`Warnings (${warnings.length}):`);
-    for (const warning of warnings.slice(0, 20)) {
-      lines.push(`- [${warning.category || 'warning'}] ${warning.message || ''}`);
-    }
-  }
-  if (Array.isArray(envelope.you_check) && envelope.you_check.length > 0) {
-    lines.push(`Review items (${envelope.you_check.length}):`);
-    for (const item of envelope.you_check.slice(0, 20)) {
-      lines.push(`- ${item.message || item.target || JSON.stringify(item)}`);
-    }
-  }
+  const list = (title, items, limit, render) => {
+    if (!Array.isArray(items) || items.length === 0) return;
+    lines.push(`${title} (${items.length}):`);
+    for (const item of items.slice(0, limit)) lines.push(`- ${render(item)}`);
+    if (items.length > limit) lines.push(`- ... and ${items.length - limit} more; --json lists all of them`);
+  };
+  list('Refused destinations', envelope.refused_destinations, 20, (item) => `${item.path}: ${item.reason}`);
+  list('Restore by hand', envelope.manual_restores, Infinity, (item) => `${item.path}: ${item.reason}`);
+  list('Warnings', envelope.compatibility_warnings, 20, (item) => `[${item.category || 'warning'}] ${item.message || ''}`);
+  list('Review items', envelope.you_check, 20, (item) => item.message || item.target || JSON.stringify(item));
   if (envelope.next_command) lines.push(`Next: ${envelope.next_command}`);
   return `${lines.join('\n')}\n`;
 }
@@ -157,7 +155,9 @@ export function formatMigrateSummary(mode, plan, applyResult, options) {
     if (plan.stays_behind.length > 0) {
       lines.push(`Stays behind untouched: ${plan.stays_behind.length} category(ies)`);
     }
-    if (plan.planned_changes.length > 0) {
+    if (plan.refused_destinations.length > 0) {
+      lines.push(`An apply would refuse this plan: ${plan.refused_destinations.length} destination(s) are not safe to write. See refused_destinations.`);
+    } else if (plan.planned_changes.length > 0) {
       lines.push(`To apply after review: ${buildNextCommand(options, plan.plan_id, false)}`);
     } else {
       lines.push('Nothing to change; all compatible Claude Code assets are already migrated or absent.');
@@ -176,6 +176,10 @@ export function formatMigrateSummary(mode, plan, applyResult, options) {
 
 export function formatUninstallSummary(mode, plan, applyResult, options) {
   const lines = [];
+  if (plan.already_uninstalled) {
+    lines.push(`Nothing to uninstall: the manifest at ${plan.paths.manifestPath} records only backups, which --restore can bring back.`);
+    return lines.join('\n');
+  }
   if (!plan.has_manifest) {
     lines.push(`No migration manifest found at ${plan.paths.manifestPath}; nothing to uninstall.`);
     return lines.join('\n');

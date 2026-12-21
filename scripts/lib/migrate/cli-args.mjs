@@ -10,7 +10,7 @@ import { validateCliPath } from './path-guard.mjs';
 const ONLY_GROUPS = Object.freeze({
   skills: [
     'standalone_skill', 'skill_frontmatter', 'skill_missing_manifest', 'skill_symlink',
-    'plugin_skill', 'plugin_skill_frontmatter',
+    'plugin_skill', 'plugin_skill_frontmatter', 'standalone_skills', 'plugin_skills_link',
   ],
   commands: [
     'standalone_command', 'standalone_command_frontmatter', 'standalone_command_syntax',
@@ -22,20 +22,25 @@ const ONLY_GROUPS = Object.freeze({
   claude_md: ['user_claude_md', 'project_claude_md', 'claude_md_size', 'circular_include'],
   agents: [
     'custom_agent', 'custom_agents', 'project_agent', 'agent_link_frontmatter',
-    'agent_collision', 'agent_symlink',
+    'agent_collision', 'agent_symlink', 'custom_agents_link',
+    'agent_field', 'agent_model', 'agent_tool', 'agent_tools_unmapped',
   ],
   mcp: [
     'mcp', 'mcp_servers', 'mcp_launcher', 'workspace_mcp', 'agy_mcp_config', 'plugin_mcp',
     'plugin_mcp_entry', 'plugin_mcp_support', 'mcp_collision', 'mcp_headers', 'mcp_secrets',
+    'mcp_private_server',
   ],
   plugins: [
-    'plugins', 'claude_plugin', 'native_plugin_import', 'plugin_skill', 'plugin_command',
-    'plugin_hooks', 'plugin_mcp', 'plugin_mcp_entry', 'plugin_mcp_support', 'plugin_symlink',
-    'disabled_plugin', 'plugin_scope',
+    'plugins', 'claude_plugin', 'native_plugin_import', 'plugin_skill', 'plugin_skills_link',
+    'plugin_command', 'plugin_hooks', 'plugin_mcp', 'plugin_mcp_entry', 'plugin_mcp_support',
+    'plugin_symlink', 'disabled_plugin', 'plugin_scope',
   ],
-  hooks: ['hooks', 'hooks_unmapped', 'plugin_hooks'],
-  permissions: ['permissions', 'permissions_merge', 'permissions_widening'],
-  memory: ['user_memory_chunked', 'user_memory_collision', 'user_memory_symlink', 'private_auto_memory'],
+  hooks: ['hooks', 'user_hooks', 'hooks_unmapped', 'plugin_hooks'],
+  permissions: [
+    'permissions', 'permissions_proposed', 'permissions_notes', 'permissions_merge', 'permissions_widening',
+    'permissions_unenforced', 'permissions_project_allow',
+  ],
+  memory: ['user_memory', 'user_memory_chunked', 'user_memory_collision', 'user_memory_symlink', 'private_auto_memory'],
   settings: ['settings', 'claude_settings', 'claude_json', 'agy_settings'],
 });
 
@@ -69,6 +74,16 @@ export function onlyCategorySet(groups) {
     for (const category of ONLY_GROUPS[group] || []) set.add(category);
   }
   return set;
+}
+
+/**
+ * Whether a category belongs only to groups that --only did not select.
+ * @param {string} category
+ * @param {Set<string> | null} onlyCategories  from onlyCategorySet
+ */
+export function isLeftOutByOnly(category, onlyCategories) {
+  return onlyCategories !== null && !onlyCategories.has(category)
+    && Object.values(ONLY_GROUPS).some((categories) => categories.includes(category));
 }
 
 export const USAGE_TEXT = `Usage: node scripts/migrate.mjs [options]

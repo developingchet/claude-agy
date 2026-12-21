@@ -22,12 +22,18 @@ export function parseFrontmatter(markdown) {
 
   /** @type {string | null} */
   let currentKey = null;
+  // An open `[` list may continue on lines that are not indented.
+  let openList = false;
   for (const line of lines) {
-    const keyMatch = line.match(/^([A-Za-z0-9_-]+)[ \t]*:[ \t]*(.*)$/);
+    const keyMatch = line.match(/^(["']?)([A-Za-z0-9_-]+)\1[ \t]*:[ \t]*(.*)$/);
     if (keyMatch) {
-      currentKey = keyMatch[1];
+      currentKey = keyMatch[2];
       keys.push(currentKey);
-      fields[currentKey] = [keyMatch[2]];
+      fields[currentKey] = [keyMatch[3]];
+      openList = isOpenFlowList(fields[currentKey]);
+    } else if (currentKey !== null && openList) {
+      fields[currentKey].push(line);
+      openList = isOpenFlowList(fields[currentKey]);
     } else if (currentKey !== null && (/^[ \t]+/.test(line) || /^[ \t]*-[ \t]+/.test(line) || line.trim() === '')) {
       fields[currentKey].push(line);
     } else {
@@ -44,6 +50,67 @@ function unquoteYamlScalar(raw) {
     return s.slice(1, -1).trim();
   }
   return s;
+}
+
+const BLOCK_SCALAR_RE = /^([|>])(?:[1-9][+-]?|[+-][1-9]?)?(?:[ \t]+#.*)?$/;
+
+/**
+ * Text between the brackets of a flow list that may span lines, without its
+ * comments, or null when the closing bracket is missing.
+ * @param {string[]} rawLines  a field's lines, the first one starting with `[`
+ * @returns {string | null}
+ */
+function flowListBody(rawLines) {
+  const text = rawLines.join('\n').trim();
+  let body = '';
+  let depth = 0;
+  let quote = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === quote && text[i - 1] !== '\\') quote = '';
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '#' && /\s/.test(text[i - 1] || ' ')) {
+      while (i + 1 < text.length && text[i + 1] !== '\n') i += 1;
+      continue;
+    } else if (ch === '[') {
+      depth += 1;
+      if (depth === 1) continue;
+    } else if (ch === ']') {
+      depth -= 1;
+      if (depth === 0) return body;
+    }
+    body += ch === '\n' ? ' ' : ch;
+  }
+  return null;
+}
+
+function isOpenFlowList(rawLines) {
+  return rawLines[0].trim().startsWith('[') && flowListBody(rawLines) === null;
+}
+
+/**
+ * Lines of a folded scalar as one text: a line break is a space and a blank
+ * line is a line break.
+ * @param {string[]} lines
+ */
+function foldLines(lines) {
+  return lines.map((line) => line.trim()).join('\n').trim()
+    .replace(/\n+/g, (breaks) => (breaks.length === 1 ? ' ' : '\n'.repeat(breaks.length - 1)));
+}
+
+/**
+ * Text of a `|` or `>` block scalar, without the common indentation and the
+ * trailing line breaks.
+ * @param {string} style
+ * @param {string[]} lines
+ */
+function blockScalarText(style, lines) {
+  if (style === '>') return foldLines(lines);
+  const indents = lines.filter((line) => line.trim()).map((line) => line.length - line.trimStart().length);
+  const indent = indents.length > 0 ? Math.min(...indents) : 0;
+  return lines.map((line) => line.slice(indent).trimEnd()).join('\n').replace(/^\n+|\n+$/g, '');
 }
 
 function splitPreservingBracesAndQuotes(text) {
@@ -94,9 +161,13 @@ export function extractYamlScalar(parsed, keyName) {
   const target = keyName.toLowerCase();
   const matchedKey = parsed.keys.find((k) => k.toLowerCase() === target);
   if (!matchedKey || !Array.isArray(parsed.fields[matchedKey])) return null;
-  const first = parsed.fields[matchedKey][0].trim();
-  if (!first || first === '|' || first === '>') return null;
-  const val = unquoteYamlScalar(first);
+  const [firstLine, ...rest] = parsed.fields[matchedKey];
+  const block = BLOCK_SCALAR_RE.exec(firstLine.trim());
+  if (block) return blockScalarText(block[1], rest) || null;
+  // A quoted or plain scalar may continue on indented lines.
+  const continued = rest.filter((line) => !line.trim().startsWith('#'));
+  const isList = !firstLine.trim() && continued.some((line) => /^\s*-(?:\s|$)/.test(line));
+  const val = unquoteYamlScalar(isList ? '' : foldLines([firstLine, ...continued]));
   return val || null;
 }
 
@@ -106,29 +177,24 @@ export function extractYamlStringList(parsed, keyName) {
   const matchedKey = parsed.keys.find((k) => k.toLowerCase() === target);
   if (!matchedKey || !Array.isArray(parsed.fields[matchedKey])) return [];
 
-  const rawLines = parsed.fields[matchedKey];
-  const first = (rawLines[0] || '').trim();
+  const rawLines = parsed.fields[matchedKey].filter((line) => !line.trim().startsWith('#'));
+  const text = rawLines.join('\n').trim();
+  if (text.startsWith('[')) {
+    return splitPreservingBracesAndQuotes(flowListBody(rawLines) || '');
+  }
+
+  const first = parsed.fields[matchedKey][0].trim();
+  const block = BLOCK_SCALAR_RE.exec(first);
+  if (!rawLines.some((line) => /^\s*-[ \t]+/.test(line))) {
+    // One comma-separated value, which may start or continue on a later line.
+    const value = block ? blockScalarText(block[1], rawLines.slice(1)) : unquoteYamlScalar(foldLines(rawLines));
+    return splitPreservingBracesAndQuotes(value.replace(/\n/g, ' '));
+  }
+
   const items = [];
-
-  if (first.startsWith('[') && first.endsWith(']')) {
-    const inner = first.slice(1, -1).trim();
-    if (inner) {
-      items.push(...splitPreservingBracesAndQuotes(inner));
-    }
-    return items;
-  }
-
-  if (first && first !== '|' && first !== '>') {
-    const unquoted = unquoteYamlScalar(first);
-    if (unquoted) {
-      items.push(...splitPreservingBracesAndQuotes(unquoted));
-    }
-  }
-
-  for (let i = 1; i < rawLines.length; i += 1) {
-    const line = rawLines[i].trim();
-    if (!line || line.startsWith('#')) continue;
-    const itemMatch = line.match(/^-[ \t]+(.+)$/);
+  if (first && !block && !first.startsWith('#')) items.push(...splitPreservingBracesAndQuotes(unquoteYamlScalar(first)));
+  for (const line of rawLines) {
+    const itemMatch = line.trim().match(/^-[ \t]+(.+)$/);
     if (itemMatch) {
       const val = unquoteYamlScalar(itemMatch[1]);
       if (val) items.push(val);

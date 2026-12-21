@@ -251,7 +251,7 @@ export function walkSafePluginDirectory(sourceDir, pluginRootReal, destDir, relP
   }
 }
 
-export function discoverInstalledPlugins(paths, enabledPluginsMap, warnings) {
+export function discoverInstalledPlugins(paths, enabledPluginsMap, warnings, unreadableSources = []) {
   const pluginsRoot = path.join(paths.claudeDir, 'plugins');
   if (!isDirectory(pluginsRoot)) return [];
 
@@ -263,6 +263,7 @@ export function discoverInstalledPlugins(paths, enabledPluginsMap, warnings) {
   if (isRegularFile(installedJsonPath)) {
     const parsed = readJsonSafe(installedJsonPath);
     if (!parsed.ok) {
+      unreadableSources.push(installedJsonPath);
       warnings.push({
         category: 'plugins',
         target: installedJsonPath,

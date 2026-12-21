@@ -1,12 +1,13 @@
 // Git plumbing for the orchestration commands: repository state, snapshot
-// trees built in a private index, diffs between trees, restoring a
-// snapshot, worktrees and merge-tree simulation.
+// trees built in a private index, diffs between trees, worktrees and
+// merge-tree simulation. snapshot.mjs restores a snapshot with it.
 //
 // These commands run git in trees a delegated agent has just written to, so
 // nothing the agent could have planted may make git execute it:
 // - every call runs with an empty private hooks directory, fsmonitor off, an
 //   empty global attributes file, a private system config that carries only
-//   the real one's line-ending settings (GIT_CONFIG_SYSTEM), no inherited
+//   the real one's line-ending settings and the stock Git LFS filter
+//   (GIT_CONFIG_SYSTEM), no inherited
 //   GIT_* variables, no auto gc or maintenance, and --no-textconv
 //   --no-ext-diff on diffs;
 // - git never descends into a submodule: status and diff run with
@@ -17,8 +18,8 @@
 // - filter, diff and merge drivers cannot be switched off as a class, so a
 //   RepoGuard records, at a moment the tree is trusted, the git directory and
 //   hashes of everything that can define or select one (the repository and
-//   worktree config and the files they include, info/attributes, every
-//   .gitattributes, the worktree's .git pointer and commondir, and the same
+//   worktree config and the files they include, .lfsconfig, info/attributes,
+//   every .gitattributes, the worktree's .git pointer and commondir, and the same
 //   files of every submodule: its config, config.worktree and info/attributes
 //   under modules/, its .git pointer and the .gitattributes in its work
 //   tree). Commands that read or write the agent-touched work tree check the
@@ -40,11 +41,27 @@ import { parsePorcelainStatus } from '../git-snapshot.mjs';
 import { filterEnv } from '../host-env.mjs';
 import { redactSecrets } from '../review.mjs';
 import { isInsideRoot, realPathSafe } from '../util.mjs';
+import { lstatOrNull } from './rollback-files.mjs';
 
 export const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const REF_RE = /^[A-Za-z0-9._/@~^-]+$/;
-const CARRIED_SYSTEM_KEYS = ['core.autocrlf', 'core.eol', 'core.longpaths', 'core.symlinks'];
-const GITLINK_MODE = '160000';
+const CORE_SETTING_RE = /^[A-Za-z0-9]+$/;
+// Settings read from the real system config, with the values that may be
+// carried over. The filter values are the ones `git lfs install` writes; Git
+// for Windows ships them in its system config. Any other command stays out.
+/** @type {Record<string, RegExp>} */
+const SYSTEM_SETTINGS = {
+  'core.autocrlf': CORE_SETTING_RE,
+  'core.eol': CORE_SETTING_RE,
+  'core.longpaths': CORE_SETTING_RE,
+  'core.symlinks': CORE_SETTING_RE,
+  'filter.lfs.clean': /^git-lfs clean -- %f$/,
+  'filter.lfs.smudge': /^git-lfs smudge (?:--skip )?-- %f$/,
+  'filter.lfs.process': /^git-lfs filter-process(?: --skip)?$/,
+  'filter.lfs.required': /^(?:true|false)$/,
+};
+const CARRIED_SYSTEM_KEYS = Object.keys(SYSTEM_SETTINGS);
+export const GITLINK_MODE = '160000';
 // Directories of a submodule's git directory that hold no configuration and
 // can be large; the walk for submodule config files does not enter them.
 const MODULE_DATA_DIRS = new Set(['objects', 'refs', 'logs', 'hooks', 'lfs', 'rr-cache']);
@@ -65,6 +82,7 @@ export { SUBMODULE_ISOLATION_CONFIG, withSubmodulesIgnored };
  * @property {Record<string, string>} files hash per guarded path
  * @property {string[]} [submoduleFiles] guarded paths that belong to submodules
  * @property {string[]} [hookDirs] directories git runs hooks from, whether or not they exist
+ * @property {string[]} [skipped] tracked files a sparse checkout or --skip-worktree leaves out of the work tree
  *
  * @typedef {object} RepoState
  * @property {string} root
@@ -73,17 +91,7 @@ export { SUBMODULE_ISOLATION_CONFIG, withSubmodulesIgnored };
  * @property {boolean} clean
  * @property {ReturnType<typeof parsePorcelainStatus>} dirty porcelain records
  *
- * @typedef {object} Snapshot
- * @property {string} root
- * @property {string|null} head
- * @property {string|null} branch
- * @property {string} indexTree
- * @property {string} workTree
- * @property {string|null} commit
- * @property {boolean} dirty
- * @property {RepoGuard} guard
- *
- * @typedef {{env?: NodeJS.ProcessEnv, extraEnv?: Record<string, string>, timeout?: number, input?: string, repo?: RepoGuard|null}} GitOptions
+ * @typedef {{env?: NodeJS.ProcessEnv, extraEnv?: Record<string, string>, timeout?: number, input?: string|Buffer, repo?: RepoGuard|null, encoding?: BufferEncoding}} GitOptions
  */
 
 export class GitIntegrityError extends Error {
@@ -101,10 +109,25 @@ export class GitIntegrityError extends Error {
 let guardFiles = null;
 
 /**
+ * Config text for one setting of the real system config, or null when its
+ * value is not one of those carried over.
+ * @param {string} key
+ * @param {string} value
+ * @returns {string|null}
+ */
+export function carriedSystemSetting(key, value) {
+  if (!Object.hasOwn(SYSTEM_SETTINGS, key) || !SYSTEM_SETTINGS[key].test(value)) return null;
+  const [section, ...rest] = key.split('.');
+  const name = rest.pop();
+  return `[${section}${rest.length ? ` "${rest.join('.')}"` : ''}]\n\t${name} = ${value}\n`;
+}
+
+/**
  * Private empty hooks directory, empty attributes file and system config
  * for this process. The system config holds only the real system config's
- * line-ending settings, so they keep system precedence below the
- * repository's own values and nothing else from it is read.
+ * line-ending settings and stock Git LFS filter, so they keep system
+ * precedence below the repository's own values and nothing else from it is
+ * read.
  */
 function guardPaths() {
   if (guardFiles) return guardFiles;
@@ -128,9 +151,10 @@ function guardPaths() {
       timeout: 10000,
     });
     const value = typeof res.stdout === 'string' ? res.stdout.trim() : '';
-    if (res.status === 0 && /^[A-Za-z0-9]+$/.test(value)) lines.push(`\t${key.slice('core.'.length)} = ${value}`);
+    const setting = res.status === 0 ? carriedSystemSetting(key, value) : null;
+    if (setting) lines.push(setting);
   }
-  fs.writeFileSync(systemConfig, lines.length ? `[core]\n${lines.join('\n')}\n` : '');
+  fs.writeFileSync(systemConfig, lines.join(''));
   guardFiles = { dir, hooks, attributes, systemConfig };
   return guardFiles;
 }
@@ -144,7 +168,7 @@ function guardPaths() {
  * @param {GitOptions} [opts]
  * @returns {GitResult}
  */
-export function git(cwd, args, { env = process.env, extraEnv = {}, timeout = 60000, input, repo = null } = {}) {
+export function git(cwd, args, { env = process.env, extraEnv = {}, timeout = 60000, input, repo = null, encoding = 'utf8' } = {}) {
   const g = guardPaths();
   const res = spawnSync(gitProgram(env), [
     '-c', `core.hooksPath=${g.hooks}`,
@@ -163,7 +187,7 @@ export function git(cwd, args, { env = process.env, extraEnv = {}, timeout = 600
     env: { ...filterEnv(env, (upper) => upper.startsWith('GIT_')), GIT_CONFIG_SYSTEM: g.systemConfig, ...extraEnv },
     shell: false,
     windowsHide: true,
-    encoding: 'utf8',
+    encoding,
     timeout,
     maxBuffer: 64 * 1024 * 1024,
     ...(input !== undefined ? { input } : {}),
@@ -322,7 +346,7 @@ function submoduleTreeControlFiles(dir, out) {
  * @param {GitOptions} opts
  * @returns {{path: string, oid: string}[]}
  */
-function gitlinks(root, opts) {
+export function gitlinks(root, opts) {
   const ls = gitOk(root, ['ls-files', '-z', '--stage'], { ...opts, timeout: 300000 });
   /** @type {{path: string, oid: string}[]} */
   const out = [];
@@ -400,6 +424,7 @@ function guardedFileHashes(root, gitDir, commonDir) {
   add(path.join(gitDir, 'config.worktree'));
   add(path.join(gitDir, 'commondir'));
   add(path.join(commonDir, 'info', 'attributes'));
+  add(path.join(root, '.lfsconfig'));
   for (const p of includedConfigFiles(root, gitDir, commonDir)) add(p);
   const ls = gitOk(root, ['ls-files', '-z', '--cached', '--others', '--', ':(glob)**/.gitattributes'], { repo, timeout: 300000 });
   for (const rel of new Set(ls.split('\0').filter(Boolean))) add(path.join(root, rel));
@@ -426,7 +451,8 @@ export function captureRepoGuard(cwd) {
   const gitDir = path.resolve(gitOk(root, ['rev-parse', '--absolute-git-dir']).trim());
   const commonDir = path.resolve(gitOk(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim());
   const { files, submoduleFiles, hookDirs } = guardedFileHashes(root, gitDir, commonDir);
-  return { root, gitDir, commonDir, files, submoduleFiles, hookDirs };
+  const skipped = skippedPaths(root, { root, gitDir, commonDir, files });
+  return { root, gitDir, commonDir, files, submoduleFiles, hookDirs, skipped };
 }
 
 /**
@@ -521,7 +547,7 @@ export function headOf(repo) {
  * @param {string} subRoot
  * @returns {string|null}
  */
-function submoduleHead(subRoot) {
+export function submoduleHead(subRoot) {
   if (!fs.existsSync(path.join(subRoot, '.git'))) return null;
   const res = git(subRoot, [`--git-dir=${path.join(subRoot, '.git')}`, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], { timeout: 15000 });
   const oid = res.stdout.trim();
@@ -563,10 +589,71 @@ function literalPathspec(rel) {
 }
 
 /**
- * Tree of the work tree as `git add -A` would stage it, built in a private
- * index so the real index stays as it is. Submodules are recorded by the
- * commit checked out in them, never by asking git whether they changed. With
- * a guard, the guard is checked first.
+ * Adds the files the real index tracks although an ignore rule matches them
+ * (`git add -f`), which `git add -A` leaves out of a private index.
+ * @param {string} root
+ * @param {RepoGuard|null} repo
+ * @param {GitOptions} opts options that select the private index
+ */
+function stageForceAddedFiles(root, repo, opts) {
+  const list = (/** @type {GitOptions} */ o) => gitOk(root, ['ls-files', '-z', '--stage'], { ...o, timeout: 300000 })
+    .split('\0')
+    .filter((rec) => rec.includes('\t') && !rec.startsWith(`${GITLINK_MODE} `))
+    .map((rec) => rec.slice(rec.indexOf('\t') + 1));
+  const staged = new Set(list(opts));
+  const missing = [...new Set(list({ repo }))].filter((rel) => {
+    if (staged.has(rel)) return false;
+    try { return !fs.lstatSync(path.join(root, rel)).isDirectory(); } catch { return false; }
+  });
+  if (missing.length > 0) gitOk(root, ['update-index', '--add', '-z', '--stdin'], { ...opts, input: `${missing.join('\0')}\0` });
+}
+
+/**
+ * Tracked files that are not in the work tree because the index marks them as
+ * skipped (a sparse checkout, `git update-index --skip-worktree`). Git does
+ * not count them as deleted.
+ * @param {string} root
+ * @param {RepoGuard|null} repo
+ * @returns {string[]}
+ */
+function skippedPaths(root, repo) {
+  return gitOk(root, ['ls-files', '-v', '-z'], { repo, timeout: 300000 })
+    .split('\0')
+    .filter((rec) => /^s /i.test(rec))
+    .map((rec) => rec.slice(2))
+    .filter((rel) => !lstatOrNull(path.join(root, rel)));
+}
+
+/**
+ * Run `fn` with the environment that selects an empty private index, so the
+ * real index stays as it is. The private index covers the whole tree, also
+ * in a sparse checkout.
+ * @template T
+ * @param {(extraEnv: Record<string, string>) => T} fn
+ * @returns {T}
+ */
+export function withPrivateIndex(fn) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-agy-index-'));
+  try {
+    return fn({
+      GIT_INDEX_FILE: path.join(tmpDir, 'index'),
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'core.sparseCheckout',
+      GIT_CONFIG_VALUE_0: 'false',
+    });
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+}
+
+/**
+ * Tree of the work tree as `git add -A` would stage it, files staged with
+ * `git add -f` and local edits hidden by --assume-unchanged or
+ * --skip-worktree included. It is built in a private index. Submodules are
+ * recorded by the commit checked out in them, never by asking git whether
+ * they changed. With a guard, the guard is checked first, and only the files
+ * it recorded as skipped count as such: a task can set the mark to hide a
+ * deletion.
  * @param {string} root
  * @param {string|null} head
  * @param {{repo?: RepoGuard|null}} [opts]
@@ -574,89 +661,24 @@ function literalPathspec(rel) {
  */
 export function workTreeTree(root, head, { repo = null } = {}) {
   if (repo) assertRepoUnchanged(repo);
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-agy-index-'));
-  const extraEnv = { GIT_INDEX_FILE: path.join(tmpDir, 'index') };
-  try {
-    gitOk(root, ['read-tree', head || EMPTY_TREE], { extraEnv, repo });
-    const links = gitlinks(root, { extraEnv, repo });
+  const skipped = new Set(repo?.skipped ?? skippedPaths(root, repo));
+  return withPrivateIndex((extraEnv) => {
+    const opts = { extraEnv, repo, timeout: 300000 };
+    gitOk(root, ['read-tree', head || EMPTY_TREE], opts);
+    const links = gitlinks(root, opts);
+    const absent = skipped.size === 0 ? [] : gitOk(root, ['ls-files', '-z', '--stage'], opts)
+      .split('\0')
+      .filter((rec) => {
+        const rel = rec.slice(rec.indexOf('\t') + 1);
+        return skipped.has(rel) && !lstatOrNull(path.join(root, rel));
+      });
     const excluded = links.map((link) => `:(top,literal,exclude)${link.path}`);
-    gitOk(root, ['add', '-A', '--', '.', ...excluded], { extraEnv, repo, timeout: 300000 });
-    if (links.length > 0) stageGitlinks(root, links, { extraEnv, repo, timeout: 300000 });
-    return gitOk(root, ['write-tree'], { extraEnv, repo }).trim();
-  } finally {
-    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
-  }
-}
-
-/**
- * Record the repository state so it can be restored later. The snapshot is
- * a dangling commit object; no ref, index or file changes.
- * @param {string} cwd
- * @returns {Snapshot}
- */
-export function createSnapshot(cwd) {
-  const guard = captureRepoGuard(cwd);
-  if (!guard) throw new Error('not inside a git work tree');
-  const state = /** @type {RepoState} */ (repoState(cwd, { repo: guard }));
-  const indexTree = gitOk(guard.root, ['write-tree'], { repo: guard }).trim();
-  const workTree = workTreeTree(guard.root, state.head, { repo: guard });
-  /** @type {string|null} */
-  let commit = null;
-  if (state.head) {
-    commit = gitOk(guard.root, [
-      '-c', 'user.name=claude-agy', '-c', 'user.email=claude-agy@localhost',
-      'commit-tree', workTree, '-p', state.head, '-m', 'claude-agy task snapshot',
-    ], { repo: guard }).trim();
-  }
-  return {
-    root: guard.root,
-    head: state.head,
-    branch: state.branch,
-    indexTree,
-    workTree,
-    commit,
-    dirty: !state.clean,
-    guard,
-  };
-}
-
-/**
- * Put the work tree, index, branch and HEAD back to a snapshot. Files the
- * task created are removed unless git ignores them. Refuses when the guard
- * finds a changed git configuration.
- * @param {Snapshot} snap
- * @returns {{ok: boolean, steps: string[], error: string|null, changed?: string[]}}
- */
-export function restoreSnapshot(snap) {
-  /** @type {string[]} */
-  const steps = [];
-  const repo = snap.guard;
-  const run = (/** @type {string[]} */ args) => {
-    gitOk(snap.root, args, { repo, timeout: 300000 });
-    steps.push(`git ${args.join(' ')}`);
-  };
-  try {
-    if (!snap.head) throw new Error('the repository had no commit when the snapshot was taken');
-    assertRepoUnchanged(repo);
-    const current = git(snap.root, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { repo });
-    const currentBranch = current.status === 0 ? current.stdout.trim() : null;
-    if (snap.branch && currentBranch !== snap.branch) run(['checkout', '--force', snap.branch]);
-    else if (!snap.branch) run(['checkout', '--force', '--detach', snap.head]);
-    run(['reset', '--hard', snap.head]);
-    run(['clean', '-fd']);
-    if (snap.dirty) {
-      run(['read-tree', '-u', '--reset', snap.workTree]);
-      run(['read-tree', snap.indexTree]);
-    }
-    return { ok: true, steps, error: null };
-  } catch (err) {
-    return {
-      ok: false,
-      steps,
-      error: err?.message || String(err),
-      ...(err instanceof GitIntegrityError ? { changed: err.changed } : {}),
-    };
-  }
+    gitOk(root, ['add', '-A', '--', '.', ...excluded], opts);
+    if (links.length > 0) stageGitlinks(root, links, opts);
+    stageForceAddedFiles(root, repo, opts);
+    if (absent.length > 0) gitOk(root, ['update-index', '-z', '--index-info'], { ...opts, input: `${absent.join('\0')}\0` });
+    return gitOk(root, ['write-tree'], opts).trim();
+  });
 }
 
 /**

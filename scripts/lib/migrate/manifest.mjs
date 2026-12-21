@@ -57,6 +57,7 @@ function emptyManifest() {
     modified_json_entries: [],
     modified_permission_rules: [],
     appended_lines: [],
+    workspace_mcp_servers: [],
     backups: [],
     migration_options: null,
     migration_options_mixed: false,
@@ -104,6 +105,9 @@ export function loadManifest(paths) {
       ? parsed.data.modified_permission_rules
       : [],
     appended_lines: Array.isArray(parsed.data.appended_lines) ? parsed.data.appended_lines : [],
+    // Servers written into repositories' .agents/mcp_config.json, by file, name
+    // and hash (workspace-mcp.mjs).
+    workspace_mcp_servers: fileRecords(parsed.data.workspace_mcp_servers),
     backups: fileRecords(parsed.data.backups),
     // The scope flags of the last apply, which --sync reuses. Older manifests
     // do not have them.

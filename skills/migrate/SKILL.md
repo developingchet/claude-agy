@@ -42,12 +42,13 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/migrate.mjs" --status [--json | --human]
    - `--uninstall` / `--restore <backup-id>` — Preview rollback or backup restore.
    - `--sync` — After an applied migration, plan only what changed in Claude Code since then, with the flags the manifest recorded (do not repeat them). Destinations the user edited are never overwritten; `--take-source <path>` replaces one edited destination (backed up first). A manifest without recorded flags needs the original flags plus `--original-flags`. Permissions merge only when `--apply-permissions <mode>` is passed with `--sync`; the recorded mode is never replayed. Without a manifest, run a normal migration instead.
    - `--exclude <name>`, `--json`, `--human` (TTY: human unless `--json`; non-TTY: JSON unless `--human`).
-2. Run dry-run (**omit `--apply`**) and present `parity_matrix`, `planned_changes`, `compatibility_warnings`, `you_check`, `stays_behind`, `skipped_denied`, and 8-hex **`plan_id`**:
+2. Run dry-run (**omit `--apply`**) and present `parity_matrix`, `planned_changes`, `compatibility_warnings`, `you_check`, `stays_behind`, `skipped_denied`, `refused_destinations`, and 8-hex **`plan_id`**:
    ```text
    node "${CLAUDE_PLUGIN_ROOT}/scripts/migrate.mjs" [flags...]
    ```
    For `--sync`, also present `sync` (`added`, `updated`, `recreated`, `taken_from_source`, `removed`, `conflicts`, `destination_deleted`, `kept_user_edits`, `reverified`, `source_removed_kept`, `user_removed_entries`, `forgotten`). For `--sync`, `--uninstall` and `--restore`, state `manifest_integrity`; when it is not `verified`, or (for `--sync` and `--uninstall`, which report it) `unverified_records` is above zero, quote the `manifest_integrity` warning: the manifest may have been edited outside a migration.
-3. **Stop and end the turn.** Ask the user to confirm `plan_id`.
+3. If `refused_destinations` is not empty, stop here: apply would write nothing. Name each path and its reason (usually a symlink or junction) and let the user resolve it before a new dry-run.
+4. **Stop and end the turn.** Ask the user to confirm `plan_id`.
 
 ### Turn 2 — Apply After Confirmation
 
