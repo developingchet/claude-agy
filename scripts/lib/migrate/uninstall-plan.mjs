@@ -312,8 +312,11 @@ export function buildUninstallPlan(options = {}) {
         target: resolved,
         message: 'Skipped deletion because the manifest records no valid hash for this file.',
       });
-    } else if (currentHash !== rec.sha256 && isWorkspaceMcpConfig(resolved)
-      && currentHash === overwrittenHashes.get(normalizePathForCompare(resolved))) {
+    } else if (isWorkspaceMcpConfig(resolved)
+      && (currentHash === rec.sha256 ? countBackups(manifest, resolved) > 0
+        : currentHash === overwrittenHashes.get(normalizePathForCompare(resolved)))) {
+      // A later migration backs the file up and records its new hash, so a
+      // backup of a file migration created means that it was written again.
       const reason = `${UNTOLD_SERVERS}; remove the migrated ones by hand`;
       skippedModifiedFiles.push({ path: resolved, expected_sha256: rec.sha256, actual_sha256: currentHash, reason });
       warnings.push({ category: 'uninstall_unrecorded_server', target: resolved, message: `Left ${resolved} as it is: ${reason}.` });

@@ -50,8 +50,8 @@ test('uninstall removes the MCP servers migration wrote and keeps those added by
       assert.deepEqual(Object.keys(readJson(config).mcpServers).sort(), [...(existing ? ['mine'] : []), 'byHand', 'one', 'two'].sort());
 
       const { dry, applied } = uninstall(fx);
-      const change = dry.planned_changes.find((item) => path.resolve(item.target) === config);
-      assert.equal(change.type, 'remove_workspace_mcp_servers');
+      const [change] = dry.planned_changes.filter((item) => item.type === 'remove_workspace_mcp_servers');
+      assert.equal(path.relative(root, config), path.relative(fs.realpathSync(root), fs.realpathSync(change.target)));
       assert.deepEqual(change.servers, ['one', 'two']);
       assert.deepEqual(readJson(config), {
         ...existing,
