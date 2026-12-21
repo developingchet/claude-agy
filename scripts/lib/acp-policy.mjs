@@ -59,7 +59,7 @@ import { normalizeReportedPath, resolveRealPath, win32FileName } from './workspa
  */
 
 const WRITE_KINDS = new Set(['edit', 'delete', 'move']);
-const WRITE_TOOL_RE = /^(?:write_file|write_to_file|create_file|edit_file|replace_file_content|multi_replace_file_content|replace_in_file|delete_file|move_file|rename_file|apply_patch|multi_edit|multiedit|notebook_edit|edit_notebook|str_replace|str_replace_editor|insert_edit_into_file|create_directory|delete_directory)$/i;
+export const WRITE_TOOL_RE = /^(?:write_file|write_to_file|create_file|edit_file|replace_file_content|multi_replace_file_content|replace_in_file|delete_file|move_file|rename_file|apply_patch|multi_edit|multiedit|notebook_edit|edit_notebook|str_replace|str_replace_editor|insert_edit_into_file|create_directory|delete_directory)$/i;
 const READ_TOOL_RE = /^(?:view_file|read_file|view_file_outline|list_dir|grep_search|find_by_name)$/i;
 const COMMAND_TOOL_RE = /^(?:run_command|run_shell_command|execute_command)$/i;
 const FETCH_TOOL_RE = /^(?:read_url_content|read_url|fetch_url|web_fetch)$/i;

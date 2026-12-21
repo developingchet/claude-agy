@@ -20,6 +20,9 @@
 - An answer or a failed tool step that contains the words "Authentication required" no longer ends the run with exit `11` and loses the answer. Only text outside AGY's JSON events, and the error of an event that is not a step, count as a sign-in prompt.
 - Many AGY subagents started at once no longer lose a run record. An AGY subagent without one is refused, where its task went to the Claude model before, for `agy:reviewer` without the read-only limits.
 - An approval dialog nobody answers no longer holds a client-enforced run after its answer timeout. The question counts as denied and a later answer is ignored.
+- A run that a refused action kept from completing names that action in `warnings`: the command, file or URL, and the rule when AGY reports it or a synced Claude rule covers it. So does a completed run, and client enforcement gives the rule or the missing answer. Credentials in these entries are masked.
+- The text the agent wrote before a refusal is kept as the `response` when the result of the refused run has none, and `agy:*` subagents mark the output of such a run as partial.
+- A run that syncs Claude `ask` rules warns that they act as deny rules in headless Auto, where nobody can approve the action.
 
 ## 0.1.5
 

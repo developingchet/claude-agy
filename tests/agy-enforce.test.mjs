@@ -60,6 +60,10 @@ test('client enforcement runs ACP default mode and answers commands from Claude 
     assert.equal(denied.code, EXIT.PERMISSION_DENIED, JSON.stringify(denied.json));
     assert.deepEqual(denied.record.acp.permissionDecisions.map((o) => o.optionId), ['deny', 'allow']);
     assert.deepEqual(denied.json.denied_actions, ['git push origin main']);
+    assert.ok(
+      denied.json.warnings.some((w) => /^Refused: .*"git push origin main"\. Claude rule: "Bash\(git push/.test(w)),
+      JSON.stringify(denied.json.warnings),
+    );
     assert.equal(denied.json.policy_decisions[0].rule, 'Bash(git push *)');
     assert.equal(denied.json.policy_decisions[0].source, 'rule');
     assert.match(denied.json.error, /client-side Claude Code policy/);

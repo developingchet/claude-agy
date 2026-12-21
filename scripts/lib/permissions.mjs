@@ -66,6 +66,12 @@ export function translateClaudePermissionRule(rule, {
 }
 
 /**
+ * The deny and ask rules a run synced, as written in the Claude settings, to
+ * name the one behind a refusal.
+ * @typedef {object} SyncedRules
+ * @property {import('./client-rules.mjs').ClientRules} rules
+ * @property {import('./client-rules.mjs').PolicyContext} ctx
+ *
  * @typedef {object} SyncedPermissions
  * @property {string} mode
  * @property {string[]} allow
@@ -76,6 +82,7 @@ export function translateClaudePermissionRule(rule, {
  * @property {string[]} errors user and managed settings files that exist but cannot be read
  * @property {UnenforcedRule[]} unenforced deny and ask rules Antigravity cannot apply as written
  * @property {{roots: number, entries_scanned: number, capped: boolean}} expansion
+ * @property {SyncedRules} [synced] absent when sync is off
  */
 
 /**
@@ -199,6 +206,8 @@ export function loadClaudePermissions({
   const patternRules = [];
   /** @type {Array<{rule: string, list: 'deny'|'ask', source: string, reason: string}>} */
   const refusedRules = [];
+  /** @type {import('./client-rules.mjs').RuleGroup[]} */
+  const groups = [];
 
   for (const { kind, filePath } of candidates) {
     const key = normPath(filePath, platform);
@@ -212,6 +221,8 @@ export function loadClaudePermissions({
 
     let fileContributed = false;
     const settingsDir = kind === 'project' ? absCwd : path.dirname(filePath);
+    /** @type {import('./client-rules.mjs').RuleGroup} */
+    const group = { source: filePath, kind, settingsDir: settingsDir ?? '', allow: [], ask: [], deny: [] };
 
     /**
      * @param {unknown} rawList
@@ -226,6 +237,7 @@ export function loadClaudePermissions({
           platform, listKind, cwd: absCwd, home: effectiveHome, settingsDir,
         });
         for (const translated of res.translatedAll) targetSet.add(translated);
+        if (listKind !== 'allow' && res.translatedAll.length) group[listKind].push(String(rawRule).trim());
         if (res.blocked) warnings.push(`${res.reason} (from ${filePath})`);
         if (!res.unenforced || listKind === 'allow') continue;
         const rule = typeof rawRule === 'string' ? rawRule.trim() : String(rawRule);
@@ -253,6 +265,7 @@ export function loadClaudePermissions({
 
     if (fileContributed) {
       sources.push(filePath);
+      groups.push(group);
     }
   }
 
@@ -293,6 +306,10 @@ export function loadClaudePermissions({
     errors,
     unenforced,
     expansion: { roots: expandRoots.length, entries_scanned: expansion.entriesScanned, capped: expansion.capped },
+    synced: {
+      rules: { groups, sources, warnings: [], errors: [], counts: { allow: 0, ask: askSet.size, deny: denySet.size } },
+      ctx: { cwd: absCwd ?? '', home: effectiveHome, platform: platform === 'win32' ? 'win32' : 'posix' },
+    },
   };
 }
 

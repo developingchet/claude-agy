@@ -898,6 +898,27 @@ async function runScenario() {
     process.exit(0);
   }
 
+  // One of two commands is refused, and the result carries no response.
+  if (scenario === 'denied_steps') {
+    writeJsonLine({ event: 'init', conversation_id: 'conv-denied-steps', model });
+    const step = (step_index, fields) => writeJsonLine({
+      event: 'step_update', step_update: { step_index, state: 'DONE', ...fields },
+    });
+    step(0, { step_type: 'user_input', text_delta: 'private prompt' });
+    step(1, { step_type: 'thinking', text_delta: 'private thought' });
+    step(2, { step_type: 'agent_response', text_delta: 'First ' });
+    step(2, { step_type: 'agent_response', text_delta: 'part.' });
+    step(3, {
+      step_type: 'tool', state: 'ACTIVE', tool_name: 'run_command',
+      tool_info: { parameters: { CommandLine: 'git push origin --token hidden-value' } },
+    });
+    step(4, { step_type: 'tool', tool_info: { name: 'run_command', parameters: { CommandLine: 'other command' }, output: 'private output' } });
+    step(3, { step_type: 'tool', tool_info: { error: { type: 'PERMISSION_DENIED', message: 'private diagnostic' } } });
+    step(5, { step_type: 'agent_response', text_delta: 'Second part.' });
+    writeJsonLine({ event: 'result', result: { status: 'SUCCESS', response: '', denied_actions: ['command'] } });
+    process.exit(0);
+  }
+
   if (scenario === 'permission_denied_actions') {
     writeJsonLine({ event: 'init', conversation_id: 'conv-perm-a', model });
     writeJsonLine({ event: 'step_update', step: 1, status: 'running' });

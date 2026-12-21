@@ -1506,6 +1506,16 @@ async function runClientEnforcedTurn(h, dir, agentId, turnId) {
   return h.dispatchStream('turn.step', { agentId, turnId, index: 0, model: 'test' }, async function* () { throw new Error('core'); });
 }
 
+test('the answer of a refused run marks its text as partial and names the refused command', async () => {
+  await withTempDir(async (dir) => {
+    const h = createModHarness({ cwd: dir, tempDir: dir, extraEnv: { FAKE_AGY_SCENARIO: 'denied_steps' } });
+    const step = await runClientEnforcedTurn(h, dir, 'partial-agent', 'partial-turn');
+    assert.match(step.result.answer, /^Partial AGY output[^\n]*\n\nFirst part\.\n\nSecond part\./);
+    assert.match(step.result.answer, /PERMISSION_DENIED[\s\S]*Refused: run_command "git push origin/);
+    assert.doesNotMatch(step.result.answer, /hidden-value|private|other command/);
+  });
+});
+
 function clientEnforcedHarness(dir, extraEnv = {}, options = {}) {
   const cfg = path.join(dir, 'claude-config');
   fs.mkdirSync(cfg, { recursive: true });

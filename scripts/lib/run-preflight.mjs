@@ -228,6 +228,9 @@ export function loadSyncedPermissions(opts, absCwd, homeDir, preWarnings) {
   if (syncedPerms.warnings.length > 0) {
     preWarnings.push(...syncedPerms.warnings);
   }
+  if (syncedPerms.ask.length > 0 && !opts.readOnly) {
+    preWarnings.push('Synced Claude ask rules act as deny rules in this run: headless Auto has nobody to approve the action. Use --enforce client to be asked.');
+  }
   return syncedPerms;
 }
 

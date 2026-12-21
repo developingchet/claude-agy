@@ -434,6 +434,9 @@ function formatEnvelopeAnswer(envelope, rawStdout, rawStderr, procExitCode = nul
   }
 
   const parts = [];
+  if (envelope.status === 'PERMISSION_DENIED' && (String(envelope.response ?? '').trim() || envelope.structured_output != null)) {
+    parts.push('Partial AGY output, from a run that did not complete because of a refused action:');
+  }
   if (typeof envelope.response === 'string' && envelope.response.trim()) {
     parts.push(envelope.response.trim());
   } else if (envelope.structured_output != null) {

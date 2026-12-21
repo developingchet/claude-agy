@@ -6,6 +6,7 @@ import { applyBudgetOutcome, budgetReport, resolveBudgetPlan } from './budget/pl
 import { classifyOutcome } from './classify.mjs';
 import { applyClientOutcome, prepareClientEnforcement } from './client-enforcement.mjs';
 import { EXIT, emitJson, fail, readJsonFileSafe } from './cli.mjs';
+import { clientDenialWarnings, createDenialTracker, denialWarnings, MAX_KEPT_TEXT } from './denial.mjs';
 import {
   containmentPlatform,
   containmentProvenance,
@@ -127,9 +128,10 @@ async function runAcpTransport(ctx) {
 async function runStreamJsonTransport(ctx) {
   const { opts, resolved, execCwd, effectivePrompt, cleanEnv, absCancelFile, absAddDirs, validatedSchema } = ctx;
   const { syncedPerms, progressTracker, streamProgress, journal } = ctx;
+  const denials = createDenialTracker();
   const settings = externalizeLongSettings(buildAgyArgs(opts, execCwd, absAddDirs, validatedSchema, syncedPerms));
   try {
-    return await runAgyTurn(resolved, settings.args, effectivePrompt, opts, execCwd, cleanEnv, {
+    const run = await runAgyTurn(resolved, settings.args, effectivePrompt, opts, execCwd, cleanEnv, {
       cancelFile: absCancelFile,
       wrapSpawn: ctx.wrapSpawn,
       budget: ctx.budgetPlan?.meter ?? null,
@@ -137,10 +139,12 @@ async function runStreamJsonTransport(ctx) {
       onChildPid: (pid, startedAtMs) => streamProgress?.emitChildPid(pid, startedAtMs),
       onInit: (cid) => journal.recordInit(cid),
       onEvent: (ev, stepsSeen) => {
+        if ((ev.event ?? ev.type) === 'step_update') denials.observe(ev);
         progressTracker?.onStreamEvent(ev, stepsSeen);
         streamProgress?.onStreamEvent(ev, stepsSeen);
       },
     });
+    return { ...run, denial: denials.finish() };
   } finally {
     settings.cleanup();
   }
@@ -188,7 +192,7 @@ function progressMeta(opts) {
 }
 
 // Collects the user-visible fields of a finished turn, redacted when requested.
-function prepareRunOutput(run, outcome, opts, preWarnings) {
+function prepareRunOutput(run, outcome, opts, preWarnings, syncedPerms) {
   const warnings = [...preWarnings, ...(run.warnings || [])];
   if (outcome.warning) warnings.push(outcome.warning);
   const fields = {
@@ -203,6 +207,15 @@ function prepareRunOutput(run, outcome, opts, preWarnings) {
     authUrl: outcome.authUrl ?? null,
     warnings,
   };
+  if (run.clientPolicy) warnings.push(...clientDenialWarnings(run.clientPolicy.decisions));
+  if (outcome.refused && run.denial) {
+    const ended = outcome.exitCode === EXIT.PERMISSION_DENIED;
+    warnings.push(...denialWarnings({ refused: run.denial.refused, reported: fields.deniedActions, ended }, syncedPerms?.synced ?? null));
+    if (ended && fields.responseText === null && run.denial.text.trim()) {
+      fields.responseText = run.denial.text;
+      warnings.push(`The result had no response; the response holds the agent's text from the run's steps${run.denial.truncated ? `, cut to its first ${MAX_KEPT_TEXT} characters` : ''}.`);
+    }
+  }
   const redacted = opts.redact ? redactRunOutput(fields) : fields;
   const { responseText, responseNonce } = finalizeResponseText(redacted.responseText, opts, redacted.warnings);
   return { output: { ...redacted, responseText }, responseNonce };
@@ -363,7 +376,7 @@ export async function cmdRun(argv) {
     } else if (budget && (budget.limits.tokens !== null || budget.limits.cost_usd !== null) && run.promptDispatched && !budget.live) {
       preWarnings.push('The CLI reported no usage while the turn ran, so the token or cost budget was checked only against the final result.');
     }
-    const { output, responseNonce } = prepareRunOutput(run, outcome, opts, preWarnings);
+    const { output, responseNonce } = prepareRunOutput(run, outcome, opts, preWarnings, syncedPerms);
 
     const durationMs = Date.now() - startedAt;
     const finalConvId = run.result?.conversation_id ?? run.conversationId ?? null;
