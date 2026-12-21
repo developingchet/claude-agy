@@ -1192,7 +1192,7 @@ test('buildBwrapArgs mounts configuration read-only before and again after the w
   }, ['/usr/bin/cli']);
   const config = ['--ro-bind-try', '/home/dev/.config/cli-real', '/home/dev/.config/cli'];
   assert.deepEqual(args.slice(BWRAP_NAMESPACE_FLAGS.length + 7), [
-    ...config, '--bind', '/home/dev', '/home/dev', ...config, '--chdir', '/home/dev', '--', '/usr/bin/cli',
+    ...config, '--bind', '/home/dev', '/home/dev', '--bind-try', '/home/dev/.config', '/home/dev/.config', ...config, '--chdir', '/home/dev', '--', '/usr/bin/cli',
   ]);
 });
 
