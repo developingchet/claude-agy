@@ -16,6 +16,7 @@
 - Client enforcement anchors `/path` rules of project settings at the working directory, as Claude Code and permission sync do. `Edit(/vault/**)` in a project protected `.claude/vault` instead of `vault`.
 - A user settings or `agy-projects.json` file that exists but cannot be parsed refuses the run (exit `1`) with the file and the reason. One trailing comma turned configured containment, client enforcement, permission sync and budgets off with only a warning. `doctor` still works and reports the file.
 - `--allow-unsandboxed=<value>` is a usage error. `--allow-unsandboxed=false` turned the option on.
+- An answer or a failed tool step that contains the words "Authentication required" no longer ends the run with exit `11` and loses the answer. Only text outside AGY's JSON events, and the error of an event that is not a step, count as a sign-in prompt.
 
 ## 0.1.5
 

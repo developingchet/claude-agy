@@ -339,7 +339,9 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
           ].filter(Boolean).join('\n');
           if (evText) checkLiveAuthRequired(evText);
         }
-      } else if (ev.status !== 'SUCCESS') {
+      } else if (ev.status !== 'SUCCESS' && kind !== 'step_update') {
+        // A step carries the text of a tool or the model, which can name the
+        // phrase without AGY itself asking for a sign-in.
         const evText = [
           typeof ev.error === 'string' ? ev.error : '',
           typeof ev.message === 'string' ? ev.message : '',
@@ -472,9 +474,9 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
         if (outLineBytes > MAX_LINE_BYTES) { dropLine = true; outBuf = ''; warnings.push('Skipped NDJSON line exceeding 8 MiB limit'); }
         else outBuf += rem;
       }
-      if (outBuf && !dropLine && LIVE_AUTH_REQUIRED_RE.test(outBuf)) {
-        checkLiveAuthRequired(outBuf);
-      }
+      // A sign-in prompt may end without a newline. An unfinished JSON event
+      // may hold the model's answer and is judged once it is complete.
+      if (outBuf && !dropLine && !outBuf.trimStart().startsWith('{')) checkLiveAuthRequired(outBuf);
     });
 
     child.stderr.on('data', (chunk) => {

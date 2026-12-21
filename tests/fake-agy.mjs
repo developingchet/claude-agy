@@ -1197,6 +1197,19 @@ async function runScenario() {
     return;
   }
 
+  // A failed tool step and an answer that both quote the sign-in phrase; the
+  // result line arrives in two writes.
+  if (scenario === 'auth_text_in_events') {
+    writeJsonLine({ event: 'init', mode: 'auto', conversation_id: 'conv-auth-text-1', model });
+    writeJsonLine({ event: 'step_update', step_index: 1, step_type: 'tool', tool_name: 'run_command', status: 'ERROR', error: 'npm: Authentication required' });
+    const line = JSON.stringify({ event: 'result', status: 'SUCCESS', conversation_id: 'conv-auth-text-1', response: 'login.js answers "Authentication required" without a token.' });
+    const cut = line.indexOf('without');
+    process.stdout.write(line.slice(0, cut));
+    setTimeout(() => { process.stdout.write(`${line.slice(cut)}\n`); }, 300);
+    setTimeout(() => process.exit(0), 600);
+    return;
+  }
+
   if (scenario === 'error_848_salvage') {
     writeJsonLine({ event: 'init', conversation_id: 'conv-848-1', model });
     writeJsonLine({
