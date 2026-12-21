@@ -1,6 +1,7 @@
 // Reading of a sed command line: which arguments are scripts and which are
-// files, and whether a script reaches a command that runs a program (`e`, or
-// `s///e`). A script that cannot be read counts as one that does.
+// files, whether a script reaches a command that runs a program (`e`, or
+// `s///e`), and the files its commands read and write. A script that cannot
+// be read counts as one that runs a program.
 
 /**
  * @typedef {object} SedArguments
@@ -103,17 +104,37 @@ function afterAddress(s, from) {
 }
 
 /**
- * Whether a script runs a program, or cannot be read.
- * @param {string} script
- * @returns {boolean}
+ * @typedef {object} SedScript
+ * @property {boolean} runs a program runs, or the script cannot be read
+ * @property {string[]} reads files named by `r` and `R`
+ * @property {string[]} writes files named by `w`, `W` and `s///w`
  */
-export function sedScriptRuns(script) {
+
+/** Names sed maps to its own streams. */
+const STREAM_NAMES = new Set(['/dev/stdin', '/dev/stdout', '/dev/stderr']);
+
+/**
+ * @param {string} script
+ * @returns {SedScript}
+ */
+export function readSedScript(script) {
   const s = script;
   let k = 0;
+  /** @type {SedScript} */
+  const out = { runs: false, reads: [], writes: [] };
+  const opaque = () => ({ ...out, runs: true });
   const blanks = () => { while (s[k] === ' ' || s[k] === '\t') k += 1; };
   const line = () => {
     const end = s.indexOf('\n', k);
     k = end < 0 ? s.length : end;
+  };
+  // A file name is the rest of the line, blanks and semicolons included.
+  const fileName = (/** @type {string[]} */ names) => {
+    blanks();
+    const from = k;
+    line();
+    const name = s.slice(from, k);
+    if (name && !STREAM_NAMES.has(name)) names.push(name);
   };
   // The text of a, i and c goes on after a backslash at the end of a line.
   const text = () => {
@@ -125,15 +146,15 @@ export function sedScriptRuns(script) {
   };
   for (;;) {
     while (k < s.length && /[\s;{}]/.test(s[k])) k += 1;
-    if (k >= s.length) return false;
+    if (k >= s.length) return out;
     k = afterAddress(s, k);
-    if (k < 0) return true;
+    if (k < 0) return opaque();
     blanks();
     if (s[k] === ',') {
       k += 1;
       blanks();
       const end = afterAddress(s, k);
-      if (end <= k) return true;
+      if (end <= k) return opaque();
       k = end;
       blanks();
     }
@@ -143,18 +164,25 @@ export function sedScriptRuns(script) {
     k += 1;
     if (command === 's' || command === 'y') {
       const delimiter = s[k];
-      if (!delimiter) return true;
+      if (!delimiter) return opaque();
       k = afterDelimiter(s, k + 1, delimiter);
       if (k > 0) k = afterDelimiter(s, k, delimiter);
-      if (k < 0) return true;
+      if (k < 0) return opaque();
       if (command === 'y') continue;
       const flags = /^[gpIiMme0-9]*/.exec(s.slice(k))?.[0] ?? '';
-      if (flags.includes('e')) return true;
+      if (flags.includes('e')) return opaque();
       k += flags.length;
-      if (s[k] === 'w') line();
+      if (s[k] === 'w') {
+        k += 1;
+        fileName(out.writes);
+      }
     } else if ('aic'.includes(command ?? ' ')) {
       text();
-    } else if ('rRwW#'.includes(command ?? ' ')) {
+    } else if (command === 'r' || command === 'R') {
+      fileName(out.reads);
+    } else if (command === 'w' || command === 'W') {
+      fileName(out.writes);
+    } else if (command === '#') {
       line();
     } else if (':btT'.includes(command ?? ' ')) {
       while (k < s.length && !/[;\n}]/.test(s[k])) k += 1;
@@ -162,7 +190,7 @@ export function sedScriptRuns(script) {
       blanks();
       while (/\d/.test(s[k] ?? '')) k += 1;
     } else if (!'=dDgGhHnNpPxzF'.includes(command ?? ' ')) {
-      return true;
+      return opaque();
     }
   }
 }

@@ -3,7 +3,7 @@
 // Relative names are resolved against every directory the shell can be in at
 // that point, since a `cd` earlier in the line may have moved it.
 
-import { parseSedArgs } from './sed.mjs';
+import { parseSedArgs, readSedScript } from './sed.mjs';
 import { resolveRequestPath } from './paths.mjs';
 import { unwrapCommand } from './wrappers.mjs';
 
@@ -161,31 +161,97 @@ const FILE_CMDLETS = {
   'out-file': { tool: 'Edit', all: false },
   'tee-object': { tool: 'Edit', all: false },
 };
-const PATH_PARAMETER_RE = /^(?:p(?:a(?:th?)?|spath)?|l(?:p|i(?:t[a-z]*)?)|f(?:i(?:l[a-z]*)?|p))$/i;
-const SWITCH_RE = /^(?:raw|wait|force|append|passthru|noclobber|nonewline|asbytestream|confirm|whatif)$/i;
+/** Parameters of the file cmdlets and the common ones, with their aliases. */
+const PARAMETERS = {
+  switch: ['raw', 'wait', 'force', 'append', 'passthru', 'noclobber', 'nooverwrite', 'nonewline', 'asbytestream',
+    'confirm', 'cf', 'whatif', 'wi', 'verbose', 'vb', 'debug', 'db', 'usetransaction'],
+  path: ['path', 'pspath', 'literalpath', 'lp', 'filepath'],
+  value: ['value', 'inputobject', 'encoding', 'totalcount', 'head', 'first', 'tail', 'last', 'readcount', 'delimiter',
+    'stream', 'filter', 'include', 'exclude', 'credential', 'width', 'variable', 'erroraction', 'ea', 'warningaction',
+    'wa', 'informationaction', 'infa', 'progressaction', 'proga', 'errorvariable', 'ev', 'warningvariable', 'wv',
+    'informationvariable', 'iv', 'outvariable', 'ov', 'outbuffer', 'ob', 'pipelinevariable', 'pv'],
+};
 
 /**
+ * What a parameter is, by its name or a prefix; null when it is not known or
+ * the prefix fits parameters of more than one kind.
+ * @param {string} given
+ * @returns {'switch'|'path'|'value'|null}
+ */
+function parameterKind(given) {
+  const name = given.toLowerCase();
+  const kinds = /** @type {const} */ (['switch', 'path', 'value']);
+  const fitting = kinds.filter((kind) => PARAMETERS[kind].includes(name));
+  if (!fitting.length) fitting.push(...kinds.filter((kind) => PARAMETERS[kind].some((p) => p.startsWith(name))));
+  return fitting.length === 1 ? fitting[0] : null;
+}
+
+/**
+ * The elements of a PowerShell list written as one word. The cmdlets expand
+ * wildcards themselves, in quotes too.
+ * @param {Word} word
+ * @returns {Word[]}
+ */
+function listElements(word) {
+  const values = word.value.split(',').filter(Boolean);
+  if (word.quoted && values.length > 1) values.push(word.value);
+  return values.map((value) => (/[*?[]/.test(value)
+    ? { ...word, value, raw: value, quoted: false, expansion: true }
+    : { ...word, value, raw: word.quoted ? word.raw : value }));
+}
+
+/**
+ * The files a cmdlet names. `undecided` is an argument that leaves open which
+ * they are: after an unknown parameter the next word may be its value or a
+ * file, so it counts as a file as well.
  * @param {Word[]} words arguments of a file cmdlet
  * @param {boolean} all every positional argument names a file, not only the first
- * @returns {Word[]}
+ * @returns {{files: Word[], undecided: string|null}}
  */
 function cmdletOperands(words, all) {
   /** @type {Word[]} */
-  const named = [];
-  /** @type {Word[]} */
-  const positional = [];
+  const files = [];
+  /** @type {string|null} */
+  let undecided = null;
+  let positional = 0;
+  let inFiles = false;
   for (let k = 0; k < words.length; k += 1) {
-    const m = words[k].quoted ? null : /^-([A-Za-z]+)(?::([^]*))?$/.exec(words[k].value);
-    if (!m) positional.push(words[k]);
-    else if (SWITCH_RE.test(m[1])) continue;
-    else {
-      const value = m[2] ? { ...words[k], value: m[2], raw: m[2] } : words[k += 1];
-      if (value && PATH_PARAMETER_RE.test(m[1])) named.push(value);
+    const w = words[k];
+    // A list goes on after a comma: `a.txt, b.txt`.
+    const continues = k > 0 && (words[k - 1].value.endsWith(',') || w.value.startsWith(','));
+    const m = continues || !w.raw.startsWith('-') ? null : /^-([A-Za-z]+)(?::([^]*))?$/.exec(w.value);
+    if (!m) {
+      if (w.expansion && w.raw.startsWith('@')) undecided ??= w.raw;
+      if (!continues) {
+        inFiles = all || positional === 0;
+        positional += 1;
+      }
+      if (inFiles) files.push(w);
+      continue;
     }
+    const kind = parameterKind(m[1]);
+    if (kind === null) undecided ??= w.raw;
+    if (kind === 'switch') continue;
+    const value = m[2] ? { ...w, value: m[2], raw: w.quoted ? w.raw : m[2] } : words[k += 1];
+    inFiles = kind !== 'value';
+    if (value && inFiles) files.push(value);
   }
-  return [...named, ...(all ? positional : positional.slice(0, 1))].flatMap((w) => (
-    w.quoted ? [w] : w.value.split(',').filter(Boolean).map((v) => ({ ...w, value: v, raw: v }))
-  ));
+  return { files: files.flatMap(listElements), undecided };
+}
+
+/**
+ * Files the commands of a sed script read and write.
+ * @param {string[]} scripts
+ * @param {Word[]} words
+ * @returns {Array<{tool: 'Read'|'Edit', word: Word}>}
+ */
+function sedScriptFiles(scripts, words) {
+  const { reads, writes } = readSedScript(scripts.join('\n'));
+  const expansion = words.some((w) => w.expansion && scripts.some((s) => w.value.endsWith(s)));
+  const named = (/** @type {'Read'|'Edit'} */ tool) => (/** @type {string} */ value) => ({
+    tool, word: { start: 0, value, raw: `'${value}'`, quoted: true, expansion, substitution: false },
+  });
+  return [...reads.map(named('Read')), ...writes.map(named('Edit'))];
 }
 
 /**
@@ -193,11 +259,18 @@ function cmdletOperands(words, all) {
  * @param {Word[]} words
  * @param {string} program
  * @param {ShellKind} shell
- * @returns {Array<{tool: 'Read'|'Edit', word: Word}>|null} null for another program
+ * @returns {Array<{tool: 'Read'|'Edit', word: Word|null, text?: string}>|null} null for another
+ *   program; a null word is a file that cannot be known
  */
 function fileOperands(words, program, shell) {
   const cmdlet = shell === 'powershell' ? FILE_CMDLETS[program] : undefined;
-  if (cmdlet) return cmdletOperands(words, cmdlet.all).map((word) => ({ tool: cmdlet.tool, word }));
+  if (cmdlet) {
+    const { files, undecided } = cmdletOperands(words, cmdlet.all);
+    return [
+      ...files.map((word) => ({ tool: cmdlet.tool, word })),
+      ...(undecided === null ? [] : [{ tool: cmdlet.tool, word: null, text: undecided }]),
+    ];
+  }
   if (program === 'cat' || program === 'head' || program === 'tail') {
     return plainOperands(words, program === 'cat' ? new Set() : COUNT_OPTIONS).map((word) => ({ tool: 'Read', word }));
   }
@@ -207,6 +280,7 @@ function fileOperands(words, program, shell) {
   return [
     ...read.map((k) => ({ tool: /** @type {const} */ ('Read'), word: words[k] })),
     ...(sed.inPlace ? sed.files.map((k) => ({ tool: /** @type {const} */ ('Edit'), word: words[k] })) : []),
+    ...sedScriptFiles(sed.scripts, words),
   ];
 }
 
@@ -278,7 +352,10 @@ export function fileTargets(parsed, shell, ctx) {
     }
     const operands = fileOperands(words, u.program, shell);
     if (!operands) continue;
-    for (const { tool, word } of operands) add(tool, word, true);
+    for (const { tool, word, text } of operands) {
+      if (word) add(tool, word, true);
+      else out.push({ tool, text: text ?? '', paths: [], dynamic: true, operand: true });
+    }
     if (appended) out.push({ tool: 'Read', text: 'named by xargs', paths: [], dynamic: true, operand: true });
   }
   return out;

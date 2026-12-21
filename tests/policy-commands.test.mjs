@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { compileForAgy, evaluate } from '../scripts/lib/policy/index.mjs';
-import { parseSedArgs, sedScriptRuns } from '../scripts/lib/policy/sed.mjs';
+import { parseSedArgs, readSedScript } from '../scripts/lib/policy/sed.mjs';
 
 const POSIX = { cwd: '/home/u/proj', home: '/home/u', settingsDir: '/home/u/proj', platform: /** @type {const} */ ('posix') };
 const WIN = { cwd: 'C:\\Users\\u\\proj', home: 'C:\\Users\\u', settingsDir: 'C:\\Users\\u\\proj', platform: /** @type {const} */ ('win32'), shell: /** @type {const} */ ('powershell') };
@@ -117,11 +117,11 @@ test('a sed script that reaches a program is told from one that does not', () =>
     'e', '1e id', '$!e id', '/x/Ie id', '/x/,/y/MIe id', '\\%x%e id', '1~2e id', '1,+3e id', 'p;e id', '{e id}', 's/a/b/e', 's|a|b|gew x',
     '#c\ne id', '#c\\\ne id', 'r f\ne id', 'a x\ne id', 'a x\\\\\ne id', ':a;e id', 'ba;e id', 'y/a/b/;e id', 's/a\\/b/c/;e id', '5q;e id',
     's/a/b', '/x', 'k', '1,p',
-  ]) assert.equal(sedScriptRuns(script), true, script);
+  ]) assert.equal(readSedScript(script).runs, true, script);
   for (const script of [
     '', 'p', '$p', '1,5p', '/start/,/end/p', '/e /d', 's/a/e/', 's/ e /x/g', 's#a#b#2p', '/x/{s/a/b/;p}', '$!N;P;D', ':a;N;$!ba;s/\\n/ /g',
     'y/abc/xyz/', 'a\\\n e id', 'i e id', '5q', '/x/!d', '1!G;h;$!d', '# e id', 's/a/b/w out', '=',
-  ]) assert.equal(sedScriptRuns(script), false, script);
+  ]) assert.equal(readSedScript(script).runs, false, script);
 });
 
 test('file targets are resolved where a cd earlier in the line left the shell', () => {
@@ -180,4 +180,54 @@ test('the file time writes its report to needs an Edit rule', () => {
   for (const line of ['command time -a -o /home/u/.profile ls', 'time -ao ~/.profile ls', 'time --output=../.profile ls']) assert.equal(decision(line, rules), 'deny', line);
   for (const line of ['/usr/bin/time -o out.txt -f TEXT ls', 'time -oout.txt ls', 'time --output out.txt ls', 'time -vo $F ls', 'time --outp=out.txt ls']) assert.equal(decision(line, rules), 'ask', line);
   for (const line of ['time -p ls', 'time -f -o ls', 'time -o logs/t.txt ls -o x']) assert.equal(decision(line, rules), 'allow', line);
+});
+
+test('the files a sed script names are read from its r, R, w and W commands and the w flag', () => {
+  assert.deepEqual(readSedScript('1r a b;c\n/x/{R d\n}\ns/a/b/gw e\n$!w f\n2W g\nw /dev/stdout\na w no\n# r no\ns/w x/r y/'), {
+    runs: false, reads: ['a b;c', 'd'], writes: ['e', 'f', 'g'],
+  });
+  const rules = { allow: ['Bash(sed:*)', 'Bash(cd:*)'], ask: ['Read(drafts/**)'], deny: ['Read(./private.txt)', 'Edit(./locked.txt)'] };
+  for (const line of [
+    "sed 'r private.txt' a.txt", "sed -n 's/a/b/w locked.txt' a.txt", "sed -e p -e 'w ./locked.txt' a.txt", "cd src && sed '1R ../private.txt' a.txt",
+  ]) assert.equal(decision(line, rules), 'deny', line);
+  assert.equal(decision("sed 'r drafts/a.md' a.txt", rules), 'ask');
+  for (const line of ["sed -n 'w out.txt' a.txt", "sed 's/r private.txt/x/' a.txt"]) assert.equal(decision(line, rules), 'allow', line);
+});
+
+test('gdb, sqlite3 and the ssh clients ask for options and commands that can run a program', () => {
+  check([
+    ['Bash(gdb:*)', ['gdb -command=x a', 'gdb -comm x a', 'gdb -init-command x a', 'gdb --init-e x a', 'gdb -init-eval-command=x a', 'gdb -eval x a', 'gdb -ex x a', 'gdb -x f a', 'gdb -P f', 'gdb --data-dir=d a']],
+    ['Bash(scp:*)', ['scp -D ./x a b:', 'scp -oPKCS11Provider=./x a b:', "scp -o 'securitykeyprovider ./x' a b:", 'scp -o Include=x a b:', 'scp -o "Match exec x" a b:', 'scp -o NoSuchOption=x a b:']],
+    ['Bash(sftp:*)', ['sftp -D ./x h', 'sftp -b x h', 'sftp -oKnownHostsCommand=x h']],
+    ['Bash(sqlite3:*)', [
+      'sqlite3 a.db ".sh id"', 'sqlite3 a.db ".sy id"', 'sqlite3 a.db ".lo ./x"', "sqlite3 a.db '. shell id'", 'sqlite3 a.db ".once |id"', 'sqlite3 a.db ".output |id"',
+      "sqlite3 a.db '.import \"\\174id\" t'", 'sqlite3 a.db ".read f"', 'sqlite3 a.db ".o x"', "sqlite3 a.db \"select load_extension('./x')\"",
+      "sqlite3 a.db \"SELECT Edit ('a','id')\"", "sqlite3 a.db \"select edit/**/('a','id')\"", 'sqlite3 -cmd .x a.db',
+    ]],
+  ], 'ask');
+  check([
+    ['Bash(gdb:*)', ['gdb -q -tui ./a.out core', 'gdb -p 12', 'gdb --args ./a.out --verbose', 'gdb -cd=d -core c ./a.out']],
+    ['Bash(scp:*)', ['scp -o StrictHostKeyChecking=no -oBatchMode=yes -i k a b:', "scp -o 'ServerAliveInterval 5' a b:", 'scp -J jump a b:']],
+    ['Bash(sftp:*)', ['sftp -P 22 h', 'sftp h:a b']],
+    ['Bash(sqlite3:*)', [
+      'sqlite3 a.db .tables', 'sqlite3 a.db ".schema t"', 'sqlite3 a.db ".separator |" "select a.short, b.shell from a"', 'sqlite3 .cache/a.db "select edited from t"',
+      'sqlite3 a.db ".import data.csv t"', 'sqlite3 -json a.db .dump',
+    ]],
+  ], 'allow');
+  const unsafe = ['ssh -I ./x h', 'ssh -oSecurityKeyProvider=x h'];
+  for (const line of unsafe) assert.match(evaluate(line, { allow: ['Bash(ssh:*)'] }, POSIX).reasons[0], /can (?:name a program to run|run a program)/, line);
+});
+
+test('a parameter of a file cmdlet never hides the file it is followed by', () => {
+  const rules = { allow: ['PowerShell(Get-Content:*)', 'PowerShell(Set-Content:*)'], deny: ['Read(./private.txt)', 'Edit(./locked.txt)'] };
+  for (const line of [
+    'gc -Verbose private.txt', 'gc -Debug private.txt', 'gc -Forc private.txt', 'gc -Ra private.txt', 'gc -NoSuchSwitch private.txt', 'gc -Lit private.txt',
+    "gc -Path:'private.txt'", "gc 'a.txt','private.txt'", 'gc -Path a.txt, private.txt', 'Set-Content a.txt, b.txt, locked.txt x', 'gc -ErrorAction Stop private.txt',
+    'Set-Content -Verb locked.txt x', 'gc -Path: private.txt', 'gc -Raw:$false private.txt',
+  ]) assert.equal(decision(line, rules, WIN), 'deny', line);
+  for (const line of ['gc -NoSuchParameter x a.txt', 'gc @options', "gc 'p*.txt'", 'gc -Path [p]rivate.txt', 'gc -P a.txt']) assert.equal(decision(line, rules, WIN), 'ask', line);
+  for (const line of [
+    'gc a.txt -ErrorAction SilentlyContinue -Tail 5', 'gc a.txt -Enc utf8', 'gc -TotalCount 3 a.txt, b.txt', 'Set-Content -Path a.txt -Value private.txt -Force',
+  ]) assert.equal(decision(line, rules, WIN), 'allow', line);
+  assert.equal(decision('gc -NoSuchParameter x a.txt', { allow: rules.allow }, WIN), 'allow', 'without a file rule nothing is asked');
 });

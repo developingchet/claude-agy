@@ -6,7 +6,7 @@
 // runs, so a rule may only reach them with literal text.
 
 import { walkOptions } from './options.mjs';
-import { parseSedArgs, sedScriptRuns } from './sed.mjs';
+import { parseSedArgs, readSedScript } from './sed.mjs';
 
 /**
  * @typedef {import('./options.mjs').OptionSpec & {
@@ -270,18 +270,28 @@ const SSH_SPEC = {
 };
 
 /**
+ * Client options for `-o` that neither run a program, load a library nor read
+ * another configuration file.
+ */
+const BENIGN_SSH_OPTION_RE = /^(?:addkeystoagent|addressfamily|batchmode|bind(?:address|interface)|canonical(?:domains|ize\w+)|casignaturealgorithms|certificatefile|channeltimeout|checkhostip|ciphers|clearallforwardings|compression|connectionattempts|connecttimeout|control(?:master|path|persist)|dynamicforward|enableescapecommandline|escapechar|exitonforwardfailure|fingerprinthash|forkafterauthentication|forward(?:agent|x11\w*)|gatewayports|globalknownhostsfile|gssapi\w+|hashknownhosts|host(?:basedauthentication|basedacceptedalgorithms|keyalgorithms|keyalias|name)|identit(?:iesonly|yagent|yfile)|ipqos|kbdinteractive\w+|kexalgorithms|localforward|loglevel|logverbose|macs|nohostauthenticationforlocalhost|numberofpasswordprompts|obscurekeystroketiming|passwordauthentication|permitremoteopen|port|preferredauthentications|proxyjump|proxyusefdpass|pubkey\w+|rekeylimit|remoteforward|requesttty|requiredrsasize|revokedhostkeys|sendenv|serveralive\w+|sessiontype|setenv|stdinnull|streamlocalbind\w+|stricthostkeychecking|syslogfacility|tcpkeepalive|tunnel(?:device)?|updatehostkeys|user|userknownhostsfile|verifyhostkeydns|visualhostkey)$/i;
+
+/**
  * @param {string} name
+ * @param {string} risky short options that name a program, a library, a
+ *   configuration file or a file of commands
  * @param {boolean} remoteCommand operands after the host are a remote command
  * @returns {ArgScanner}
  */
-function sshLike(name, remoteCommand) {
+function sshLike(name, risky, remoteCommand) {
   return (args) => {
     for (let k = 0; k < args.length; k += 1) {
       const a = args[k];
-      const letter = shortOption(a, 'oFS', 'BDEILOPQRWXbceijlmpsw');
-      if (letter === 'F' || letter === 'S') return `${name} -${letter} can name a program to run`;
-      const value = letter ? a.slice(a.indexOf('o') + 1) || (args[k + 1] ?? '') : '';
-      if (/command|permitlocalcommand/i.test(value)) return `${name} -o ${value} runs a command`;
+      const letter = shortOption(a, `o${risky}`, 'BDEILOPQRWXbceijlmpsw');
+      if (!letter) continue;
+      if (letter !== 'o') return `${name} -${letter} can name a program to run`;
+      const value = a.slice(a.indexOf('o') + 1) || (args[k + 1] ?? '');
+      const key = value.trim().split(/[\s=]/)[0];
+      if (!BENIGN_SSH_OPTION_RE.test(key)) return `${name} -o ${key} can run a program`;
     }
     if (!remoteCommand) return null;
     const walk = walkOptions([name, ...args], 1, SSH_SPEC);
@@ -310,22 +320,54 @@ const SED_EXEC_RE = /(?:^|[;{}\n\s\d$/!])e(?:\s|;|}|$)|s(.)(?:\\.|(?!\1).)*\1(?:
 function sedScanner(args) {
   const { scripts, scriptFiles } = parseSedArgs(args);
   if (scriptFiles.length) return 'sed -f runs a script file';
-  return scripts.some((s) => SED_EXEC_RE.test(s)) || sedScriptRuns(scripts.join('\n')) ? 'sed script runs a command' : null;
+  return scripts.some((s) => SED_EXEC_RE.test(s)) || readSedScript(scripts.join('\n')).runs ? 'sed script runs a command' : null;
 }
 
 const fdScanner = optionScanner(['-x', '--exec', '-X', '--exec-batch'], { valueLetters: 'CESTcdejot' });
-// gdb takes long options with one dash and has no clusters, so a letter other
-// than the first never counts.
-const gdbScanner = optionScanner(['-ex', '--ex', '-x', '--command', '-eval-command', '--eval-command', '-iex', '--init-eval-command', '-ix', '--init-command', '-batch', '--batch'], { valueLetters: 'abcdeginpstw' });
+
+const GDB_RUNS = ['command', 'eval-command', 'init-command', 'init-eval-command', 'ex', 'ix', 'iex', 'python', 'data-directory', 'batch', 'batch-silent'];
+
+/**
+ * gdb takes every option with one or two dashes, abbreviated, and has no
+ * clusters.
+ * @type {ArgScanner}
+ */
+function gdbScanner(args) {
+  for (const a of args) {
+    const given = /^--?([^=]+)/.exec(a)?.[1] ?? '';
+    if (/^[xPD]$/.test(given) || (given.length > 1 && GDB_RUNS.some((n) => n.startsWith(given)))) return `gdb -${given} runs commands`;
+  }
+  return null;
+}
+
+/** Dot-commands of sqlite3 that only show something or set how it is shown. */
+const SQLITE_DISPLAY_RE = /^\.(?:bail|changes|databases|dbinfo|dump|echo|eqp|exit|explain|fullschema|headers?|help|index(?:es)?|indices|limit|mode|nullvalue|print|prompt|quit|schema|separator|show|stats|tables?|timeout|timer|version|width)(?:\s|$)/;
+/** Dot-commands that name a file, or a program after a `|`. */
+const SQLITE_FILE_RE = /^\.(?:backup|clone|import|once|open|output|restore|save)(?:\s[^|\\]*)?$/;
+
+/** @type {ArgScanner} */
+function sqliteScanner(args) {
+  // The first operand is the database or an option's value, never a command.
+  const database = args.findIndex((a) => !a.startsWith('-'));
+  for (const [k, a] of args.entries()) {
+    if (/^--?(?:init|cmd)$/.test(a)) return `sqlite3 ${a} runs commands`;
+    const command = a.trimStart();
+    if (k !== database && command.startsWith('.') && !SQLITE_DISPLAY_RE.test(command) && !SQLITE_FILE_RE.test(command)) {
+      return `sqlite3 ${command.split(/\s/)[0]} can run a program`;
+    }
+    if (/load_extension|\bedit\b["'`\]]?\s*(?:\(|\/\*|--)/i.test(a)) return 'a function of the sqlite3 shell loads or runs a program';
+  }
+  return null;
+}
 
 /** Plain programs with options that run a command. @type {Record<string, ArgScanner>} */
 export const DANGEROUS_ARGS = {
   tar: tarScanner,
   bsdtar: tarScanner,
   rsync: (args) => (args.some((a) => /^-[A-Za-z]*e/.test(a) && !a.startsWith('--')) ? 'rsync -e runs a remote shell' : optionScanner(['--rsh', '--rsync-path'])(args)),
-  ssh: sshLike('ssh', true),
-  scp: sshLike('scp', false),
-  sftp: sshLike('sftp', false),
+  ssh: sshLike('ssh', 'FSI', true),
+  scp: sshLike('scp', 'FSD', false),
+  sftp: sshLike('sftp', 'FSDb', false),
   zip: (args) => (args.some((a) => /^-[A-Za-z]*TT/.test(a)) ? 'zip -TT runs a command' : optionScanner(['--unzip-command'])(args)),
   sed: sedScanner,
   gsed: sedScanner,
@@ -343,7 +385,7 @@ export const DANGEROUS_ARGS = {
   fd: fdScanner,
   fdfind: fdScanner,
   make: (args) => (args.some((a) => /^--ev/.test(a) || /^-[A-Za-z]*E/.test(a) || /^(?:SHELL|\.SHELLFLAGS|MAKESHELL|MAKEFLAGS)=/.test(a)) ? 'make --eval or SHELL= runs a command' : null),
-  sqlite3: (args) => (args.some((a) => /\.(?:shell|system|load)\b/.test(a) || /^--?(?:init|cmd)$/.test(a)) ? 'sqlite3 dot-command runs a program' : null),
+  sqlite3: sqliteScanner,
 };
 
 /** @type {ArgScanner} */
