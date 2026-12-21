@@ -10,6 +10,9 @@
 - Under client enforcement, a tool update that carries only its id and status is judged by what was reported for that call before, and a session message over 8 MiB stops the run (exit `15`) instead of being skipped with a warning.
 - On Windows, client enforcement also judges a reported path by the name the system opens, so a write to `AGENTS.md.` or `secret.txt::$DATA` no longer passes the rules and defaults for `AGENTS.md` and `secret.txt`.
 - An ACP launch that fails, for example because containment refuses it, reports its error and exit code. It ended without any output before.
+- Client enforcement allowed some commands that run another program than the rule names. It asks now for a launcher started by a path of its own (`./timeout 5 ls` under `Bash(ls:*)`), an expansion or `xargs` input that can become an option running a command (`find $X`, `tar -cf a.tar *`), and abbreviated or clustered forms of such options (`git fetch --upload-pac=...`, `git rebase -ix ...`). `rg --pre`, `sort --compress-program`, `split --filter` and `fd -x` count as well, so permission sync and migration no longer translate an allow rule with a wildcard after `rg`, `sort`, `split`, `fd` or `fdfind`.
+- Client enforcement resolves a redirection target where a `cd` earlier in the command left the shell. `cd .. && echo x >> notes.txt` was judged as a file in the workspace.
+- Read and Edit deny and ask rules apply to the files given to `cat`, `head`, `tail`, `sed` and the PowerShell file cmdlets under client enforcement, as in Claude Code, and the file `time -o` writes needs an Edit rule. `Bash(cat:*)` allowed reading a file that `Read(...)` denies.
 
 ## 0.1.5
 

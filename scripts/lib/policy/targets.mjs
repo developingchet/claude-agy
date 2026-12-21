@@ -1,0 +1,285 @@
+// The files a command line names: redirections, `tee` and `time -o` outputs,
+// and the operands of the file commands Read and Edit rules also apply to.
+// Relative names are resolved against every directory the shell can be in at
+// that point, since a `cd` earlier in the line may have moved it.
+
+import { parseSedArgs } from './sed.mjs';
+import { resolveRequestPath } from './paths.mjs';
+import { unwrapCommand } from './wrappers.mjs';
+
+/**
+ * @typedef {import('./words.mjs').Word} Word
+ * @typedef {import('./words.mjs').SimpleCommand} SimpleCommand
+ * @typedef {import('./words.mjs').ShellKind} ShellKind
+ * @typedef {import('./paths.mjs').PathContext} PathContext
+ * @typedef {import('./wrappers.mjs').Unwrapped} Unwrapped
+ */
+
+/**
+ * @typedef {object} FileTarget
+ * @property {'Read'|'Edit'} tool
+ * @property {string} text the name as written
+ * @property {string[]} paths every path the name can stand for
+ * @property {boolean} dynamic the name can also stand for a path that is not known
+ * @property {boolean} operand an operand of a file command: deny and ask rules
+ *   apply to it, but the command itself needs no allow rule for the file
+ */
+
+const NULL_DEVICES = new Set(['/dev/null', 'nul', '$null']);
+const MAX_DIRECTORIES = 32;
+
+/** The starting directory; names below it stay as written. */
+const START = '';
+
+/** A directory the shell may be in; null when it cannot be known. @typedef {string|null} Directory */
+
+/**
+ * The path a word names, or null when it depends on an expansion other than
+ * a leading `~/`.
+ * @param {Word} word
+ * @param {PathContext} ctx
+ * @returns {string|null}
+ */
+function literalPath(word, ctx) {
+  if (word.substitution) return null;
+  if (!word.quoted && /^~(?:[\\/][^$*?`[{]*)?$/.test(word.raw)) return ctx.home ? `${ctx.home}${word.raw.slice(1)}` : null;
+  return word.expansion ? null : word.value;
+}
+
+/**
+ * @param {Directory} dir
+ * @param {string} p
+ * @returns {string|null}
+ */
+function joinPath(dir, p) {
+  if (/^(?:[\\/]|[A-Za-z]:)/.test(p) || dir === START) return p;
+  return dir === null ? null : `${dir.replace(/\/$/, '')}/${p}`;
+}
+
+/**
+ * The directories a command can leave the shell in, or null when it does not
+ * change directory.
+ * @param {SimpleCommand} cmd
+ * @param {ShellKind} shell
+ * @param {PathContext} ctx
+ * @param {Set<Directory>} from
+ * @param {Set<Directory>} visited
+ * @returns {{to: Set<Directory>, certain: boolean}|null}
+ */
+function directoryChange(cmd, shell, ctx, from, visited) {
+  if (!cmd.argv.length) return null;
+  const u = unwrapCommand(cmd.argv, { shell });
+  const certain = u.layers.every((l) => l.name === 'builtin' || l.name === 'command');
+  if (/^(?:popd|pop-location)$/.test(u.program)) return { to: new Set(visited), certain };
+  if (!/^(?:cd|chdir|pushd|set-location|push-location)$/.test(u.program)) return null;
+  const words = cmd.words.slice(u.programIndex + 1)
+    .filter((w) => !/^(?:-[LPe@]+|--|-(?:literal)?path|-passthru|\/d)$/i.test(w.value));
+  if (words.length === 0 && u.program.startsWith('push')) return { to: new Set(visited), certain };
+  /** @type {string|null} */
+  let target = null;
+  if (words.length === 0) target = ctx.home ?? null;
+  else if (words.length === 1 && !/^[-+]/.test(words[0].value)) target = literalPath(words[0], ctx);
+  /** @type {Set<Directory>} */
+  const to = new Set();
+  if (from.size > MAX_DIRECTORIES) return { to: new Set([null]), certain };
+  for (const dir of from) {
+    const p = target === null ? null : joinPath(dir, target);
+    const resolved = p === null ? null : resolveRequestPath(p, ctx);
+    to.add(!resolved || resolved.error || resolved.network ? null : resolved.path);
+  }
+  return { to, certain };
+}
+
+/**
+ * The directories each command of a line can run in. A `cd` followed by `&&`
+ * moves the commands of that chain; everywhere else it may have failed, been
+ * skipped or happened in a subshell, so the earlier directories stay possible.
+ * @param {import('./words.mjs').ParsedLine} parsed
+ * @param {ShellKind} shell
+ * @param {PathContext} ctx
+ * @returns {Map<SimpleCommand, Directory[]>}
+ */
+function commandDirectories(parsed, shell, ctx) {
+  /** @type {Map<SimpleCommand, Directory[]>} */
+  const out = new Map();
+  /** @type {Set<Directory>} */
+  const visited = new Set([START]);
+  /** @type {Set<Directory>} */
+  let current = new Set([START]);
+  /** @type {Set<Directory>} */
+  const earlier = new Set();
+  let depth = parsed.commands[0]?.depth ?? 0;
+  let op = '';
+  for (const cmd of parsed.commands) {
+    const regrouped = cmd.depth !== depth;
+    if (regrouped) current = new Set(visited);
+    out.set(cmd, [...current]);
+    const change = directoryChange(cmd, shell, ctx, current, visited);
+    if (change) {
+      const runs = change.certain && !regrouped && ['', ';', '\n', '&&'].includes(op);
+      for (const dir of current) earlier.add(dir);
+      current = runs ? change.to : new Set([...current, ...change.to]);
+      for (const dir of change.to) visited.add(dir);
+    }
+    if (cmd.op !== '&&') {
+      for (const dir of earlier) current.add(dir);
+      earlier.clear();
+    }
+    depth = cmd.depth;
+    op = cmd.op;
+  }
+  return out;
+}
+
+/** Options of head and tail that take a value. */
+const COUNT_OPTIONS = new Set(['-n', '-c', '-s', '--lines', '--bytes', '--pid', '--sleep-interval', '--max-unchanged-stats']);
+
+/**
+ * @param {Word[]} words arguments of a POSIX file command
+ * @param {Set<string>} valueOptions
+ * @returns {Word[]}
+ */
+function plainOperands(words, valueOptions) {
+  /** @type {Word[]} */
+  const out = [];
+  let options = true;
+  for (let k = 0; k < words.length; k += 1) {
+    const { value } = words[k];
+    if (options && value === '--') options = false;
+    else if (options && value.startsWith('-')) k += valueOptions.has(value) ? 1 : 0;
+    else out.push(words[k]);
+  }
+  return out;
+}
+
+/** File cmdlets: what they do, and whether every positional argument is a file. @type {Record<string, {tool: 'Read'|'Edit', all: boolean}>} */
+const FILE_CMDLETS = {
+  'get-content': { tool: 'Read', all: true },
+  'set-content': { tool: 'Edit', all: false },
+  'add-content': { tool: 'Edit', all: false },
+  'clear-content': { tool: 'Edit', all: true },
+  'out-file': { tool: 'Edit', all: false },
+  'tee-object': { tool: 'Edit', all: false },
+};
+const PATH_PARAMETER_RE = /^(?:p(?:a(?:th?)?|spath)?|l(?:p|i(?:t[a-z]*)?)|f(?:i(?:l[a-z]*)?|p))$/i;
+const SWITCH_RE = /^(?:raw|wait|force|append|passthru|noclobber|nonewline|asbytestream|confirm|whatif)$/i;
+
+/**
+ * @param {Word[]} words arguments of a file cmdlet
+ * @param {boolean} all every positional argument names a file, not only the first
+ * @returns {Word[]}
+ */
+function cmdletOperands(words, all) {
+  /** @type {Word[]} */
+  const named = [];
+  /** @type {Word[]} */
+  const positional = [];
+  for (let k = 0; k < words.length; k += 1) {
+    const m = words[k].quoted ? null : /^-([A-Za-z]+)(?::([^]*))?$/.exec(words[k].value);
+    if (!m) positional.push(words[k]);
+    else if (SWITCH_RE.test(m[1])) continue;
+    else {
+      const value = m[2] ? { ...words[k], value: m[2], raw: m[2] } : words[k += 1];
+      if (value && PATH_PARAMETER_RE.test(m[1])) named.push(value);
+    }
+  }
+  return [...named, ...(all ? positional : positional.slice(0, 1))].flatMap((w) => (
+    w.quoted ? [w] : w.value.split(',').filter(Boolean).map((v) => ({ ...w, value: v, raw: v }))
+  ));
+}
+
+/**
+ * Operands of `cat`, `head`, `tail` and `sed`, and of the file cmdlets.
+ * @param {Word[]} words
+ * @param {string} program
+ * @param {ShellKind} shell
+ * @returns {Array<{tool: 'Read'|'Edit', word: Word}>|null} null for another program
+ */
+function fileOperands(words, program, shell) {
+  const cmdlet = shell === 'powershell' ? FILE_CMDLETS[program] : undefined;
+  if (cmdlet) return cmdletOperands(words, cmdlet.all).map((word) => ({ tool: cmdlet.tool, word }));
+  if (program === 'cat' || program === 'head' || program === 'tail') {
+    return plainOperands(words, program === 'cat' ? new Set() : COUNT_OPTIONS).map((word) => ({ tool: 'Read', word }));
+  }
+  if (program !== 'sed' && program !== 'gsed') return null;
+  const sed = parseSedArgs(words.map((w) => w.value));
+  const read = [...sed.scriptFiles, ...sed.files].filter((k) => words[k]);
+  return [
+    ...read.map((k) => ({ tool: /** @type {const} */ ('Read'), word: words[k] })),
+    ...(sed.inPlace ? sed.files.map((k) => ({ tool: /** @type {const} */ ('Edit'), word: words[k] })) : []),
+  ];
+}
+
+/**
+ * Files `time -o` writes.
+ * @param {SimpleCommand} cmd
+ * @param {Unwrapped} u
+ * @returns {Word[]}
+ */
+function timeOutputs(cmd, u) {
+  /** @type {Word[]} */
+  const out = [];
+  for (const layer of u.layers) {
+    if (layer.name !== 'time') continue;
+    for (let k = layer.start + 1; k < layer.inner; k += 1) {
+      const w = cmd.words[k];
+      const m = /^(?:--output=|-[apqv]*o)([^]*)$/.exec(w.value);
+      if (m?.[1]) out.push({ ...w, value: m[1], raw: `./${m[1]}` });
+      else if ((m || w.value === '--output') && k + 1 < layer.inner) out.push(cmd.words[k += 1]);
+      else if (/^(?:--format|-[apqv]*f)$/.test(w.value)) k += 1;
+    }
+  }
+  return out;
+}
+
+/**
+ * @param {import('./words.mjs').ParsedLine} parsed
+ * @param {ShellKind} shell
+ * @param {PathContext} ctx
+ * @returns {FileTarget[]}
+ */
+export function fileTargets(parsed, shell, ctx) {
+  /** @type {FileTarget[]} */
+  const out = [];
+  const directories = commandDirectories(parsed, shell, ctx);
+  for (const cmd of parsed.commands) {
+    const dirs = directories.get(cmd) ?? [START];
+    /**
+     * @param {'Read'|'Edit'} tool
+     * @param {Word} word
+     * @param {boolean} operand
+     */
+    const add = (tool, word, operand) => {
+      const p = literalPath(word, ctx);
+      const paths = p === null ? [] : dirs.map((dir) => joinPath(dir, p));
+      out.push({
+        tool,
+        text: word.value,
+        paths: [...new Set(paths.filter((v) => v !== null))],
+        // A rule may not allow `> ~/x`: the shell reads its own HOME.
+        dynamic: p === null || paths.includes(null) || (!operand && word.expansion),
+        operand,
+      });
+    };
+    for (const r of cmd.redirections) {
+      if (r.kind !== 'file' || !r.target || NULL_DEVICES.has(r.target.value.toLowerCase())) continue;
+      add(r.output ? 'Edit' : 'Read', r.target, false);
+    }
+    if (!cmd.argv.length) continue;
+    const u = unwrapCommand(cmd.argv, { shell });
+    const words = cmd.words.slice(u.programIndex + 1);
+    // xargs appends names that are not in the line.
+    const appended = u.layers.some((l) => l.name === 'xargs');
+    for (const w of timeOutputs(cmd, u)) add('Edit', w, false);
+    if (u.program === 'tee') {
+      for (const w of words) if (!w.value.startsWith('-')) add('Edit', w, false);
+      if (appended) out.push({ tool: 'Edit', text: 'named by xargs', paths: [], dynamic: true, operand: false });
+      continue;
+    }
+    const operands = fileOperands(words, u.program, shell);
+    if (!operands) continue;
+    for (const { tool, word } of operands) add(tool, word, true);
+    if (appended) out.push({ tool: 'Read', text: 'named by xargs', paths: [], dynamic: true, operand: true });
+  }
+  return out;
+}

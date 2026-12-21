@@ -6,6 +6,7 @@
 // runs, so a rule may only reach them with literal text.
 
 import { walkOptions } from './options.mjs';
+import { parseSedArgs, sedScriptRuns } from './sed.mjs';
 
 /**
  * @typedef {import('./options.mjs').OptionSpec & {
@@ -38,17 +39,57 @@ import { walkOptions } from './options.mjs';
  */
 
 /**
- * Scanner that reports any of the named options (`-x`, `-xVALUE`, `--opt`, `--opt=v`).
+ * First of the wanted short options in an argument, alone or in a cluster
+ * (`-qx`). A letter that takes a value ends the cluster.
+ * @param {string} arg
+ * @param {string} wanted
+ * @param {string} [valueLetters]
+ * @returns {string|null}
+ */
+function shortOption(arg, wanted, valueLetters = '') {
+  if (!/^-[A-Za-z0-9]/.test(arg)) return null;
+  for (const c of arg.slice(1)) {
+    if (wanted.includes(c)) return c;
+    if (!/[A-Za-z0-9]/.test(c) || valueLetters.includes(c)) return null;
+  }
+  return null;
+}
+
+/**
+ * The long option an argument names in full, with a value or abbreviated.
+ * @param {string} arg
  * @param {string[]} names
+ * @param {string[]} [distinct] options of their own that abbreviate a name
+ * @returns {string|null}
+ */
+function longOption(arg, names, distinct = []) {
+  const given = arg.split('=')[0];
+  if (given.length < 3 || distinct.includes(given)) return null;
+  return names.find((n) => n.startsWith(given)) ?? null;
+}
+
+/**
+ * @typedef {object} ScannerOptions
+ * @property {string} [valueLetters] short options that take a value, which ends a cluster
+ * @property {boolean} [exact] the program accepts neither clusters nor abbreviated long options
+ * @property {string[]} [distinct] options of their own that abbreviate a named one
+ */
+
+/**
+ * Scanner that reports any of the named options (`-x`, `-xVALUE`, `-qx`,
+ * `--opt`, `--opt=v`, `--op`).
+ * @param {string[]} names
+ * @param {ScannerOptions} [opts]
  * @returns {ArgScanner}
  */
-function optionScanner(names) {
+function optionScanner(names, { valueLetters = '', exact = false, distinct = [] } = {}) {
+  const letters = names.filter((n) => n.length === 2).map((n) => n[1]).join('');
+  const long = names.filter((n) => n.length > 2);
   return (args) => {
     for (const a of args) {
-      for (const n of names) {
-        const shortAttached = /^-[A-Za-z]$/.test(n) && a.startsWith(n) && !a.startsWith('--');
-        if (a === n || a.startsWith(`${n}=`) || shortAttached) return `${n} runs a command`;
-      }
+      const letter = exact ? shortOption(a.slice(0, 2), letters) : shortOption(a, letters, valueLetters);
+      const name = exact ? long.find((n) => a === n || a.startsWith(`${n}=`)) : longOption(a, long, distinct);
+      if (letter || name) return `${name ?? `-${letter}`} runs a command`;
     }
     return null;
   };
@@ -81,16 +122,16 @@ function gitConfigScanner(args) {
 
 /** @type {Record<string, ArgScanner>} */
 const GIT_DANGER = {
-  rebase: optionScanner(['-x', '--exec']),
-  difftool: optionScanner(['-x', '--extcmd']),
-  grep: optionScanner(['-O', '--open-files-in-pager']),
-  clone: optionScanner(['-u', '--upload-pack', '-c', '--config', '--template']),
+  rebase: optionScanner(['-x', '--exec'], { valueLetters: 'CSXs' }),
+  difftool: optionScanner(['-x', '--extcmd'], { valueLetters: 'BCDGMOSUXlt' }),
+  grep: optionScanner(['-O', '--open-files-in-pager'], { valueLetters: 'ABCefm' }),
+  clone: optionScanner(['-u', '--upload-pack', '-c', '--config', '--template'], { valueLetters: 'bjo' }),
   fetch: optionScanner(['--upload-pack']),
   pull: optionScanner(['--upload-pack']),
   'ls-remote': optionScanner(['--upload-pack']),
   push: optionScanner(['--receive-pack', '--exec']),
   archive: optionScanner(['--exec', '--remote']),
-  'send-email': optionScanner(['--smtp-server', '--sendmail-cmd', '--to-cmd', '--cc-cmd', '--header-cmd']),
+  'send-email': optionScanner(['--smtp-server', '--sendmail-cmd', '--to-cmd', '--cc-cmd', '--header-cmd'], { distinct: ['--to', '--cc'] }),
   submodule: (args) => (args.includes('foreach') ? 'git submodule foreach runs a shell command' : null),
   bisect: (args) => (args.includes('run') ? 'git bisect run runs a command' : null),
   'filter-branch': (args) => (args.some((a) => /^--(?:setup|[\w-]+-filter)$/.test(a) && a !== '--subdirectory-filter') ? 'git filter-branch runs shell filters' : null),
@@ -134,7 +175,7 @@ const GO_BUILD = {
 };
 const INFO = ['-v', '-V', '--version', '-h', '--help'];
 const PY_PROJECT = { flags: ['-q', '--quiet', '-v', '--verbose', '-n', '--no-interaction', '--no-ansi'], arg: ['-C', '--directory', '-P', '--project'], info: INFO };
-const cargoConfig = optionScanner(['--config']);
+const cargoConfig = optionScanner(['--config'], { exact: true });
 
 /** @type {Record<string, DispatchSpec>} */
 export const DISPATCH = {
@@ -203,7 +244,7 @@ export const DISPATCH = {
   },
   go: {
     global: { info: ['-h', '--help'] },
-    dangerAll: optionScanner(['-exec', '-toolexec', '--exec', '--toolexec']),
+    dangerAll: optionScanner(['-exec', '-toolexec', '--exec', '--toolexec'], { exact: true }),
     targetSubs: { run: GO_BUILD },
   },
   poetry: { global: PY_PROJECT, executors: { run: RUNNER } },
@@ -237,9 +278,10 @@ function sshLike(name, remoteCommand) {
   return (args) => {
     for (let k = 0; k < args.length; k += 1) {
       const a = args[k];
-      const value = a === '-o' ? args[k + 1] ?? '' : a.startsWith('-o') ? a.slice(2) : '';
+      const letter = shortOption(a, 'oFS', 'BDEILOPQRWXbceijlmpsw');
+      if (letter === 'F' || letter === 'S') return `${name} -${letter} can name a program to run`;
+      const value = letter ? a.slice(a.indexOf('o') + 1) || (args[k + 1] ?? '') : '';
       if (/command|permitlocalcommand/i.test(value)) return `${name} -o ${value} runs a command`;
-      if (a === '-F' || a.startsWith('-F') || a === '-S' || a.startsWith('-S')) return `${name} ${a.slice(0, 2)} can name a program to run`;
     }
     if (!remoteCommand) return null;
     const walk = walkOptions([name, ...args], 1, SSH_SPEC);
@@ -250,10 +292,11 @@ function sshLike(name, remoteCommand) {
 
 /** @type {ArgScanner} */
 function tarScanner(args) {
-  const long = new Set(['--to-command', '--checkpoint-action', '--use-compress-program', '--rsh-command', '--info-script', '--new-volume-script', '--rmt-command']);
+  const long = ['--to-command', '--checkpoint-action', '--use-compress-program', '--rsh-command', '--info-script', '--new-volume-script', '--rmt-command'];
   for (const [k, a] of args.entries()) {
     if (a.startsWith('--')) {
-      if (long.has(a.split('=')[0])) return `tar ${a.split('=')[0]} runs a command`;
+      const name = longOption(a, long, ['--checkpoint']);
+      if (name) return `tar ${name} runs a command`;
     } else if ((a.startsWith('-') || k === 0) && /^-?[A-Za-z]+/.test(a) && /[IF]/.test(a)) {
       return 'tar -I/-F runs a command';
     }
@@ -265,32 +308,15 @@ const SED_EXEC_RE = /(?:^|[;{}\n\s\d$/!])e(?:\s|;|}|$)|s(.)(?:\\.|(?!\1).)*\1(?:
 
 /** @type {ArgScanner} */
 function sedScanner(args) {
-  /** @type {string[]} */
-  const scripts = [];
-  let explicit = false;
-  let operand = false;
-  for (let k = 0; k < args.length; k += 1) {
-    const a = args[k];
-    if (a === '-f' || a.startsWith('--file') || /^-[A-Za-z]*f/.test(a)) return 'sed -f runs a script file';
-    if (a === '-e' || a === '--expression') {
-      scripts.push(args[k + 1] ?? '');
-      explicit = true;
-      k += 1;
-    } else if (a.startsWith('--expression=')) {
-      scripts.push(a.slice(13));
-      explicit = true;
-    } else if (/^-[A-Za-z]+$/.test(a) && a.includes('e')) {
-      const at = a.indexOf('e');
-      scripts.push(at + 1 < a.length ? a.slice(at + 1) : args[k + 1] ?? '');
-      if (at + 1 >= a.length) k += 1;
-      explicit = true;
-    } else if (!a.startsWith('-') && !explicit && !operand) {
-      scripts.push(a);
-      operand = true;
-    }
-  }
-  return scripts.some((s) => SED_EXEC_RE.test(s)) ? 'sed script runs a command' : null;
+  const { scripts, scriptFiles } = parseSedArgs(args);
+  if (scriptFiles.length) return 'sed -f runs a script file';
+  return scripts.some((s) => SED_EXEC_RE.test(s)) || sedScriptRuns(scripts.join('\n')) ? 'sed script runs a command' : null;
 }
+
+const fdScanner = optionScanner(['-x', '--exec', '-X', '--exec-batch'], { valueLetters: 'CESTcdejot' });
+// gdb takes long options with one dash and has no clusters, so a letter other
+// than the first never counts.
+const gdbScanner = optionScanner(['-ex', '--ex', '-x', '--command', '-eval-command', '--eval-command', '-iex', '--init-eval-command', '-ix', '--init-command', '-batch', '--batch'], { valueLetters: 'abcdeginpstw' });
 
 /** Plain programs with options that run a command. @type {Record<string, ArgScanner>} */
 export const DANGEROUS_ARGS = {
@@ -300,7 +326,7 @@ export const DANGEROUS_ARGS = {
   ssh: sshLike('ssh', true),
   scp: sshLike('scp', false),
   sftp: sshLike('sftp', false),
-  zip: optionScanner(['-TT', '--unzip-command']),
+  zip: (args) => (args.some((a) => /^-[A-Za-z]*TT/.test(a)) ? 'zip -TT runs a command' : optionScanner(['--unzip-command'])(args)),
   sed: sedScanner,
   gsed: sedScanner,
   vim: vimScanner,
@@ -310,15 +336,20 @@ export const DANGEROUS_ARGS = {
   vimdiff: vimScanner,
   ex: vimScanner,
   gvim: vimScanner,
-  gdb: optionScanner(['-ex', '--ex', '-x', '--command', '-eval-command', '--eval-command', '-iex', '--init-eval-command', '-ix', '--init-command', '-batch', '--batch']),
-  make: (args) => (args.some((a) => a.startsWith('--eval') || /^-[A-Za-z]*E/.test(a) || /^(?:SHELL|\.SHELLFLAGS|MAKESHELL|MAKEFLAGS)=/.test(a)) ? 'make --eval or SHELL= runs a command' : null),
-  sqlite3: (args) => (args.some((a) => /\.(?:shell|system|load)\b/.test(a) || a === '-init' || a === '-cmd') ? 'sqlite3 dot-command runs a program' : null),
+  gdb: gdbScanner,
+  rg: optionScanner(['--pre', '--hostname-bin'], { exact: true }),
+  sort: optionScanner(['--compress-program']),
+  split: optionScanner(['--filter']),
+  fd: fdScanner,
+  fdfind: fdScanner,
+  make: (args) => (args.some((a) => /^--ev/.test(a) || /^-[A-Za-z]*E/.test(a) || /^(?:SHELL|\.SHELLFLAGS|MAKESHELL|MAKEFLAGS)=/.test(a)) ? 'make --eval or SHELL= runs a command' : null),
+  sqlite3: (args) => (args.some((a) => /\.(?:shell|system|load)\b/.test(a) || /^--?(?:init|cmd)$/.test(a)) ? 'sqlite3 dot-command runs a program' : null),
 };
 
 /** @type {ArgScanner} */
 function vimScanner(args) {
-  const risky = new Set(['-c', '--cmd', '-S', '-s', '-u', '-U', '-x', '--remote-send', '--remote-expr']);
-  return args.some((a) => a.startsWith('+') || risky.has(a) || /^-[cS]./.test(a)) ? 'vim command option runs editor commands' : null;
+  const risky = new Set(['--cmd', '--remote-send', '--remote-expr']);
+  return args.some((a) => a.startsWith('+') || risky.has(a) || shortOption(a, 'cSsuUx', 'TWiotw')) ? 'vim command option runs editor commands' : null;
 }
 
 /**

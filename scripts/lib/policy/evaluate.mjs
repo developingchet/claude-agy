@@ -10,6 +10,7 @@ import { parseCommandLine } from './parse.mjs';
 import { SAFE_ENV_VARS, canonicalProgram, sameToken } from './programs.mjs';
 import { globMatchesPath, platformOf, resolveRequestPath, resolveRulePath } from './paths.mjs';
 import { parseClaudeRule, ruleFoundInText, ruleMatchesArgv, wildcardMatch } from './rules.mjs';
+import { fileTargets } from './targets.mjs';
 import { unwrapCommand } from './wrappers.mjs';
 
 /**
@@ -21,7 +22,6 @@ import { unwrapCommand } from './wrappers.mjs';
  */
 
 const MAX_CODE_DEPTH = 3;
-const NULL_DEVICES = new Set(['/dev/null', 'nul', '$null']);
 const LISTS = /** @type {const} */ (['deny', 'ask']);
 
 /**
@@ -107,29 +107,45 @@ function looseMatch(line, shell, rules, depth) {
 }
 
 /**
- * Redirection and tee targets of every command, as path requests.
- * @param {import('./words.mjs').ParsedLine} parsed
- * @param {import('./words.mjs').ShellKind} shell
- * @returns {Array<{tool: 'Read'|'Edit', path: string, dynamic: boolean}>}
+ * The first argument whose expansion can become an option, or null. A glob
+ * or brace list below a literal directory only names files there, once an
+ * earlier argument has taken the place of a script or subcommand.
+ * @param {import('./words.mjs').Word[]} words
+ * @returns {string|null}
  */
-function fileTargets(parsed, shell) {
-  /** @type {Array<{tool: 'Read'|'Edit', path: string, dynamic: boolean}>} */
-  const out = [];
-  for (const cmd of parsed.commands) {
-    for (const r of cmd.redirections) {
-      if (r.kind !== 'file' || !r.target) continue;
-      if (NULL_DEVICES.has(r.target.value.toLowerCase())) continue;
-      out.push({ tool: r.output ? 'Edit' : 'Read', path: r.target.value, dynamic: r.target.expansion || r.target.substitution });
+function undecidedArgument(words) {
+  let operandSeen = false;
+  for (const w of words) {
+    if (w.expansion) {
+      const inHome = !w.quoted && /^~\/[^$*?[{]*$/.test(w.raw);
+      const inDirectory = !w.quoted && /^(?!-)[^$*?[{]*\/[^$]*$/.test(w.raw);
+      if (!inHome && !(operandSeen && inDirectory)) return w.raw;
     }
-    const u = cmd.argv.length ? unwrapCommand(cmd.argv, { shell }) : null;
-    if (u && u.program === 'tee') {
-      for (const [k, a] of cmd.argv.entries()) {
-        if (k <= u.programIndex || a.startsWith('-')) continue;
-        out.push({ tool: 'Edit', path: a, dynamic: cmd.words[k]?.expansion || cmd.words[k]?.substitution || false });
-      }
-    }
+    operandSeen ||= !w.value.startsWith('-');
   }
-  return out;
+  return null;
+}
+
+/**
+ * Why a command's arguments leave open what runs, or null. `start` is where
+ * the part a rule matches begins, after the launchers stripped from it.
+ * @param {import('./words.mjs').SimpleCommand} cmd
+ * @param {number} start
+ * @param {import('./wrappers.mjs').Unwrapped} full
+ * @param {import('./words.mjs').ShellKind} shell
+ * @param {boolean} exact the rule names the whole command
+ * @returns {string|null}
+ */
+function openEnded(cmd, start, full, shell, exact) {
+  const inLauncher = cmd.words.slice(0, start).find((w) => w.expansion);
+  if (inLauncher) return `${inLauncher.raw} before the program depends on an expansion`;
+  const undecided = full.guarded ? undecidedArgument(cmd.words.slice(full.programIndex + 1)) : null;
+  if (undecided) return `${undecided} can become an option that makes ${full.program} run a command`;
+  const xargs = full.layers.find((l) => l.name === 'xargs');
+  if (!xargs || (exact && start <= xargs.start)) return null;
+  // The arguments xargs adds are as open as the ones a wildcard stands for.
+  return unwrapCommand(cmd.argv.slice(xargs.inner), { shell, partial: true }).complete
+    ? null : `xargs adds arguments to ${full.program} that can make it run a command`;
 }
 
 /**
@@ -149,6 +165,7 @@ function allowingRule(cmd, rules, shell) {
   if (full.opaque || full.inlineCode || !full.complete) return { rule: null, reason: full.reasons.join('; ') || `${program} is not modelled` };
   const envVar = full.envAssignments.map((a) => a.split('=')[0]).find((n) => !SAFE_ENV_VARS.has(n));
   if (envVar) return { rule: null, reason: `${program} sets ${envVar}` };
+  let open = '';
   const starts = [0];
   for (const layer of full.layers) {
     if (!layer.strip) break;
@@ -161,12 +178,13 @@ function allowingRule(cmd, rules, shell) {
       if (!ruleMatchesArgv(rule, argv, shell)) continue;
       const u = start === 0 ? full : unwrapCommand(argv, { shell });
       if (u.opaque || u.inlineCode || !u.complete || rule.literalTokens.length <= u.controlEnd) continue;
-      if (rule.literalTokens.slice(0, u.controlEnd + 1).every((t, k) => sameToken(t, argv[k], shell, k === 0))) {
-        return { rule, reason: '' };
-      }
+      if (!rule.literalTokens.slice(0, u.controlEnd + 1).every((t, k) => sameToken(t, argv[k], shell, k === 0))) continue;
+      const reason = openEnded(cmd, start, full, shell, rule.wildcardCount === 0);
+      if (!reason) return { rule, reason: '' };
+      open = reason;
     }
   }
-  return { rule: null, reason: `no allow rule names ${canonicalProgram(program, shell)} and what it runs` };
+  return { rule: null, reason: open || `no allow rule names ${canonicalProgram(program, shell)} and what it runs` };
 }
 
 /**
@@ -178,16 +196,23 @@ function allowingRule(cmd, rules, shell) {
  */
 function evaluateCommand(line, shell, set, ctx) {
   const parsed = parseCommandLine(line, shell);
-  const targets = fileTargets(parsed, shell);
+  const targets = fileTargets(parsed, shell, ctx);
   for (const list of LISTS) {
     const hit = looseMatch(line, shell, set[list], 0);
     if (hit) return decide(list, [hit.source], [`${list} rule ${hit.source} matches`]);
     for (const t of targets) {
-      const r = pathDecision(t.tool, t.path, set, ctx);
-      // pathDecision also answers ask when no rule covers the path; only a
-      // matching deny or ask rule decides here.
-      if (r.decision === list && r.matched.length) return decide(list, r.matched, [`${t.tool === 'Edit' ? 'write' : 'read'} target ${t.path}: ${r.reasons.join('; ')}`]);
+      for (const p of t.paths) {
+        const r = pathDecision(t.tool, p, set, ctx);
+        // pathDecision also answers ask when no rule covers the path; only a
+        // matching deny or ask rule decides here.
+        if (r.decision === list && r.matched.length) return decide(list, r.matched, [`${t.tool === 'Edit' ? 'write' : 'read'} target ${t.text}: ${r.reasons.join('; ')}`]);
+      }
     }
+  }
+  for (const t of targets) {
+    if (!t.operand || !t.dynamic) continue;
+    const rule = LISTS.flatMap((list) => set[list]).find((r) => r.kind === 'path' && restricts(r, t.tool));
+    if (rule) return decide('ask', [rule.source], [`${t.text} may name a file ${rule.list} rule ${rule.source} covers`]);
   }
   /** @param {string} reason */
   const ask = (reason) => decide('ask', [], [reason]);
@@ -203,10 +228,13 @@ function evaluateCommand(line, shell, set, ctx) {
     if (!matched.includes(rule.source)) matched.push(rule.source);
   }
   for (const t of targets) {
-    if (t.dynamic) return ask(`file target ${t.path} depends on an expansion`);
-    const r = pathDecision(t.tool, t.path, set, ctx);
-    const insideCwd = t.tool === 'Read' && isInsideCwd(t.path, ctx);
-    if (r.decision !== 'allow' && !insideCwd) return ask(`${t.tool === 'Edit' ? 'write' : 'read'} target ${t.path} is not allowed`);
+    if (t.operand) continue;
+    if (t.dynamic) return ask(`file target ${t.text} depends on an expansion or an unknown directory`);
+    for (const p of t.paths) {
+      const r = pathDecision(t.tool, p, set, ctx);
+      const insideCwd = t.tool === 'Read' && isInsideCwd(p, ctx);
+      if (r.decision !== 'allow' && !insideCwd) return ask(`${t.tool === 'Edit' ? 'write' : 'read'} target ${t.text} is not allowed`);
+    }
   }
   return decide('allow', matched, []);
 }
@@ -241,6 +269,17 @@ function pathRuleMatches(rule, requestPath, ctx) {
 }
 
 /**
+ * Whether a deny or ask path rule applies to a tool. A Read deny rule also
+ * keeps the file from being written.
+ * @param {import('./rules.mjs').ParsedRule} rule
+ * @param {'Read'|'Edit'} tool
+ * @returns {boolean}
+ */
+function restricts(rule, tool) {
+  return rule.fileTool === tool || (rule.list === 'deny' && tool === 'Edit' && rule.fileTool === 'Read');
+}
+
+/**
  * @param {'Read'|'Edit'} tool
  * @param {string} path
  * @param {RuleSet} set
@@ -251,7 +290,7 @@ function pathDecision(tool, path, set, ctx) {
   const req = resolveRequestPath(path, ctx);
   for (const list of LISTS) {
     const hit = set[list].find((r) => r.kind === 'path'
-      && (r.fileTool === tool || (list === 'deny' && tool === 'Edit' && r.fileTool === 'Read'))
+      && restricts(r, tool)
       && (req.error ? r.bare : pathRuleMatches(r, req.path, ctx)));
     if (hit) return decide(list, [hit.source], [`${list} rule ${hit.source} matches ${req.path || path}`]);
   }

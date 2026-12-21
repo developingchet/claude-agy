@@ -1,0 +1,183 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { compileForAgy, evaluate } from '../scripts/lib/policy/index.mjs';
+import { parseSedArgs, sedScriptRuns } from '../scripts/lib/policy/sed.mjs';
+
+const POSIX = { cwd: '/home/u/proj', home: '/home/u', settingsDir: '/home/u/proj', platform: /** @type {const} */ ('posix') };
+const WIN = { cwd: 'C:\\Users\\u\\proj', home: 'C:\\Users\\u', settingsDir: 'C:\\Users\\u\\proj', platform: /** @type {const} */ ('win32'), shell: /** @type {const} */ ('powershell') };
+
+/**
+ * @param {string} line
+ * @param {import('../scripts/lib/policy/evaluate.mjs').RuleInput} rules
+ * @param {import('../scripts/lib/policy/evaluate.mjs').EvalContext} [ctx]
+ */
+const decision = (line, rules, ctx = POSIX) => evaluate(line, rules, ctx).decision;
+
+/**
+ * @param {Array<[string, string[]]>} cases allow rule and the lines it must not or must cover
+ * @param {'allow'|'ask'} expected
+ */
+function check(cases, expected) {
+  for (const [rule, lines] of cases) {
+    for (const line of lines) {
+      const r = evaluate(line, { allow: rule.split(' + ') }, POSIX);
+      assert.equal(r.decision, expected, `${rule}: ${line}: ${r.reasons}`);
+    }
+  }
+}
+
+test('a launcher started by a path of its own is the program that runs', () => {
+  check([['Bash(ls:*)', ['./timeout 5 ls', '/tmp/x/nice ls', 'build/nohup ls', './xargs ls', './command ls', 'nice ./timeout 5 ls']]], 'ask');
+  check([['Bash(ls:*)', ['timeout 5 ls', '/usr/bin/time ls', '/bin/nice -n 5 ls', 'command ls']], ['Bash(./timeout 5 ls:*)', ['./timeout 5 ls -l']]], 'allow');
+  for (const line of ['.\\timeout.exe 5 ls', 'C:\\x\\nice ls']) assert.equal(decision(line, { allow: ['PowerShell(ls:*)'] }, WIN), 'ask', line);
+  assert.equal(decision('./timeout 5 rm -rf x', { deny: ['Bash(rm *)'] }), 'deny', 'a deny rule still sees what it runs');
+});
+
+test('an expansion that can become an option of a guarded program is asked about', () => {
+  check([
+    ['Bash(find:*)', ["find . {-exec,touch,x,';'}", 'find . -delete$E', 'find $DIR -name x', 'find *']],
+    ['Bash(git fetch:*)', ["git fetch --upload-pack$E='touch x' .", 'git fetch {--upload-pack=touch,.}', 'git fetch "$X"']],
+    ['Bash(tar:*)', ['tar -cf a.tar *', 'tar -cf a.tar $FILES', 'tar -cf a.tar -*/x']],
+    ['Bash(sed:*)', ['sed "s/a/$X/" f', 'sed s/*/x f']],
+    ['Bash(ls:*)', ['timeout {5,./other} ls', 'nice -n $N ls']],
+  ], 'ask');
+  check([
+    ['Bash(find:*)', ["find . -name '*.js'", 'find ~/src -type f']],
+    ['Bash(tar:*)', ['tar -cf a.tar src/*.js', 'tar -cf a.tar src/{a,b}', 'tar -xf ~/a.tar']],
+    ['Bash(sed:*)', ["sed -n 's/a/b/p' src/*.js", 'sed -i -e s/a/b/ src/*.js']],
+    ['Bash(git fetch:*)', ['git fetch origin main']],
+    ['Bash(git add:*)', ['git add *.js', 'git add $FILES']],
+    ['Bash(npm test:*)', ['npm test -- $ARGS']],
+  ], 'allow');
+});
+
+test('options that run a command are found in every spelling', () => {
+  check([
+    ['Bash(git fetch:*)', ["git fetch --upload-pac='touch x' ."]],
+    ['Bash(git rebase:*)', ["git rebase -ix 'touch x' HEAD~1", "git rebase --exe 'touch x' main"]],
+    ['Bash(git clone:*)', ["git clone -qu 'touch x' a b", "git clone --conf core.sshCommand=x a"]],
+    ['Bash(git grep:*)', ['git grep -nO./x a']],
+    ['Bash(git send-email:*)', ["git send-email --to-c='touch x' a"]],
+    ['Bash(tar:*)', ["tar -xf a --to-comm='touch x'", "tar -cf a --checkpoint-act='exec=touch x' b"]],
+    ['Bash(sed:*)', ["sed --expr='1e touch x' a", "sed -ne'1e touch x' a", "sed '/x/Ie touch x' a", "sed -i '' '1e touch x' a", 'sed --fil=x a']],
+    ['Bash(scp:*)', ["scp -vo ProxyCommand='touch x' a b:", 'scp -qF cfg a b:']],
+    ['Bash(vim:*)', ["vim -Nc '!touch x' a", 'vim -es a']],
+    ['Bash(zip:*)', ["zip -rTT 'touch x' a b"]],
+    ['Bash(make:*)', ["make --ev='x:;touch x'"]],
+    ['Bash(rg:*)', ['rg --pre ./x a', 'rg --hostname-bin=./x a']],
+    ['Bash(sort:*)', ['sort --compress-program=./x a', 'sort --comp ./x a']],
+    ['Bash(split:*)', ["split --filter='touch x' a", "split --filt='touch x' a"]],
+    ['Bash(fd:*)', ['fd . -x touch x', 'fd -HX touch x', 'fd --exec-batch touch']],
+  ], 'ask');
+  check([
+    ['Bash(git rebase:*)', ['git rebase -i main', 'git rebase -Xours main', 'git rebase --onto a b']],
+    ['Bash(git clone:*)', ['git clone -bcustom --depth 1 a', 'git clone --recurse-submodules a']],
+    ['Bash(git grep:*)', ['git grep -n -eTODO', 'git grep -A3 TODO']],
+    ['Bash(git send-email:*)', ['git send-email --to=a@example.com --cc b@example.com x']],
+    ['Bash(tar:*)', ['tar -czvf a.tgz b', 'tar -xf a --to-stdout', 'tar -cf a --checkpoint=10 b']],
+    ['Bash(scp:*)', ['scp -P 22 -r a b:', 'scp -o ConnectTimeout=5 a b:']],
+    ['Bash(vim:*)', ['vim -R a', 'vim -o2 a b']],
+    ['Bash(gdb:*)', ['gdb -nx ./a.out']],
+    ['Bash(cargo test:*)', ['cargo test -- --con']],
+    ['Bash(go test:*)', ['go test ./... -run X']],
+    ['Bash(rg:*)', ['rg --pretty x', "rg -g '*.js' x src"]],
+    ['Bash(sort:*)', ['sort -u -k2 a', 'sort --check a']],
+    ['Bash(split:*)', ['split -l 100 a']],
+    ['Bash(fd:*)', ['fd -tx -e js x', 'fd --extension js']],
+  ], 'allow');
+  assert.equal(compileForAgy('Bash(rg:*)', { ...POSIX, list: 'allow' }).ok, false, 'a wildcard after rg can add --pre');
+  assert.equal(compileForAgy('Bash(rg TODO src)', { ...POSIX, list: 'allow' }).ok, true);
+});
+
+test('arguments xargs adds are unknown to a guarded program', () => {
+  check([
+    ['Bash(echo:*) + Bash(find:*)', ['echo . -delete | xargs find']],
+    ['Bash(echo:*) + Bash(git:*)', ['echo status | xargs git']],
+    ['Bash(xargs find:*)', ['xargs find .']],
+    ['Bash(echo:*) + Bash(sed:*)', ['echo a | xargs sed -n p']],
+  ], 'ask');
+  check([
+    ['Bash(echo:*) + Bash(ls:*)', ['echo a | xargs ls -l']],
+    ['Bash(git ls-files) + Bash(git add:*)', ['git ls-files | xargs git add']],
+    ['Bash(xargs sed -i s/a/b/)', ['xargs sed -i s/a/b/']],
+  ], 'allow');
+});
+
+test('sed arguments are split into scripts and files', () => {
+  assert.deepEqual(parseSedArgs(['-n', 'p', 'a', 'b']), { scripts: ['p'], scriptFiles: [], files: [2, 3], inPlace: false });
+  assert.deepEqual(parseSedArgs(['a', '-e', 'p', '--expr=x', '-i.bak']), { scripts: ['p', 'x'], scriptFiles: [], files: [0], inPlace: true });
+  assert.deepEqual(parseSedArgs(['-Ef', 'x.sed', '-l', '5', 'a']), { scripts: [], scriptFiles: [1], files: [4], inPlace: false });
+  assert.deepEqual(parseSedArgs(['-i', '', 's/a/b/', 'a']), { scripts: ['s/a/b/'], scriptFiles: [], files: [3], inPlace: true });
+  assert.deepEqual(parseSedArgs(['--', '-p', 'a']), { scripts: ['-p'], scriptFiles: [], files: [2], inPlace: false });
+});
+
+test('a sed script that reaches a program is told from one that does not', () => {
+  for (const script of [
+    'e', '1e id', '$!e id', '/x/Ie id', '/x/,/y/MIe id', '\\%x%e id', '1~2e id', '1,+3e id', 'p;e id', '{e id}', 's/a/b/e', 's|a|b|gew x',
+    '#c\ne id', '#c\\\ne id', 'r f\ne id', 'a x\ne id', 'a x\\\\\ne id', ':a;e id', 'ba;e id', 'y/a/b/;e id', 's/a\\/b/c/;e id', '5q;e id',
+    's/a/b', '/x', 'k', '1,p',
+  ]) assert.equal(sedScriptRuns(script), true, script);
+  for (const script of [
+    '', 'p', '$p', '1,5p', '/start/,/end/p', '/e /d', 's/a/e/', 's/ e /x/g', 's#a#b#2p', '/x/{s/a/b/;p}', '$!N;P;D', ':a;N;$!ba;s/\\n/ /g',
+    'y/abc/xyz/', 'a\\\n e id', 'i e id', '5q', '/x/!d', '1!G;h;$!d', '# e id', 's/a/b/w out', '=',
+  ]) assert.equal(sedScriptRuns(script), false, script);
+});
+
+test('file targets are resolved where a cd earlier in the line left the shell', () => {
+  const rules = {
+    allow: ['Bash(cd:*)', 'Bash(pushd:*)', 'Bash(popd)', 'Bash(echo:*)', 'Bash(true)', 'Edit(./**)'],
+    deny: ['Edit(~/notes.txt)', 'Read(~/notes.txt)'],
+  };
+  for (const line of [
+    'cd /home/u && echo x >> notes.txt', 'cd .. && echo x >> notes.txt', 'cd ~ && echo x > notes.txt', 'cd; echo x > notes.txt',
+    'cd -- "/home/u"; echo x > notes.txt', 'pushd .. && echo x > notes.txt', 'cd src && cd ../.. && echo x > notes.txt',
+    'cd /home/u && echo < notes.txt', '(cd ..; echo x > notes.txt)', 'cd .. && (echo x > notes.txt)', 'builtin cd .. && echo x > ./notes.txt',
+    'cd src; echo x > ../../notes.txt', 'cd nowhere; echo x > ../notes.txt', 'echo x > ~/notes.txt', 'cd "$D"; echo x > ../notes.txt',
+  ]) assert.equal(decision(line, rules), 'deny', line);
+  for (const line of [
+    'cd .. && echo x > other.txt', 'cd "$DIR" && echo x > a.txt', 'cd - && echo x > a.txt', 'true || cd .. && echo x > a.txt',
+    '(cd src) && cd .. && echo x > a.txt', 'cd .. ; cd proj ; echo x > a.txt', 'pushd .. && popd && echo x > a.txt',
+  ]) assert.equal(decision(line, rules), 'ask', line);
+  for (const line of [
+    'cd src && echo x > a.txt', 'cd src; echo x > a.txt', 'cd .. && cd proj && echo x > a.txt', 'cd /tmp && echo x > /home/u/proj/a.txt',
+    'cd "$DIR" && echo x > /dev/null', 'cd .. && echo x',
+  ]) assert.equal(decision(line, rules), 'allow', line);
+  const many = `${Array.from({ length: 60 }, (_, k) => `cd d${k}`).join('; ')}; echo x > a.txt`;
+  assert.equal(decision(many, rules), 'ask', 'too many possible directories to follow');
+  assert.equal(decision('Set-Location ..; Write-Output x > notes.txt', { deny: ['Edit(~/notes.txt)'] }, WIN), 'deny');
+  assert.equal(decision('cd C:\\Users\\u; echo x > notes.txt', { deny: ['Edit(~/notes.txt)'] }, WIN), 'deny');
+});
+
+test('Read and Edit deny and ask rules apply to the operands of file commands', () => {
+  const rules = {
+    allow: ['Bash(cat:*)', 'Bash(head:*)', 'Bash(tail:*)', 'Bash(sed:*)', 'Bash(echo:*)', 'Bash(cd:*)'],
+    ask: ['Read(drafts/**)'],
+    deny: ['Read(./private.txt)', 'Edit(./locked.txt)'],
+  };
+  for (const line of [
+    'cat private.txt', 'cat -n a.txt ./private.txt', 'cat -- private.txt', 'timeout 5 cat private.txt', 'head -n 5 private.txt', 'tail -f private.txt',
+    "sed -n '1p' private.txt", 'sed -e p private.txt', 'cat a.txt | head private.txt', 'cd src && cat ../private.txt', 'sed -i s/a/b/ locked.txt',
+    'sed -i s/a/b/ private.txt',
+  ]) assert.equal(decision(line, rules), 'deny', line);
+  for (const line of ['cat drafts/a.md', 'cat $FILE', 'cat p*.txt', 'echo private.txt | xargs cat']) assert.equal(decision(line, rules), 'ask', line);
+  for (const line of [
+    'cat a.txt', 'cat /etc/hosts', 'cat ~/a.txt', 'head -n5 a.txt', 'sed s/private.txt/x/ a.txt', 'sed -n p locked.txt', 'cat locked.txt', 'echo private.txt',
+  ]) assert.equal(decision(line, rules), 'allow', line);
+  assert.equal(decision('cat *.js $X', { allow: ['Bash(cat:*)'], deny: ['Bash(rm:*)'] }), 'allow', 'without a file rule nothing is asked');
+  assert.deepEqual(evaluate('cat $FILE', rules, POSIX).matched, ['Read(./private.txt)']);
+
+  const ps = { allow: ['PowerShell(Get-Content:*)', 'PowerShell(Set-Content:*)'], deny: ['Read(./private.txt)', 'Edit(./locked.txt)'] };
+  for (const line of [
+    'cat private.txt', 'Get-Content -Path private.txt', 'gc -LiteralPath:private.txt', 'Get-Content -TotalCount 5 private.txt', 'gc a.txt,private.txt',
+    'Set-Content locked.txt x', 'sc -Value x -Path locked.txt',
+  ]) assert.equal(decision(line, ps, WIN), 'deny', line);
+  for (const line of ['gc a.txt', 'Get-Content -Raw a.txt', 'Set-Content a.txt private.txt', 'gc locked.txt']) assert.equal(decision(line, ps, WIN), 'allow', line);
+});
+
+test('the file time writes its report to needs an Edit rule', () => {
+  const rules = { allow: ['Bash(ls:*)', 'Edit(./logs/**)'], deny: ['Edit(~/.profile)'] };
+  for (const line of ['command time -a -o /home/u/.profile ls', 'time -ao ~/.profile ls', 'time --output=../.profile ls']) assert.equal(decision(line, rules), 'deny', line);
+  for (const line of ['/usr/bin/time -o out.txt -f TEXT ls', 'time -oout.txt ls', 'time --output out.txt ls', 'time -vo $F ls', 'time --outp=out.txt ls']) assert.equal(decision(line, rules), 'ask', line);
+  for (const line of ['time -p ls', 'time -f -o ls', 'time -o logs/t.txt ls -o x']) assert.equal(decision(line, rules), 'allow', line);
+});
