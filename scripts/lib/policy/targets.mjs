@@ -4,7 +4,8 @@
 // that point, since a `cd` earlier in the line may have moved it.
 
 import { parseSedArgs, readSedScript } from './sed.mjs';
-import { resolveRequestPath } from './paths.mjs';
+import { platformOf, resolveRequestPath } from './paths.mjs';
+import { win32Names } from './windows-names.mjs';
 import { unwrapCommand } from './wrappers.mjs';
 
 /**
@@ -20,6 +21,7 @@ import { unwrapCommand } from './wrappers.mjs';
  * @property {'Read'|'Edit'} tool
  * @property {string} text the name as written
  * @property {string[]} paths every path the name can stand for
+ * @property {string[]} patterns wildcards for the files the name can also stand for
  * @property {boolean} dynamic the name can also stand for a path that is not known
  * @property {boolean} operand an operand of a file command: deny and ask rules
  *   apply to it, but the command itself needs no allow rule for the file
@@ -37,13 +39,35 @@ const START = '';
  * The path a word names, or null when it depends on an expansion other than
  * a leading `~/`.
  * @param {Word} word
+ * @param {ShellKind} shell
  * @param {PathContext} ctx
  * @returns {string|null}
  */
-function literalPath(word, ctx) {
+function literalPath(word, shell, ctx) {
   if (word.substitution) return null;
+  // PowerShell's cmdlets resolve `~` themselves, in quotes too.
+  if (shell === 'powershell' && !word.expansion && /^~(?:[\\/]|$)/.test(word.value)) return ctx.home ? `${ctx.home}${word.value.slice(1)}` : null;
   if (!word.quoted && /^~(?:[\\/][^$*?`[{]*)?$/.test(word.raw)) return ctx.home ? `${ctx.home}${word.raw.slice(1)}` : null;
   return word.expansion ? null : word.value;
+}
+
+/**
+ * The glob a word stands for, or null when it holds another expansion. An
+ * escaped wildcard counts as one that is not.
+ * @param {Word} word
+ * @param {ShellKind} shell
+ * @param {PathContext} ctx
+ * @returns {string|null}
+ */
+function globPattern(word, shell, ctx) {
+  if (!word.expansion || word.substitution || shell === 'cmd') return null;
+  const escapes = shell === 'posix' ? /\\(.)/g : /(?!)/g;
+  const inHome = /^~[\\/]/.test(word.raw);
+  if (inHome && !ctx.home) return null;
+  const raw = inHome ? word.raw.slice(1) : word.raw;
+  if (/["'`$(){}|<>~]/.test(raw.replace(escapes, '')) || (shell === 'posix' && /\\$/.test(raw.replace(escapes, '')))) return null;
+  const glob = raw.replace(escapes, '$1');
+  return /[*?[]/.test(glob) ? `${inHome ? ctx.home : ''}${glob}` : null;
 }
 
 /**
@@ -78,14 +102,17 @@ function directoryChange(cmd, shell, ctx, from, visited) {
   /** @type {string|null} */
   let target = null;
   if (words.length === 0) target = ctx.home ?? null;
-  else if (words.length === 1 && !/^[-+]/.test(words[0].value)) target = literalPath(words[0], ctx);
+  else if (words.length === 1 && !/^[-+]/.test(words[0].value)) target = literalPath(words[0], shell, ctx);
   /** @type {Set<Directory>} */
   const to = new Set();
   if (from.size > MAX_DIRECTORIES) return { to: new Set([null]), certain };
   for (const dir of from) {
-    const p = target === null ? null : joinPath(dir, target);
-    const resolved = p === null ? null : resolveRequestPath(p, ctx);
-    to.add(!resolved || resolved.error || resolved.network ? null : resolved.path);
+    const { paths, patterns, unknown } = target === null ? { paths: [], patterns: [], unknown: true } : namedFiles(target, false, [dir], ctx, false);
+    if (unknown || patterns.length) to.add(null);
+    for (const p of paths) {
+      const resolved = resolveRequestPath(p, ctx);
+      to.add(resolved.error || resolved.network ? null : resolved.path);
+    }
   }
   return { to, certain };
 }
@@ -307,6 +334,37 @@ function timeOutputs(cmd, u) {
 }
 
 /**
+ * What a path or a glob names from each directory the shell can be in.
+ * @param {string} name
+ * @param {boolean} glob
+ * @param {Directory[]} dirs
+ * @param {PathContext} ctx
+ * @param {boolean} rooted the drive in the name was written with a root
+ * @returns {{paths: string[], patterns: string[], unknown: boolean}}
+ */
+function namedFiles(name, glob, dirs, ctx, rooted) {
+  /** @type {Set<string>} */
+  const paths = new Set();
+  /** @type {Set<string>} */
+  const patterns = new Set();
+  let unknown = false;
+  const add = (/** @type {Set<string>} */ to, /** @type {Directory} */ dir, /** @type {string} */ p) => {
+    const joined = joinPath(dir, p);
+    if (joined === null) unknown = true;
+    else to.add(joined);
+  };
+  for (const dir of dirs) {
+    add(glob ? patterns : paths, dir, name);
+    if (platformOf(ctx) !== 'win32') continue;
+    const opened = win32Names(joinPath(dir, name) ?? name, dir || ctx.cwd, [ctx.cwd, ctx.home]);
+    unknown ||= opened.unknown && !rooted;
+    if (!glob) for (const p of opened.paths) add(paths, dir, p);
+    if (opened.pattern) add(patterns, dir, opened.pattern);
+  }
+  return { paths: [...paths], patterns: [...patterns], unknown };
+}
+
+/**
  * @param {import('./words.mjs').ParsedLine} parsed
  * @param {ShellKind} shell
  * @param {PathContext} ctx
@@ -324,14 +382,19 @@ export function fileTargets(parsed, shell, ctx) {
      * @param {boolean} operand
      */
     const add = (tool, word, operand) => {
-      const p = literalPath(word, ctx);
-      const paths = p === null ? [] : dirs.map((dir) => joinPath(dir, p));
+      const p = literalPath(word, shell, ctx);
+      const glob = p === null ? globPattern(word, shell, ctx) : null;
+      const name = p ?? glob;
+      // The POSIX reading of a PowerShell line drops the backslash after a drive.
+      const rooted = shell === 'posix' && /^[A-Za-z]:\\[^\\]/.test(word.raw);
+      const { paths, patterns, unknown } = name === null ? { paths: [], patterns: [], unknown: true } : namedFiles(name, glob !== null, dirs, ctx, rooted);
       out.push({
         tool,
         text: word.value,
-        paths: [...new Set(paths.filter((v) => v !== null))],
+        paths,
+        patterns,
         // A rule may not allow `> ~/x`: the shell reads its own HOME.
-        dynamic: p === null || paths.includes(null) || (!operand && word.expansion),
+        dynamic: unknown || (!operand && word.expansion),
         operand,
       });
     };
@@ -347,16 +410,16 @@ export function fileTargets(parsed, shell, ctx) {
     for (const w of timeOutputs(cmd, u)) add('Edit', w, false);
     if (u.program === 'tee') {
       for (const w of words) if (!w.value.startsWith('-')) add('Edit', w, false);
-      if (appended) out.push({ tool: 'Edit', text: 'named by xargs', paths: [], dynamic: true, operand: false });
+      if (appended) out.push({ tool: 'Edit', text: 'named by xargs', paths: [], patterns: [], dynamic: true, operand: false });
       continue;
     }
     const operands = fileOperands(words, u.program, shell);
     if (!operands) continue;
     for (const { tool, word, text } of operands) {
       if (word) add(tool, word, true);
-      else out.push({ tool, text: text ?? '', paths: [], dynamic: true, operand: true });
+      else out.push({ tool, text: text ?? '', paths: [], patterns: [], dynamic: true, operand: true });
     }
-    if (appended) out.push({ tool: 'Read', text: 'named by xargs', paths: [], dynamic: true, operand: true });
+    if (appended) out.push({ tool: 'Read', text: 'named by xargs', paths: [], patterns: [], dynamic: true, operand: true });
   }
   return out;
 }

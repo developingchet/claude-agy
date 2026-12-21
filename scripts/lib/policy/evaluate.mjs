@@ -8,14 +8,15 @@
 
 import { parseCommandLine } from './parse.mjs';
 import { SAFE_ENV_VARS, canonicalProgram, sameToken } from './programs.mjs';
-import { globMatchesPath, platformOf, resolveRequestPath, resolveRulePath } from './paths.mjs';
+import { caseInsensitiveVolume, globMatchesPath, globsMayOverlap, platformOf, resolveRequestPath, resolveRulePath } from './paths.mjs';
 import { parseClaudeRule, ruleFoundInText, ruleMatchesArgv, wildcardMatch } from './rules.mjs';
 import { readerOfFedCommands } from './stdin.mjs';
 import { fileTargets } from './targets.mjs';
 import { unwrapCommand } from './wrappers.mjs';
 
 /**
- * @typedef {import('./paths.mjs').PathContext & {shell?: import('./words.mjs').ShellKind}} EvalContext
+ * @typedef {import('./paths.mjs').PathContext & {shell?: import('./words.mjs').ShellKind, hostPlatform?: NodeJS.Platform}} EvalContext
+ *   `hostPlatform` lets deny and ask rules ignore case where the host's volumes do
  * @typedef {{allow?: Array<string|import('./rules.mjs').ParsedRule>, ask?: Array<string|import('./rules.mjs').ParsedRule>, deny?: Array<string|import('./rules.mjs').ParsedRule>}} RuleInput
  * @typedef {{allow: import('./rules.mjs').ParsedRule[], ask: import('./rules.mjs').ParsedRule[], deny: import('./rules.mjs').ParsedRule[]}} RuleSet
  * @typedef {{tool: string, command?: string, path?: string, url?: string, specifier?: string}} ToolRequest
@@ -211,8 +212,10 @@ function evaluateCommand(line, shell, set, ctx) {
     }
   }
   for (const t of targets) {
-    if (!t.operand || !t.dynamic) continue;
-    const rule = LISTS.flatMap((list) => set[list]).find((r) => r.kind === 'path' && restricts(r, t.tool));
+    const open = t.operand && t.dynamic;
+    if (!open && !t.patterns.length) continue;
+    const rule = LISTS.flatMap((list) => set[list]).find((r) => r.kind === 'path' && restricts(r, t.tool)
+      && (open || t.patterns.some((p) => pathRuleMayMatch(r, p, ctx))));
     if (rule) return decide('ask', [rule.source], [`${t.text} may name a file ${rule.list} rule ${rule.source} covers`]);
   }
   /** @param {string} reason */
@@ -268,7 +271,33 @@ function pathRuleMatches(rule, requestPath, ctx) {
   const resolved = resolveRulePath(rule.path, rule.list, ctx);
   if (resolved.error) return false;
   if (resolved.escaped && rule.list === 'allow') return false;
-  return globMatchesPath(resolved.glob, requestPath, platformOf(ctx));
+  const folded = rule.list !== 'allow' && ignoresCase(requestPath, ctx);
+  return globMatchesPath(resolved.glob, requestPath, folded ? 'win32' : platformOf(ctx));
+}
+
+/**
+ * @param {string} requestPath
+ * @param {EvalContext} ctx
+ * @returns {boolean}
+ */
+function ignoresCase(requestPath, ctx) {
+  return platformOf(ctx) === 'win32' || (ctx.hostPlatform !== undefined && caseInsensitiveVolume(requestPath, ctx.hostPlatform));
+}
+
+/**
+ * Whether a file named by a wildcard may be one a deny or ask rule covers.
+ * @param {import('./rules.mjs').ParsedRule} rule
+ * @param {string} pattern
+ * @param {EvalContext} ctx
+ * @returns {boolean}
+ */
+function pathRuleMayMatch(rule, pattern, ctx) {
+  if (rule.bare || !rule.path) return true;
+  if (rule.path.negated) return false;
+  const resolved = resolveRulePath(rule.path, rule.list, ctx);
+  const named = resolveRequestPath(pattern, ctx, true);
+  if (resolved.error || named.error || named.network) return true;
+  return globsMayOverlap(resolved.glob, named.path, ignoresCase(named.path, ctx));
 }
 
 /**

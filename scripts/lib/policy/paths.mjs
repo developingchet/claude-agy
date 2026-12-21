@@ -61,9 +61,10 @@ export function toPosixForm(p, platform) {
  * Collapse `.` and `..` segments.
  * @param {string[]} segments
  * @param {number} baseLength segments that belong to the anchor
+ * @param {boolean} glob the segments may hold wildcards
  * @returns {{segments: string[], escaped: boolean, error: string|null}}
  */
-function collapse(segments, baseLength) {
+function collapse(segments, baseLength, glob) {
   /** @type {string[]} */
   const out = [];
   let escaped = false;
@@ -73,7 +74,7 @@ function collapse(segments, baseLength) {
       out.push(seg);
       continue;
     }
-    if (out.some((s) => GLOB_CHAR_RE.test(s))) return { segments: out, escaped, error: "'..' after a wildcard" };
+    if (glob && out.some((s) => GLOB_CHAR_RE.test(s))) return { segments: out, escaped, error: "'..' after a wildcard" };
     if (index >= baseLength && out.length <= baseLength) escaped = true;
     out.pop();
   }
@@ -88,16 +89,17 @@ function collapse(segments, baseLength) {
 function baseSegments(dir, platform) {
   const conv = toPosixForm(dir, platform);
   if (conv.error || conv.network || !conv.path.startsWith('/')) return null;
-  return collapse(conv.path.split('/'), 0).segments;
+  return collapse(conv.path.split('/'), 0, false).segments;
 }
 
 /**
  * Resolve a requested file path to an absolute POSIX-form path.
  * @param {string} p
  * @param {PathContext} ctx
+ * @param {boolean} [glob] the path is a wildcard pattern
  * @returns {{path: string, network: boolean, error: string|null}}
  */
-export function resolveRequestPath(p, ctx) {
+export function resolveRequestPath(p, ctx, glob = false) {
   const platform = platformOf(ctx);
   const conv = toPosixForm(p, platform);
   if (conv.error || conv.network) return conv;
@@ -108,7 +110,8 @@ export function resolveRequestPath(p, ctx) {
     if (!base) return { path: conv.path, network: false, error: 'relative path without a working directory' };
     segs = [...base, ...conv.path.split('/')];
   }
-  return { path: `/${collapse(segs, 0).segments.join('/')}`, network: false, error: null };
+  const { segments, error } = collapse(segs, 0, glob);
+  return { path: `/${segments.join('/')}`, network: false, error };
 }
 
 /**
@@ -137,7 +140,7 @@ export function resolveRulePath(pattern, list, ctx) {
       anyDepth = true;
     }
   }
-  const { segments, escaped, error } = collapse([...base, ...rel.split('/')], base.length);
+  const { segments, escaped, error } = collapse([...base, ...rel.split('/')], base.length, true);
   if (error) return fail(error);
   return { glob: `/${segments.join('/')}`, escaped, anyDepth, base: `/${base.join('/')}`, error: null };
 }
@@ -247,6 +250,78 @@ export function pathGlobRegExp(glob, platform) {
  */
 export function globMatchesPath(glob, requestPath, platform) {
   return pathGlobRegExp(glob, platform).test(requestPath);
+}
+
+/**
+ * Whether a file lives on a volume that ignores case although the platform's
+ * paths do not: macOS volumes and Windows drives under WSL.
+ * @param {string} filePath
+ * @param {NodeJS.Platform} hostPlatform
+ * @returns {boolean}
+ */
+export function caseInsensitiveVolume(filePath, hostPlatform) {
+  return hostPlatform === 'darwin' || /^\/mnt\/[a-z](?:\/|$)/i.test(filePath.replace(/\\/g, '/'));
+}
+
+/**
+ * The literal text a glob segment starts and ends with; anything may stand
+ * between the first wildcard or escape and the last.
+ * @param {string} seg
+ * @returns {{start: string, end: string, literal: boolean}}
+ */
+function literalEnds(seg) {
+  const first = seg.search(/[*?[\\]/);
+  if (first < 0) return { start: seg, end: seg, literal: true };
+  let last = seg.length - 1;
+  while (last > first && !'*?]\\'.includes(seg[last])) last -= 1;
+  return { start: seg.slice(0, first), end: seg.slice(last + (seg[last] === '\\' ? 2 : 1)), literal: false };
+}
+
+/**
+ * Whether some name may match both glob segments.
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
+function segmentsMayOverlap(a, b) {
+  const x = literalEnds(a);
+  const y = literalEnds(b);
+  if (x.literal && y.literal) return a === b;
+  if (!(x.start.startsWith(y.start) || y.start.startsWith(x.start))) return false;
+  if (!(x.end.endsWith(y.end) || y.end.endsWith(x.end))) return false;
+  if (x.literal) return x.start.length >= y.start.length + y.end.length;
+  if (y.literal) return y.start.length >= x.start.length + x.end.length;
+  return true;
+}
+
+/**
+ * Whether a file named by a shell wildcard may be one a rule's glob covers.
+ * Both are absolute and in POSIX form. A wildcard counts as matching names
+ * that start with a dot, which depends on the shell and its settings.
+ * @param {string} glob
+ * @param {string} wildcard
+ * @param {boolean} ignoreCase
+ * @returns {boolean}
+ */
+export function globsMayOverlap(glob, wildcard, ignoreCase) {
+  const segmentsOf = (/** @type {string} */ s) => (ignoreCase ? s.toLowerCase() : s).split('/').slice(1);
+  const rule = [...segmentsOf(glob).filter(Boolean), '**'];
+  const names = segmentsOf(wildcard).filter(Boolean);
+  const spans = (/** @type {string} */ seg) => /^\*{2,}$/.test(seg);
+  // may[j]: the rest of the rule may match the names from the j-th on.
+  let may = names.map(() => false).concat(true);
+  for (let j = names.length - 1; j >= 0 && spans(names[j]); j -= 1) may[j] = true;
+  for (let i = rule.length - 1; i >= 0; i -= 1) {
+    const next = may;
+    may = [];
+    for (let j = names.length; j >= 0; j -= 1) {
+      const skipName = j < names.length && (spans(rule[i]) || spans(names[j])) && may[j + 1];
+      const skipRule = next[j] && (spans(rule[i]) || (j < names.length && spans(names[j])));
+      const both = j < names.length && next[j + 1] && !spans(rule[i]) && !spans(names[j]) && segmentsMayOverlap(rule[i], names[j]);
+      may[j] = skipName || skipRule || both;
+    }
+  }
+  return may[0];
 }
 
 /**

@@ -6,7 +6,7 @@
 
 import os from 'node:os';
 import path from 'node:path';
-import { evaluate } from './policy/index.mjs';
+import { caseInsensitiveVolume, evaluate } from './policy/index.mjs';
 import { getEnvCaseInsensitive, isTestIsolation, normPath, readJsonSafe } from './util.mjs';
 import { resolveRealPath } from './workspace-guard.mjs';
 
@@ -185,7 +185,7 @@ export function decideCommand(line, rules, ctx) {
   /** @type {Map<string, string>} */
   const written = new Map();
   for (const g of rules.groups) {
-    const base = { cwd: ctx.cwd, home: ctx.home, platform: ctx.platform, settingsDir: g.settingsDir };
+    const base = { cwd: ctx.cwd, home: ctx.home, platform: ctx.platform, hostPlatform: ctx.hostPlatform ?? process.platform, settingsDir: g.settingsDir };
     if (ctx.platform === 'win32') {
       const psRules = {
         allow: asPowerShellRules(g.allow, written),
@@ -268,15 +268,6 @@ function anchorSets(ctx, groups) {
     && resolved.home === given.home
     && resolved.settingsDirs.every((d, i) => d === given.settingsDirs[i]);
   return same ? [given] : [given, resolved];
-}
-
-/**
- * @param {string} filePath
- * @param {NodeJS.Platform} hostPlatform
- * @returns {boolean}
- */
-function caseInsensitiveVolume(filePath, hostPlatform) {
-  return hostPlatform === 'darwin' || /^\/mnt\/[a-z](?:\/|$)/i.test(filePath.replace(/\\/g, '/'));
 }
 
 /**

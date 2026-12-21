@@ -29,6 +29,9 @@
 - Under client enforcement, `sqlite3`, `gdb`, the vim family, `sftp` and `ssh` ask when a pipe, an input redirection or a here-document feeds them, whatever rule allows them. They run the commands they read there, so `echo '.shell id' | sqlite3 a.db` ran a program under `Bash(sqlite3:*)`.
 - A `go build -ldflags=...` command of a certain form no longer hangs a client-enforced run. The check for harmless linker flags could take exponential time.
 - Client enforcement treats the GNU programs that Homebrew installs with a `g` in front (`gfind`, `gtar`, `gsed`, `gtimeout`, `gxargs`, `genv` and others) like the plain ones. `Bash(gfind:*)` covered `gfind . -delete`, and a deny rule for `rm` missed `gtimeout 5 rm`.
+- Under client enforcement, Read and Edit rules recognize another spelling of a file in a command. On Windows `gc secret.txt.`, `gc 'secret.txt::$DATA'`, `FileSystem::` and `/cygdrive/c/` paths, and on macOS and Windows drives under WSL a name in another letter case, passed a deny rule for `secret.txt`. A drive-relative, 8.3, network or provider-qualified name asks when a deny or ask path rule could cover it.
+- A wildcard in a command (`cat src/*.js`) asks only when it can match a file that a deny or ask path rule covers, not beside any such rule.
+- A directory with brackets in its name no longer hides the rest of a path from Read and Edit rules (`cat 'a[1]/../.env'`).
 
 ## 0.1.5
 
