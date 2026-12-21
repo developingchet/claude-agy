@@ -13,8 +13,8 @@ import {
   createSpawnWrapper,
   prepareContainment,
 } from './containment/index.mjs';
-import { captureRunRepoGuard, changedGitControls, gitHookDirs, gitProtectPaths, hardenedGitRunner } from './containment/git-guard.mjs';
-import { quarantineCreatedConfig } from './containment/quarantine.mjs';
+import { captureRunRepoGuard, changedGitControls, gitHookDirs, gitProtectPaths, hardenedGitRunner, watchGitControls } from './containment/git-guard.mjs';
+import { quarantineCreatedConfig, quarantineWarnings } from './containment/quarantine.mjs';
 import { tryParseJsonFromResponse } from './envelope.mjs';
 import { snapshotGitWorkspace } from './git-snapshot.mjs';
 import {
@@ -150,24 +150,6 @@ async function runStreamJsonTransport(ctx) {
   }
 }
 
-/**
- * Warnings for configuration a contained run created.
- * @param {ReturnType<typeof quarantineCreatedConfig>} quarantine
- * @returns {string[]}
- */
-function quarantineWarnings(quarantine) {
-  const out = [];
-  if (quarantine.quarantined.length > 0) {
-    const moves = quarantine.quarantined.map((q) => `${q.path} -> ${q.moved_to}`).join(', ');
-    out.push(`QUARANTINED CONFIGURATION: the contained run created configuration a later run of the CLI would load; it was moved aside unread (${moves}). Inspect it before renaming it back.`);
-  }
-  if (quarantine.failed.length > 0) {
-    const failed = quarantine.failed.map((f) => `${f.path} (${f.error})`).join(', ');
-    out.push(`UNPROTECTED CONFIGURATION CREATED: the contained run created ${failed}, which could not be moved aside and which a later uncontained run of the CLI loads. Inspect or remove it before running the CLI without containment.`);
-  }
-  return out;
-}
-
 // The repository's git controls are recorded before the run, so host git
 // after the run can refuse a tree the agent reconfigured.
 function prepareRunGit(absCwd, opts, preWarnings) {
@@ -269,7 +251,7 @@ export async function cmdRun(argv) {
   let streamProgress = null;
   // Set once a contained CLI may have run, cleared once its configuration
   // was checked; the finally block checks it when the run ends by an error.
-  /** @type {import('./containment/index.mjs').ContainmentPlan | null} */
+  /** @type {Parameters<typeof quarantineCreatedConfig>[0]} */
   let pendingQuarantine = null;
 
   try {
@@ -341,7 +323,12 @@ export async function cmdRun(argv) {
       gitProtectPaths: gitCtx?.guard ? gitProtectPaths(gitCtx.guard) : [],
       gitHookDirs: gitCtx?.guard ? gitHookDirs(gitCtx.guard) : [],
     });
-    pendingQuarantine = containPlan;
+    const gitWatch = watchGitControls(gitCtx?.guard ?? null, [execCwd, ...absAddDirs]);
+    const quarantineScope = containPlan && {
+      watchedFiles: [...containPlan.watchedFiles, ...gitWatch.watchedFiles],
+      stateMounts: [...containPlan.stateMounts, ...gitWatch.stateMounts],
+    };
+    pendingQuarantine = quarantineScope;
     const turnCtx = {
       opts, resolved, execCwd, effectivePrompt, cleanEnv, absCancelFile, absAddDirs, parsedSchema, validatedSchema,
       syncedPerms, preWarnings, progressTracker, streamProgress, journal, homeDir, sandbox, wrapSpawn, budgetPlan,
@@ -355,7 +342,7 @@ export async function cmdRun(argv) {
       preWarnings.push(`The run changed git configuration, hooks or attributes (${changedFiles.git_config_changed.join(', ')}); changed files were not collected. Inspect these files before running git in this workspace.`);
     }
     pendingQuarantine = null;
-    const quarantine = quarantineCreatedConfig(containPlan);
+    const quarantine = quarantineCreatedConfig(quarantineScope);
     preWarnings.push(...quarantineWarnings(quarantine));
     const createdConfigFiles = quarantine.failed.map((f) => f.path);
     const baseOutcome = applyClientOutcome(

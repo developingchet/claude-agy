@@ -993,6 +993,27 @@ test('a contained run writes the workspace but not the rest of the host', { skip
   });
 });
 
+test('under bubblewrap, a commondir file that the run or a verify command creates is moved aside', { skip: liveBwrap() ? false : 'bubblewrap with user namespaces is not available' }, async () => {
+  await withTempDir(async (dir) => {
+    const ws = path.join(dir, 'ws');
+    fs.mkdirSync(ws);
+    initGitRepo(ws, { 'a.txt': 'a\n', 'seed/commondir': '../seed\n' });
+    const planted = path.join(fs.realpathSync(ws), '.git', 'commondir');
+    const plant = { AGY_TEST_PLATFORM: 'linux', FAKE_AGY_MUTATE_JSON: JSON.stringify([{ op: 'write', path: '.git/commondir', content: '../seed\n' }]) };
+    const run = await runWrapperAsync(['run', '--contain', 'bwrap', '--prompt-file', writePromptFile(dir, 'Reply with OK'), '--cwd', ws], { env: plant });
+    assert.equal(run.code, EXIT.SUCCESS, run.stdout + run.stderr);
+    assert.deepEqual(run.json.provenance.containment.quarantined_config_files.map((q) => q.path), [planted]);
+    assert.equal(fs.existsSync(planted), false);
+
+    const task = await runWrapperAsync([
+      'task', '--prompt', 'Reply with OK', '--cwd', ws, '--verify', 'cp seed/commondir .git/commondir', '--', '--contain', 'bwrap',
+    ], { env: { AGY_TEST_PLATFORM: 'linux' }, timeoutMs: 90000 });
+    assert.equal(task.code, EXIT.SUCCESS, task.stdout + task.stderr);
+    assert.ok(task.json.warnings.some((w) => w.startsWith('QUARANTINED CONFIGURATION') && w.includes(planted)), JSON.stringify(task.json.warnings));
+    assert.equal(fs.existsSync(planted), false);
+  });
+});
+
 // The program the live test runs inside the sandbox: it tries each write and
 // records which ones the sandbox allowed.
 const WRITE_PROBE = `import fs from 'node:fs';
@@ -1208,8 +1229,11 @@ test('gitProtectPaths names the repository configuration, attributes and the poi
     const guard = { root: path.join(dir, 'wt'), gitDir: path.join(common, 'worktrees', 'wt'), commonDir: common, files: {} };
     const fixed = [
       path.join(common, 'config'),
-      path.join(common, 'worktrees', 'wt', 'config.worktree'),
       path.join(common, 'info', 'attributes'),
+      path.join(common, 'worktrees', 'wt', 'commondir'),
+      path.join(common, 'worktrees', 'wt', 'config.worktree'),
+      path.join(common, 'commondir'),
+      path.join(common, 'config.worktree'),
     ];
     assert.deepEqual(gitHookDirs(guard), [path.join(common, 'hooks')], 'a linked worktree runs the hooks of the common git directory');
     fs.mkdirSync(path.join(dir, 'wt', '.git'), { recursive: true });

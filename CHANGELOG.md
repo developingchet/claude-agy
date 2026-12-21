@@ -23,6 +23,7 @@
 - A run that a refused action kept from completing names that action in `warnings`: the command, file or URL, and the rule when AGY reports it or a synced Claude rule covers it. So does a completed run, and client enforcement gives the rule or the missing answer. Credentials in these entries are masked.
 - The text the agent wrote before a refusal is kept as the `response` when the result of the refused run has none, and `agy:*` subagents mark the output of such a run as partial.
 - A run that syncs Claude `ask` rules warns that they act as deny rules in headless Auto, where nobody can approve the action.
+- Under `--contain bwrap`, a contained agent could create `.git/commondir` and so send the next `git commit` on the host to a configuration and hooks of its own. `commondir`, `config.worktree` and the configuration files a repository includes from the workspace are read-only in the sandbox, and one that a run or a `--verify` command creates is moved aside and reported.
 
 ## 0.1.5
 

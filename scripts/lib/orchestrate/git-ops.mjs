@@ -233,7 +233,7 @@ function samePath(a, b) {
  * @param {string} commonDir
  * @returns {string[]}
  */
-function includedConfigFiles(root, gitDir, commonDir) {
+export function includedConfigFiles(root, gitDir, commonDir) {
   const res = git(root, ['config', '--show-origin', '-z', '--get-regexp', '^include(if\\..+)?\\.path$'], {
     repo: { root, gitDir, commonDir, files: {} },
   });
