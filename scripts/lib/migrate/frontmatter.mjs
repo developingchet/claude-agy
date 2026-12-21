@@ -25,11 +25,11 @@ export function parseFrontmatter(markdown) {
   // An open `[` list may continue on lines that are not indented.
   let openList = false;
   for (const line of lines) {
-    const keyMatch = line.match(/^([A-Za-z0-9_-]+)[ \t]*:[ \t]*(.*)$/);
+    const keyMatch = line.match(/^(["']?)([A-Za-z0-9_-]+)\1[ \t]*:[ \t]*(.*)$/);
     if (keyMatch) {
-      currentKey = keyMatch[1];
+      currentKey = keyMatch[2];
       keys.push(currentKey);
-      fields[currentKey] = [keyMatch[2]];
+      fields[currentKey] = [keyMatch[3]];
       openList = isOpenFlowList(fields[currentKey]);
     } else if (currentKey !== null && openList) {
       fields[currentKey].push(line);
@@ -177,29 +177,24 @@ export function extractYamlStringList(parsed, keyName) {
   const matchedKey = parsed.keys.find((k) => k.toLowerCase() === target);
   if (!matchedKey || !Array.isArray(parsed.fields[matchedKey])) return [];
 
-  const rawLines = parsed.fields[matchedKey];
-  const first = (rawLines[0] || '').trim();
-  const items = [];
-
-  if (first.startsWith('[')) {
+  const rawLines = parsed.fields[matchedKey].filter((line) => !line.trim().startsWith('#'));
+  const text = rawLines.join('\n').trim();
+  if (text.startsWith('[')) {
     return splitPreservingBracesAndQuotes(flowListBody(rawLines) || '');
   }
 
+  const first = parsed.fields[matchedKey][0].trim();
   const block = BLOCK_SCALAR_RE.exec(first);
-  if (block && !rawLines.some((line) => /^\s*-[ \t]+/.test(line))) {
-    return splitPreservingBracesAndQuotes(blockScalarText(block[1], rawLines.slice(1)).replace(/\n/g, ' '));
-  }
-  if (first && !block) {
-    const unquoted = unquoteYamlScalar(first);
-    if (unquoted) {
-      items.push(...splitPreservingBracesAndQuotes(unquoted));
-    }
+  if (!rawLines.some((line) => /^\s*-[ \t]+/.test(line))) {
+    // One comma-separated value, which may start or continue on a later line.
+    const value = block ? blockScalarText(block[1], rawLines.slice(1)) : unquoteYamlScalar(foldLines(rawLines));
+    return splitPreservingBracesAndQuotes(value.replace(/\n/g, ' '));
   }
 
-  for (let i = 1; i < rawLines.length; i += 1) {
-    const line = rawLines[i].trim();
-    if (!line || line.startsWith('#')) continue;
-    const itemMatch = line.match(/^-[ \t]+(.+)$/);
+  const items = [];
+  if (first && !block && !first.startsWith('#')) items.push(...splitPreservingBracesAndQuotes(unquoteYamlScalar(first)));
+  for (const line of rawLines) {
+    const itemMatch = line.trim().match(/^-[ \t]+(.+)$/);
     if (itemMatch) {
       const val = unquoteYamlScalar(itemMatch[1]);
       if (val) items.push(val);

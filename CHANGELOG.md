@@ -20,7 +20,7 @@
 - A private MCP server (local scope, or a git-ignored `.mcp.json`) is written to a repository only when git ignores `.agents/mcp_config.json`, whatever its definition holds. Otherwise it is listed in `you_check` as `mcp_private_server`.
 - MCP servers in an `.agents/mcp_config.json` that an earlier version created are recorded by the next migration that writes to the file. `migrate --uninstall` names the servers that no record covers, and leaves a file that several migrations wrote to before servers were recorded instead of deleting or restoring it with the servers added by hand.
 - Migrated deny and ask rules that AGY may not enforce are listed under `you_check` and marked in `MIGRATION_NOTES.md`.
-- Migration reads YAML block scalars and multi-line values in frontmatter as their text.
+- Migration reads YAML block scalars, multi-line values and quoted keys in frontmatter. A `paths` or `tools` list that starts or continues on a later line no longer turns a scoped rule into one that is always on, or loses tool names.
 - Migration keeps the execute bits of copied scripts and never adds a reference to a `CLAUDE.md` that is the same file as `AGENTS.md`.
 
 ## 0.1.5
