@@ -20,9 +20,10 @@ const WORKSPACE_MCP_REL = '.agents/mcp_config.json';
  * safe whatever else the file holds, and one that is already there is replaced
  * only when it is still as migration wrote it. A server without a record is
  * taken over when it equals the conversion and stands in a file migration
- * created without recording servers and nobody changed since. `privateSource` marks definitions git does not share. A
- * credential can sit anywhere in one (a header argument, a shell line, a URL
- * path), so they go only to a file git ignores, whatever they hold.
+ * created without recording servers and nobody changed since. `privateSource`
+ * marks definitions git does not share. A credential can sit anywhere in one
+ * (a header argument, a shell line, a URL path), so they go only to a file git
+ * ignores, whatever they hold.
  */
 function createWorkspaceServerStager({ mcpCtx, options, warnings, youCheck }) {
   const ignoredTargets = new Map();
