@@ -34,6 +34,7 @@
 - A directory with brackets in its name no longer hides the rest of a path from Read and Edit rules (`cat 'a[1]/../.env'`).
 - A run that is stopped waits until the kill of the agent's process group has finished before it restores refused writes. A program in the group that ignored the stop signal could write again after the restore.
 - Warnings about refused commands mask the password in `-u name:password` and `--user`, in `-p` for `sshpass` and the MySQL and MariaDB clients, and the value of any header whose name contains `auth`.
+- Under client enforcement, only the null device of the shell counts as empty input or discarded output: `/dev/null` in a POSIX shell, `nul` in cmd, `$null` and `nul` in PowerShell. `sqlite3 a.db < nul` on Linux or macOS read commands from a file named `nul` in the workspace without asking.
 
 ## 0.1.5
 

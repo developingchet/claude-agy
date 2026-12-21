@@ -214,6 +214,30 @@ test('file targets are resolved where a cd earlier in the line left the shell', 
   assert.equal(decision('cd C:\\Users\\u; echo x > notes.txt', { deny: ['Edit(~/notes.txt)'] }, WIN), 'deny');
 });
 
+test('only the null device of the shell counts as empty input or discarded output', () => {
+  const allow = ['Bash(sqlite3:*)', 'Bash(echo:*)'];
+  const cmd = { ...WIN, shell: /** @type {const} */ ('cmd') };
+  for (const line of ['sqlite3 a.db < /dev/null', "sqlite3 a.db < '/dev/null'", 'sqlite3 a.db < "/dev/null"', 'echo x > /dev/null']) {
+    assert.equal(decision(line, { allow }), 'allow', line);
+  }
+  for (const line of ['sqlite3 a.db < nul', 'sqlite3 a.db < NUL', 'sqlite3 a.db < "nul"', 'sqlite3 a.db < /DEV/NULL', 'sqlite3 a.db < /dev/null$X', 'sqlite3 a.db < $null',
+    '(sqlite3 a.db) < nul', 'exec < nul; sqlite3 a.db', 'echo x > nul', 'echo x > /dev/NULL', "echo x > '$null'"]) {
+    assert.equal(decision(line, { allow }), 'ask', line);
+  }
+  assert.equal(decision('echo x > nul', { allow, deny: ['Edit(./nul)'] }), 'deny');
+
+  for (const line of ['sqlite3 a.db < nul', 'sqlite3 a.db < NUL', 'sqlite3 a.db < "nul"', 'echo x > nul']) assert.equal(decision(line, { allow }, cmd), 'allow', line);
+  for (const line of ['sqlite3 a.db < /dev/null', 'sqlite3 a.db < nul.txt', 'sqlite3 a.db < %X%', 'sqlite3 a.db < nul%X%', 'echo x > /dev/null']) {
+    assert.equal(decision(line, { allow }, cmd), 'ask', line);
+  }
+
+  assert.equal(decision('sqlite3 a.db < nul', { allow }, { ...WIN, shell: 'posix' }), 'ask', 'Git Bash');
+
+  const psAllow = { allow: ['PowerShell(echo:*)', 'PowerShell(sqlite3:*)'] };
+  for (const line of ['echo x > $null', 'echo x > $NULL', 'echo x > nul']) assert.equal(decision(line, psAllow, WIN), 'allow', line);
+  for (const line of ["echo x > '$null'", 'echo x > /dev/null', 'sqlite3 a.db < nul', 'sqlite3 a.db < $null']) assert.equal(decision(line, psAllow, WIN), 'ask', line);
+});
+
 test('Read and Edit deny and ask rules apply to the operands of file commands', () => {
   const rules = {
     allow: ['Bash(cat:*)', 'Bash(head:*)', 'Bash(tail:*)', 'Bash(sed:*)', 'Bash(echo:*)', 'Bash(cd:*)'],

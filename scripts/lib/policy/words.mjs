@@ -64,6 +64,20 @@ export function newWord(start) {
 }
 
 /**
+ * Whether a redirection target is the null device of its shell. Elsewhere the
+ * same name is a file: `nul` in a POSIX shell, `/dev/null` in cmd and in
+ * PowerShell on Windows, and `'$null'` in quotes.
+ * @param {Word} target
+ * @param {ShellKind} shell
+ * @returns {boolean}
+ */
+export function isNullDevice(target, shell) {
+  if (shell === 'powershell' && !target.quoted && /^\$null$/i.test(target.value)) return true;
+  if (target.expansion || target.substitution) return false;
+  return shell === 'posix' ? target.value === '/dev/null' : /^nul$/i.test(target.value);
+}
+
+/**
  * @param {number} depth
  * @returns {SimpleCommand}
  */

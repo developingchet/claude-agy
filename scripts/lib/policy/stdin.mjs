@@ -2,12 +2,12 @@
 // the arguments of such a program, not what a pipe or a redirection feeds it.
 
 import { modelledProgram } from './programs.mjs';
+import { isNullDevice } from './words.mjs';
 import { unwrapCommand } from './wrappers.mjs';
 
 /** @typedef {import('./words.mjs').SimpleCommand} SimpleCommand */
 
 const PIPE_OPS = new Set(['|', '|&']);
-const EMPTY_INPUTS = new Set(['/dev/null', 'nul']);
 
 /**
  * sqlite3 and gdb run a shell for `.shell` and `shell`, the vim family for
@@ -17,14 +17,14 @@ const COMMAND_READERS = new Set(['sqlite3', 'gdb', 'vim', 'vi', 'nvim', 'view', 
 
 /**
  * @param {SimpleCommand} cmd
+ * @param {import('./words.mjs').ShellKind} shell
  * @returns {boolean}
  */
-function redirectsInput(cmd) {
+function redirectsInput(cmd, shell) {
   return cmd.redirections.some((r) => {
     if (r.kind === 'heredoc' || r.kind === 'herestring') return true;
     if (!r.op.includes('<')) return false;
-    const target = r.target?.value.toLowerCase() ?? '';
-    return r.kind === 'fd' ? target !== '-' : !EMPTY_INPUTS.has(target);
+    return r.kind === 'fd' ? r.target?.value !== '-' : !r.target || !isNullDevice(r.target, shell);
   });
 }
 
@@ -47,10 +47,10 @@ export function readerOfFedCommands(parsed, index) {
   if (!reader) return null;
   const earlier = parsed.commands.slice(0, index);
   const piped = (/** @type {SimpleCommand|undefined} */ c) => c !== undefined && (PIPE_OPS.has(c.op) || PIPE_OPS.has(c.groupOp ?? ''));
-  const fed = redirectsInput(cmd)
+  const fed = redirectsInput(cmd, shell)
     || piped(earlier.at(-1))
     // `exec < file` replaces the input of everything that follows.
-    || earlier.some((c) => c.argv.includes('exec') && redirectsInput(c))
-    || (parsed.hasGrouping && (earlier.some(piped) || parsed.commands.some((c) => !c.argv.length && redirectsInput(c))));
+    || earlier.some((c) => c.argv.includes('exec') && redirectsInput(c, shell))
+    || (parsed.hasGrouping && (earlier.some(piped) || parsed.commands.some((c) => !c.argv.length && redirectsInput(c, shell))));
   return fed ? reader : null;
 }

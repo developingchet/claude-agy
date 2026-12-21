@@ -6,6 +6,7 @@
 import { parseSedArgs, readSedScript } from './sed.mjs';
 import { platformOf, resolveRequestPath } from './paths.mjs';
 import { win32Names } from './windows-names.mjs';
+import { isNullDevice } from './words.mjs';
 import { unwrapCommand } from './wrappers.mjs';
 
 /**
@@ -27,7 +28,6 @@ import { unwrapCommand } from './wrappers.mjs';
  *   apply to it, but the command itself needs no allow rule for the file
  */
 
-const NULL_DEVICES = new Set(['/dev/null', 'nul', '$null']);
 const MAX_DIRECTORIES = 32;
 
 /** The starting directory; names below it stay as written. */
@@ -399,7 +399,9 @@ export function fileTargets(parsed, shell, ctx) {
       });
     };
     for (const r of cmd.redirections) {
-      if (r.kind !== 'file' || !r.target || NULL_DEVICES.has(r.target.value.toLowerCase())) continue;
+      if (r.kind !== 'file' || !r.target || isNullDevice(r.target, shell)) continue;
+      // Windows opens the device for a plain `nul` whatever the shell.
+      if (platformOf(ctx) === 'win32' && /^nul$/i.test(r.target.value)) continue;
       add(r.output ? 'Edit' : 'Read', r.target, false);
     }
     if (!cmd.argv.length) continue;
