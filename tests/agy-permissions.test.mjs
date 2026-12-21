@@ -4,6 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { EXIT } from '../scripts/agy.mjs';
+import { decidePath, loadClientRules } from '../scripts/lib/client-rules.mjs';
 import {
   loadClaudePermissions,
   translateClaudePermissionRule,
@@ -560,4 +561,22 @@ test('a synced deny rule Antigravity may not match is kept and reported', () => 
   assert.deepEqual(res.translatedAll, ['read_file(/**/*.pem)']);
   assert.equal(res.unenforced, true);
   assert.match(res.reason, /deny rule "Read\(\/\/\*\*\/\*\.pem\)" may not be enforced/);
+});
+
+test('a /path rule of project settings is anchored at the working directory by both rule loaders', async () => {
+  await withTempDir(async (dir) => {
+    const cwd = path.join(dir, 'proj');
+    fs.mkdirSync(path.join(cwd, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(cwd, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Edit(/vault/**)'] } }), 'utf8');
+    const env = { CLAUDE_AGY_TEST_ISOLATED: '1' };
+
+    const synced = loadClaudePermissions({ cwd, env, homeDir: dir });
+    const vault = path.join(cwd, 'vault').replaceAll('\\', '/');
+    assert.ok(synced.deny.some((r) => r.includes(vault)), synced.deny.join(', '));
+
+    const rules = loadClientRules({ cwd, env, homeDir: dir });
+    const ctx = { cwd, home: dir, platform: /** @type {'win32'|'posix'} */ (process.platform === 'win32' ? 'win32' : 'posix') };
+    assert.equal(decidePath('Edit', path.join(cwd, 'vault', 'a'), rules, ctx).decision, 'deny');
+    assert.equal(decidePath('Edit', path.join(cwd, '.claude', 'vault', 'a'), rules, ctx).ruleMatched, false);
+  });
 });

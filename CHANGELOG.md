@@ -13,6 +13,7 @@
 - Client enforcement allowed some commands that run another program than the rule names. It asks now for a launcher started by a path of its own (`./timeout 5 ls` under `Bash(ls:*)`), an expansion or `xargs` input that can become an option running a command (`find $X`, `tar -cf a.tar *`), and abbreviated or clustered forms of such options (`git fetch --upload-pac=...`, `git rebase -ix ...`). `rg --pre`, `sort --compress-program`, `split --filter` and `fd -x` count as well, so permission sync and migration no longer translate an allow rule with a wildcard after `rg`, `sort`, `split`, `fd` or `fdfind`.
 - Client enforcement resolves a redirection target where a `cd` earlier in the command left the shell. `cd .. && echo x >> notes.txt` was judged as a file in the workspace.
 - Read and Edit deny and ask rules apply to the files given to `cat`, `head`, `tail`, `sed` and the PowerShell file cmdlets under client enforcement, as in Claude Code, and the file `time -o` writes needs an Edit rule. `Bash(cat:*)` allowed reading a file that `Read(...)` denies.
+- Client enforcement anchors `/path` rules of project settings at the working directory, as Claude Code and permission sync do. `Edit(/vault/**)` in a project protected `.claude/vault` instead of `vault`.
 
 ## 0.1.5
 

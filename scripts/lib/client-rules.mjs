@@ -111,7 +111,7 @@ export function loadClientRules({ cwd, env = process.env, homeDir = null, includ
     const group = {
       source: filePath,
       kind,
-      settingsDir: path.dirname(filePath),
+      settingsDir: kind === 'project' ? path.resolve(cwd) : path.dirname(filePath),
       allow: ruleStrings(perms.allow),
       ask: ruleStrings(perms.ask),
       deny: ruleStrings(perms.deny),
