@@ -57,7 +57,8 @@ test('commondir, config.worktree and included configuration are protected in eve
 
 test('a commondir file that a run creates is moved aside, so git reads the repository\'s own configuration again', () => {
   withTempDirSync((dir) => {
-    const repo = path.join(dir, 'repo');
+    // Git reports full names, also where TEMP holds an 8.3 name.
+    const repo = path.join(fs.realpathSync.native(dir), 'repo');
     const planted = path.join(repo, 'planted');
     fs.mkdirSync(repo);
     initGitRepo(repo, { 'a.txt': 'a\n' });
