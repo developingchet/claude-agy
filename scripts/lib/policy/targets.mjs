@@ -61,12 +61,14 @@ function literalPath(word, shell, ctx) {
  */
 function globPattern(word, shell, ctx) {
   if (!word.expansion || word.substitution || shell === 'cmd') return null;
-  const escapes = shell === 'posix' ? /\\(.)/g : /(?!)/g;
   const inHome = /^~[\\/]/.test(word.raw);
   if (inHome && !ctx.home) return null;
   const raw = inHome ? word.raw.slice(1) : word.raw;
-  if (/["'`$(){}|<>~]/.test(raw.replace(escapes, '')) || (shell === 'posix' && /\\$/.test(raw.replace(escapes, '')))) return null;
-  const glob = raw.replace(escapes, '$1');
+  // Only a POSIX shell escapes with a backslash; the others separate paths with it.
+  const posix = shell === 'posix';
+  const plain = posix ? raw.replace(/\\./g, '') : raw;
+  if (/["'`$(){}|<>~]/.test(plain) || (posix && plain.endsWith('\\'))) return null;
+  const glob = posix ? raw.replace(/\\(.)/g, '$1') : raw;
   return /[*?[]/.test(glob) ? `${inHome ? ctx.home : ''}${glob}` : null;
 }
 
