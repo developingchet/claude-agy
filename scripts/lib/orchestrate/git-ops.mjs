@@ -1,6 +1,6 @@
 // Git plumbing for the orchestration commands: repository state, snapshot
-// trees built in a private index, diffs between trees, restoring a
-// snapshot, worktrees and merge-tree simulation.
+// trees built in a private index, diffs between trees, worktrees and
+// merge-tree simulation. snapshot.mjs restores a snapshot with it.
 //
 // These commands run git in trees a delegated agent has just written to, so
 // nothing the agent could have planted may make git execute it:
@@ -41,7 +41,7 @@ import { parsePorcelainStatus } from '../git-snapshot.mjs';
 import { filterEnv } from '../host-env.mjs';
 import { redactSecrets } from '../review.mjs';
 import { isInsideRoot, realPathSafe } from '../util.mjs';
-import { changedIgnoredEntries, fileSystemTime, recordIgnoredEntries, removeCreatedFiles } from './rollback-files.mjs';
+import { lstatOrNull } from './rollback-files.mjs';
 
 export const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const REF_RE = /^[A-Za-z0-9._/@~^-]+$/;
@@ -61,8 +61,7 @@ const SYSTEM_SETTINGS = {
   'filter.lfs.required': /^(?:true|false)$/,
 };
 const CARRIED_SYSTEM_KEYS = Object.keys(SYSTEM_SETTINGS);
-const GITLINK_MODE = '160000';
-const MAX_NAMED_FILES = 5;
+export const GITLINK_MODE = '160000';
 // Directories of a submodule's git directory that hold no configuration and
 // can be large; the walk for submodule config files does not enter them.
 const MODULE_DATA_DIRS = new Set(['objects', 'refs', 'logs', 'hooks', 'lfs', 'rr-cache']);
@@ -83,6 +82,7 @@ export { SUBMODULE_ISOLATION_CONFIG, withSubmodulesIgnored };
  * @property {Record<string, string>} files hash per guarded path
  * @property {string[]} [submoduleFiles] guarded paths that belong to submodules
  * @property {string[]} [hookDirs] directories git runs hooks from, whether or not they exist
+ * @property {string[]} [skipped] tracked files a sparse checkout or --skip-worktree leaves out of the work tree
  *
  * @typedef {object} RepoState
  * @property {string} root
@@ -91,19 +91,7 @@ export { SUBMODULE_ISOLATION_CONFIG, withSubmodulesIgnored };
  * @property {boolean} clean
  * @property {ReturnType<typeof parsePorcelainStatus>} dirty porcelain records
  *
- * @typedef {object} Snapshot
- * @property {string} root
- * @property {string|null} head
- * @property {string|null} branch
- * @property {string} indexTree
- * @property {string} workTree
- * @property {string|null} commit
- * @property {boolean} dirty
- * @property {RepoGuard} guard
- * @property {import('./rollback-files.mjs').IgnoredEntry[]|null} ignored paths git ignored when the snapshot was taken, null when they could not be listed
- * @property {number} takenAt file system time just before the snapshot
- *
- * @typedef {{env?: NodeJS.ProcessEnv, extraEnv?: Record<string, string>, timeout?: number, input?: string, repo?: RepoGuard|null}} GitOptions
+ * @typedef {{env?: NodeJS.ProcessEnv, extraEnv?: Record<string, string>, timeout?: number, input?: string|Buffer, repo?: RepoGuard|null, encoding?: BufferEncoding}} GitOptions
  */
 
 export class GitIntegrityError extends Error {
@@ -180,7 +168,7 @@ function guardPaths() {
  * @param {GitOptions} [opts]
  * @returns {GitResult}
  */
-export function git(cwd, args, { env = process.env, extraEnv = {}, timeout = 60000, input, repo = null } = {}) {
+export function git(cwd, args, { env = process.env, extraEnv = {}, timeout = 60000, input, repo = null, encoding = 'utf8' } = {}) {
   const g = guardPaths();
   const res = spawnSync('git', [
     '-c', `core.hooksPath=${g.hooks}`,
@@ -199,7 +187,7 @@ export function git(cwd, args, { env = process.env, extraEnv = {}, timeout = 600
     env: { ...filterEnv(env, (upper) => upper.startsWith('GIT_')), GIT_CONFIG_SYSTEM: g.systemConfig, ...extraEnv },
     shell: false,
     windowsHide: true,
-    encoding: 'utf8',
+    encoding,
     timeout,
     maxBuffer: 64 * 1024 * 1024,
     ...(input !== undefined ? { input } : {}),
@@ -358,7 +346,7 @@ function submoduleTreeControlFiles(dir, out) {
  * @param {GitOptions} opts
  * @returns {{path: string, oid: string}[]}
  */
-function gitlinks(root, opts) {
+export function gitlinks(root, opts) {
   const ls = gitOk(root, ['ls-files', '-z', '--stage'], { ...opts, timeout: 300000 });
   /** @type {{path: string, oid: string}[]} */
   const out = [];
@@ -463,7 +451,8 @@ export function captureRepoGuard(cwd) {
   const gitDir = path.resolve(gitOk(root, ['rev-parse', '--absolute-git-dir']).trim());
   const commonDir = path.resolve(gitOk(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim());
   const { files, submoduleFiles, hookDirs } = guardedFileHashes(root, gitDir, commonDir);
-  return { root, gitDir, commonDir, files, submoduleFiles, hookDirs };
+  const skipped = skippedPaths(root, { root, gitDir, commonDir, files });
+  return { root, gitDir, commonDir, files, submoduleFiles, hookDirs, skipped };
 }
 
 /**
@@ -558,7 +547,7 @@ export function headOf(repo) {
  * @param {string} subRoot
  * @returns {string|null}
  */
-function submoduleHead(subRoot) {
+export function submoduleHead(subRoot) {
   if (!fs.existsSync(path.join(subRoot, '.git'))) return null;
   const res = git(subRoot, [`--git-dir=${path.join(subRoot, '.git')}`, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], { timeout: 15000 });
   const oid = res.stdout.trim();
@@ -620,11 +609,51 @@ function stageForceAddedFiles(root, repo, opts) {
 }
 
 /**
+ * Tracked files that are not in the work tree because the index marks them as
+ * skipped (a sparse checkout, `git update-index --skip-worktree`). Git does
+ * not count them as deleted.
+ * @param {string} root
+ * @param {RepoGuard|null} repo
+ * @returns {string[]}
+ */
+function skippedPaths(root, repo) {
+  return gitOk(root, ['ls-files', '-v', '-z'], { repo, timeout: 300000 })
+    .split('\0')
+    .filter((rec) => /^s /i.test(rec))
+    .map((rec) => rec.slice(2))
+    .filter((rel) => !lstatOrNull(path.join(root, rel)));
+}
+
+/**
+ * Run `fn` with the environment that selects an empty private index, so the
+ * real index stays as it is. The private index covers the whole tree, also
+ * in a sparse checkout.
+ * @template T
+ * @param {(extraEnv: Record<string, string>) => T} fn
+ * @returns {T}
+ */
+export function withPrivateIndex(fn) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-agy-index-'));
+  try {
+    return fn({
+      GIT_INDEX_FILE: path.join(tmpDir, 'index'),
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'core.sparseCheckout',
+      GIT_CONFIG_VALUE_0: 'false',
+    });
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+}
+
+/**
  * Tree of the work tree as `git add -A` would stage it, files staged with
- * `git add -f` included, built in a private index so the real index stays as
- * it is. Submodules are recorded by the
- * commit checked out in them, never by asking git whether they changed. With
- * a guard, the guard is checked first.
+ * `git add -f` and local edits hidden by --assume-unchanged or
+ * --skip-worktree included. It is built in a private index. Submodules are
+ * recorded by the commit checked out in them, never by asking git whether
+ * they changed. With a guard, the guard is checked first, and only the files
+ * it recorded as skipped count as such: a task can set the mark to hide a
+ * deletion.
  * @param {string} root
  * @param {string|null} head
  * @param {{repo?: RepoGuard|null}} [opts]
@@ -632,155 +661,24 @@ function stageForceAddedFiles(root, repo, opts) {
  */
 export function workTreeTree(root, head, { repo = null } = {}) {
   if (repo) assertRepoUnchanged(repo);
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-agy-index-'));
-  const extraEnv = { GIT_INDEX_FILE: path.join(tmpDir, 'index') };
-  try {
-    gitOk(root, ['read-tree', head || EMPTY_TREE], { extraEnv, repo });
-    const links = gitlinks(root, { extraEnv, repo });
+  const skipped = new Set(repo?.skipped ?? skippedPaths(root, repo));
+  return withPrivateIndex((extraEnv) => {
+    const opts = { extraEnv, repo, timeout: 300000 };
+    gitOk(root, ['read-tree', head || EMPTY_TREE], opts);
+    const links = gitlinks(root, opts);
+    const absent = skipped.size === 0 ? [] : gitOk(root, ['ls-files', '-z', '--stage'], opts)
+      .split('\0')
+      .filter((rec) => {
+        const rel = rec.slice(rec.indexOf('\t') + 1);
+        return skipped.has(rel) && !lstatOrNull(path.join(root, rel));
+      });
     const excluded = links.map((link) => `:(top,literal,exclude)${link.path}`);
-    gitOk(root, ['add', '-A', '--', '.', ...excluded], { extraEnv, repo, timeout: 300000 });
-    if (links.length > 0) stageGitlinks(root, links, { extraEnv, repo, timeout: 300000 });
-    stageForceAddedFiles(root, repo, { extraEnv, repo, timeout: 300000 });
-    return gitOk(root, ['write-tree'], { extraEnv, repo }).trim();
-  } finally {
-    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
-  }
-}
-
-/**
- * Paths git ignores in a work tree, with a directory that an ignore rule
- * matches listed as one path.
- * @param {RepoGuard} repo
- * @returns {string[]|null} null when git cannot list them
- */
-function ignoredPaths(repo) {
-  const res = git(repo.root, ['status', '--porcelain=v1', '-z', '-uall', '--ignored=matching'], { repo, timeout: 300000 });
-  if (res.status !== 0) return null;
-  return parsePorcelainStatus(res.stdout).filter(({ xy }) => xy === '!!').map(({ filePath }) => filePath);
-}
-
-/**
- * Record the repository state so it can be restored later. The snapshot is
- * a dangling commit object and a list of the ignored paths, which the commit
- * leaves out; no ref, index or file changes.
- * @param {string} cwd
- * @returns {Snapshot}
- */
-export function createSnapshot(cwd) {
-  const guard = captureRepoGuard(cwd);
-  if (!guard) throw new Error('not inside a git work tree');
-  const takenAt = fileSystemTime(guard.gitDir);
-  const ignored = ignoredPaths(guard);
-  const state = /** @type {RepoState} */ (repoState(cwd, { repo: guard }));
-  const indexTree = gitOk(guard.root, ['write-tree'], { repo: guard }).trim();
-  const workTree = workTreeTree(guard.root, state.head, { repo: guard });
-  /** @type {string|null} */
-  let commit = null;
-  if (state.head) {
-    commit = gitOk(guard.root, [
-      '-c', 'user.name=claude-agy', '-c', 'user.email=claude-agy@localhost',
-      'commit-tree', workTree, '-p', state.head, '-m', 'claude-agy task snapshot',
-    ], { repo: guard }).trim();
-  }
-  return {
-    root: guard.root,
-    head: state.head,
-    branch: state.branch,
-    indexTree,
-    workTree,
-    commit,
-    dirty: !state.clean,
-    guard,
-    ignored: ignored && recordIgnoredEntries(guard.root, ignored),
-    takenAt,
-  };
-}
-
-/**
- * Put the work tree, index, branch and HEAD back to a snapshot, without
- * letting git delete a file on the way: HEAD and the index move first, the
- * snapshot's files are written over the task's, and then the untracked files
- * the task created are removed. Files git ignores stay as the task left
- * them. Refuses when the guard finds a changed git configuration.
- *
- * `ok` is false when a file could not be put back; `performed` tells whether
- * the tracked state was restored, and `unrestored` lists those files.
- * @param {Snapshot} snap
- * @returns {{ok: boolean, performed: boolean, steps: string[], error: string|null, unrestored?: import('./rollback-files.mjs').LeftoverFile[], changed?: string[]}}
- */
-export function restoreSnapshot(snap) {
-  /** @type {string[]} */
-  const steps = [];
-  const repo = snap.guard;
-  const run = (/** @type {string[]} */ args) => {
-    gitOk(snap.root, args, { repo, timeout: 300000 });
-    steps.push(`git ${args.join(' ')}`);
-  };
-  try {
-    if (!snap.head) throw new Error('the repository had no commit when the snapshot was taken');
-    assertRepoUnchanged(repo);
-    const current = git(snap.root, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { repo });
-    const currentBranch = current.status === 0 ? current.stdout.trim() : null;
-    if (snap.branch && currentBranch !== snap.branch) run(['symbolic-ref', 'HEAD', `refs/heads/${snap.branch}`]);
-    else if (!snap.branch) run(['update-ref', '--no-deref', 'HEAD', snap.head]);
-    if (snap.dirty) {
-      run(['reset', '--mixed', '--quiet', snap.head]);
-      run(['read-tree', '--reset', snap.workTree]);
-      // Exits 1 when a file differs, which checkout-index then writes.
-      git(snap.root, ['update-index', '-q', '--refresh'], { repo, timeout: 300000 });
-      run(['checkout-index', '--all', '--force', '--quiet']);
-    } else {
-      // With HEAD's entries alone in the index, the reset has none to delete.
-      run(['read-tree', '--reset', snap.head]);
-      run(['reset', '--hard', snap.head]);
-    }
-    const unrestored = settleUntrackedFiles(snap, steps);
-    if (snap.dirty) run(['read-tree', snap.indexTree]);
-    return {
-      ok: unrestored.length === 0,
-      performed: true,
-      steps,
-      error: unrestored.length > 0 ? describeUnrestored(unrestored) : null,
-      ...(unrestored.length > 0 ? { unrestored } : {}),
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      performed: false,
-      steps,
-      error: err?.message || String(err),
-      ...(err instanceof GitIntegrityError ? { changed: err.changed } : {}),
-    };
-  }
-}
-
-/**
- * Remove the untracked files the task created and list what the rollback
- * cannot put back.
- * @param {Snapshot} snap
- * @param {string[]} steps
- * @returns {import('./rollback-files.mjs').LeftoverFile[]}
- */
-function settleUntrackedFiles(snap, steps) {
-  const untracked = gitOk(snap.root, ['ls-files', '-z', '--others', '--exclude-standard'], { repo: snap.guard, timeout: 300000 })
-    .split('\0')
-    .filter(Boolean);
-  if (!snap.ignored) {
-    return untracked.map((rel) => ({ path: rel, reason: 'left in place: the files git ignored before the task are not known' }));
-  }
-  const { removed, left } = removeCreatedFiles(snap.root, untracked, { ignored: snap.ignored, since: snap.takenAt });
-  if (removed > 0) steps.push(`remove ${removed} file(s) the task created`);
-  return [...left, ...changedIgnoredEntries(snap.root, snap.ignored)];
-}
-
-/**
- * @param {import('./rollback-files.mjs').LeftoverFile[]} unrestored
- * @returns {string}
- */
-function describeUnrestored(unrestored) {
-  const shown = unrestored.slice(0, MAX_NAMED_FILES).map(({ path: rel, reason }) => `${rel} (${reason})`).join('; ');
-  const more = unrestored.length > MAX_NAMED_FILES ? `; and ${unrestored.length - MAX_NAMED_FILES} more` : '';
-  return `${unrestored.length} file(s) are not as they were before the task: ${shown}${more}`;
+    gitOk(root, ['add', '-A', '--', '.', ...excluded], opts);
+    if (links.length > 0) stageGitlinks(root, links, opts);
+    stageForceAddedFiles(root, repo, opts);
+    if (absent.length > 0) gitOk(root, ['update-index', '-z', '--index-info'], { ...opts, input: `${absent.join('\0')}\0` });
+    return gitOk(root, ['write-tree'], opts).trim();
+  });
 }
 
 /**

@@ -8,16 +8,15 @@ import {
   GitIntegrityError,
   captureRepoGuard,
   carriedSystemSetting,
-  createSnapshot,
   git,
   guardChanges,
   headOf,
   pathInRepo,
   repoState,
-  restoreSnapshot,
   touchedFiles,
   workTreeTree,
 } from '../scripts/lib/orchestrate/git-ops.mjs';
+import { createSnapshot, restoreSnapshot } from '../scripts/lib/orchestrate/snapshot.mjs';
 import { runGitSync } from '../scripts/lib/git-snapshot.mjs';
 import { collectGitDiffContext } from '../scripts/lib/review.mjs';
 import { createWorkspaceGuard } from '../scripts/lib/workspace-guard.mjs';
@@ -432,7 +431,7 @@ test('restore reports ignored files the task deleted, changed or moved instead o
     write('build/out.js', 'out\n');
     write('local-notes/n.md', 'notes\n');
     const snap = createSnapshot(repo);
-    assert.deepEqual(snap.ignored.map((e) => e.path).sort(), ['build/', 'changed.cfg', 'gone.cfg', 'local-notes/', 'same.cfg']);
+    assert.deepEqual(snap.record.ignored.map((e) => e.path).sort(), ['build/', 'changed.cfg', 'gone.cfg', 'local-notes/', 'same.cfg']);
     fs.rmSync(file('gone.cfg'));
     write('changed.cfg', 'after the task\n');
     write('build/out.js', 'rebuilt\n');
@@ -441,8 +440,8 @@ test('restore reports ignored files the task deleted, changed or moved instead o
     const res = restoreSnapshot(snap);
     assert.equal(res.performed, true);
     assert.equal(res.ok, false);
-    assert.deepEqual(res.unrestored.map((u) => u.path).sort(), ['changed.cfg', 'gone.cfg', 'local-notes/', 'notes/n.md']);
-    assert.match(res.error, /4 file\(s\) are not as they were/);
+    assert.deepEqual(res.unrestored.map((u) => u.path).sort(), ['build/out.js', 'changed.cfg', 'gone.cfg', 'local-notes/', 'notes/n.md']);
+    assert.match(res.error, /5 path\(s\) are not as they were/);
     assert.equal(read('notes/n.md'), 'notes\n', 'the only copy of a moved file stays');
     assert.equal(fs.existsSync(file('agent.txt')), false);
   } finally {
@@ -541,7 +540,7 @@ test('task runs during an unfinished merge without a diff, and refuses only when
 
     const refused = await runWrapperAsync([...args, '--rollback-on-fail', '--allow-dirty'], { timeoutMs: 60000 });
     assert.notEqual(refused.code, 0);
-    assert.match(refused.stdout + refused.stderr, /write-tree failed/);
+    assert.match(refused.stdout + refused.stderr, /refuses a work tree with an open merge/);
   });
 });
 

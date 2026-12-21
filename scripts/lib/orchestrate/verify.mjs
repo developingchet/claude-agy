@@ -189,7 +189,8 @@ export function runVerifyCommand(line, argv, { cwd, env = buildCleanEnv(), timeo
     }
     // Under containment the child is bubblewrap; killing it ends every
     // process in the sandbox. On POSIX the command leads its own process
-    // group, so a timeout also ends what it started.
+    // group, and killProcessTree stops the group as a whole, so a timeout
+    // also ends what the command started, even when that ignores SIGTERM.
     const ownGroup = process.platform !== 'win32';
     const child = spawn(launch.command, launch.args, { cwd, env: launch.env, shell: false, windowsHide: true, detached: ownGroup, stdio: ['ignore', 'pipe', 'pipe'] });
     /** @type {Buffer[]} */

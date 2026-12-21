@@ -4,7 +4,10 @@
 
 ### Fixed
 
-- `task --rollback-on-fail` removes only files the task created. A file that only an uncommitted `.gitignore` edit ignores, or that was staged with `git add -f`, is no longer deleted. Ignored files that the task deleted, changed or moved are listed in the new `rollback.unrestored`, with `rollback.ok` false, instead of a successful rollback.
+- `task --rollback-on-fail` removes only files the task created. A file that only an uncommitted `.gitignore` edit ignores, or that was staged with `git add -f`, is no longer deleted. Every path that is not as it was before the task, or could not be checked, is listed in the new `rollback.unrestored`, with `rollback.ok` false, instead of a successful rollback.
+- Git has no copy of the files it ignores: one that the task deleted or changed is listed in `rollback.unrestored`, and one that it added inside an ignored directory stays unlisted. They are compared by size and modification time, inside an ignored directory such as `node_modules/` up to 50000 files per directory and 200000 in all; a larger directory is listed as not checked.
+- The rollback also covers a tracked directory the task replaced with a link, local edits hidden by `--assume-unchanged` or `--skip-worktree`, sparse checkouts, exact bytes under `core.autocrlf`, and names changed only by case. It lists a submodule or embedded repository that is gone or at another commit, without looking at edits inside it, and never writes through a link the task created.
+- `task --rollback-on-fail` refuses a work tree with an open merge, cherry-pick, revert or rebase, whose state a rollback would lose.
 - `task` and `fanout` keep the Git LFS filter when it is configured in git's system config, as Git for Windows does. LFS files are no longer listed as modified, rolled back to pointer text or committed as plain blobs. Only the values `git lfs install` writes are taken over, and a changed `.lfsconfig` now counts as a changed git configuration.
 - A `--verify` command returns when it exits, and `--verify-timeout` ends it, also when a background process it started keeps the output open.
 - `task` without `--rollback-on-fail` starts during an unfinished merge or beside an embedded repository without a commit, with a warning and without a diff.

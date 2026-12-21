@@ -26,16 +26,15 @@ import {
   boundedDiff,
   captureRepoGuard,
   changedBetween,
-  createSnapshot,
   diffStat,
   guardChanges,
   headOf,
   isSafeRef,
   repoState,
-  restoreSnapshot,
   workTreeTree,
 } from './git-ops.mjs';
 import { routeTask } from './router.mjs';
+import { createSnapshot, openOperation, restoreSnapshot } from './snapshot.mjs';
 import { VERIFY_LIMITS, describeFailures, parseVerifyCommand, runVerifyCommand } from './verify.mjs';
 
 export const TASK_LIMITS = Object.freeze({
@@ -176,11 +175,11 @@ export function verifyContainment(cwd, seen, env) {
  * task runs without a diff, and its git configuration is still watched.
  * @param {string} cwd
  * @param {{required: boolean, warnings: string[]}} opts
- * @returns {{snapshot: import('./git-ops.mjs').Snapshot|null, guard: import('./git-ops.mjs').RepoGuard|null}}
+ * @returns {{snapshot: import('./snapshot.mjs').Snapshot|null, guard: import('./git-ops.mjs').RepoGuard|null}}
  */
 function takeSnapshot(cwd, { required, warnings }) {
   try {
-    const snapshot = createSnapshot(cwd);
+    const snapshot = createSnapshot(cwd, { rollback: required });
     return { snapshot, guard: snapshot.guard };
   } catch (err) {
     if (required) throw err;
@@ -219,6 +218,8 @@ export async function runTask(opts, passthrough, { env = process.env } = {}) {
   if (opts.rollbackOnFail) {
     if (!state) return fail('--rollback-on-fail needs a git work tree');
     if (!state.head) fail('--rollback-on-fail needs at least one commit');
+    const operation = openOperation(cwd);
+    if (operation) fail(`--rollback-on-fail refuses a work tree with an open ${operation}, whose state a rollback cannot bring back; finish or abort it first`);
     if (!state.clean && !opts.allowDirty) {
       fail('--rollback-on-fail refuses a working tree with uncommitted changes; commit or stash them first, or pass --allow-dirty to snapshot them too');
     }
