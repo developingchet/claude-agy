@@ -149,6 +149,22 @@ function short(text) {
   return visible.length > MAX_SHOWN ? `${visible.slice(0, MAX_SHOWN - 3)}...` : visible;
 }
 
+/** A shell word or what is left of one, quoted parts included. */
+const WORD = String.raw`(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|\\.|[^\s"'\\])+`;
+const USER_OPTION = String.raw`(?:^|\s)(?:-[A-Za-z]{0,16}[uU]|--(?:proxy-)?user)(?:\s+|=)?`;
+const SSHPASS_OPTIONS = String.raw`(?:-v+\s+|-P\s*${WORD}\s+)*`;
+/** Passwords that only their option gives away; the first group is kept. */
+const PASSWORD_ARGUMENTS = [
+  // `-u name:password`, with both or only the password in quotes.
+  new RegExp(String.raw`(${USER_OPTION}"[^":]*:)(?!//)[^"]+`, 'g'),
+  new RegExp(String.raw`(${USER_OPTION}'[^':]*:)(?!//)[^']+`, 'g'),
+  new RegExp(String.raw`(${USER_OPTION}[^\s"':]+:)(?!//)${WORD}`, 'g'),
+  new RegExp(String.raw`(\bsshpass(?:\.exe)?\s+${SSHPASS_OPTIONS}-v*p\s*)${WORD}`, 'g'),
+];
+/** The MySQL and MariaDB clients read a password only when it is attached to `-p`. */
+const MYSQL_ARGUMENTS_RE = /\b(?:mysql|mariadb)[^]*/i;
+const ATTACHED_PASSWORD_RE = new RegExp(String.raw`([\s"']-p)${WORD}`, 'g');
+
 /**
  * Quoted text for a warning. A command line can carry a credential no token
  * pattern knows, so the values of headers, options and variables named for one
@@ -157,8 +173,10 @@ function short(text) {
  * @returns {string}
  */
 function shown(text) {
-  const masked = redactSecrets(text.slice(0, MAX_TARGET)).text
-    .replace(/\b((?:authorization|cookie|x-[\w-]{0,64}(?:key|token)):\s*)[^"'\r\n]+/gi, '$1[REDACTED]')
+  const masked = PASSWORD_ARGUMENTS
+    .reduce((kept, re) => kept.replace(re, '$1[REDACTED]'), redactSecrets(text.slice(0, MAX_TARGET)).text)
+    .replace(MYSQL_ARGUMENTS_RE, (args) => args.replace(ATTACHED_PASSWORD_RE, '$1[REDACTED]'))
+    .replace(/\b((?:(?=[\w-]{0,64}auth)[\w-]{1,128}|cookie|x-[\w-]{0,64}(?:key|token)):\s*)[^"'\r\n]+/gi, '$1[REDACTED]')
     .replace(/((?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[\w-]{0,64}["']?[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s"']+)/gi, '$1[REDACTED]')
     .replace(/((?:^|\s)--?[\w-]{0,64}(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)\s+)(?:"[^"]*"|'[^']*'|[^\s"']+)/gi, '$1[REDACTED]')
     .replace(/(:\/\/)[^\s/@]+@/g, '$1[REDACTED]@');

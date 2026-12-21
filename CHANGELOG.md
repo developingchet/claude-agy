@@ -33,6 +33,7 @@
 - A wildcard in a command (`cat src/*.js`) asks only when it can match a file that a deny or ask path rule covers, not beside any such rule.
 - A directory with brackets in its name no longer hides the rest of a path from Read and Edit rules (`cat 'a[1]/../.env'`).
 - A run that is stopped waits until every process the agent started has been ended before it restores refused writes. A program that ignored the stop signal could write again after the restore.
+- Warnings about refused commands mask the password in `-u name:password` and `--user`, in `-p` for `sshpass` and the MySQL and MariaDB clients, and the value of any header whose name contains `auth`.
 
 ## 0.1.5
 

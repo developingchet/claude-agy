@@ -118,6 +118,35 @@ test('a refusal warning masks credentials, shows control characters and stays sh
   assert.ok(warn('x'.repeat(100_000)).length < 500);
 });
 
+/** @param {string} target */
+const warningFor = (target) => denialWarnings({ refused: [{ tool: 'run_command', kind: 'command', target, rule: '' }], reported: [], ended: true }, null)[0];
+
+test('a refusal warning masks passwords given to -u, -p and authentication headers', () => {
+  for (const command of [
+    'curl -u alice:hunter2 https://h/', 'curl -ualice:hunter2 https://h/', 'curl -su alice:hunter2 https://h/', 'curl --user alice:hunter2 https://h/',
+    'curl --user=alice:hunter2 https://h/', 'curl -u "alice:a hunter2" https://h/', "curl -u 'alice:a hunter2' https://h/",
+    'curl -u alice:"a hunter2" https://h/', 'curl -u alice:a\\ hunter2 https://h/', 'curl --proxy-user alice:hunter2 https://h/',
+    'mysql -uroot -phunter2 db', 'mysqldump -u root -p"a hunter2" db', "mysql -e 'a; b' '-phunter2'", 'mariadb-dump -phunter2 db',
+    'sshpass -p hunter2 ssh h', 'sshpass -phunter2 ssh h', "sshpass -v -P 'pass word' -p 'a hunter2' ssh h",
+    'curl -H "X-Auth: hunter2" https://h/', 'curl -H "X-Auth-Key: hunter2" https://h/', "curl -H 'x-myauth-id: hunter2' https://h/",
+  ]) {
+    assert.match(warningFor(command), /REDACTED/, command);
+    assert.doesNotMatch(warningFor(command), /hunter2/, command);
+  }
+  assert.ok(warningFor('curl -u alice:hunter2 https://h/').includes('"curl -u alice:[REDACTED] https://h/"'));
+  for (const command of ['git push -u origin main', 'curl -u https://h/a', 'mysql -p db', 'ssh -p 22 h', 'sshpass -e ssh -p 22 h', 'sudo -u alice ls']) {
+    assert.ok(warningFor(command).includes(`"${command}"`), command);
+  }
+});
+
+test('masking a long command stays fast', () => {
+  for (const unit of ['-u ', ' -u "', ' -ua:', ' -u', ' ', 'auth-', '-auth', 'sshpass -v ', '-P a ', 'mysql -p" ', "-p'", '\\', 'a:', '"']) {
+    const started = performance.now();
+    warningFor(`sshpass -P ${unit.repeat(4096)}!`);
+    assert.ok(performance.now() - started < 1000, unit);
+  }
+});
+
 test('the kept text of a run is bounded', () => {
   const { text, truncated } = track([1, 2, 3].map((i) => ({ ...step(i), step_type: 'agent_response', text_delta: 'y'.repeat(40_000) })));
   assert.equal(text.length, 65536);
