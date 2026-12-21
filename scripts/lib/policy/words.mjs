@@ -36,6 +36,7 @@
  * @property {Assignment[]} assignments leading `NAME=value` prefixes
  * @property {Redirection[]} redirections
  * @property {string} op operator that follows the command (`''` at the end of input)
+ * @property {string} [groupOp] operator that follows the group this command ends
  * @property {number} depth 0 for top-level commands, higher inside groups and substitutions
  * @property {boolean} dynamicProgram the program name depends on an expansion or substitution
  */

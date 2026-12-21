@@ -312,6 +312,9 @@ class CmdParser {
     if (!empty) {
       c.op = op;
       this.result.commands.push(c);
+    } else {
+      const last = this.result.commands.at(-1);
+      if (last) last.groupOp = op;
     }
     this.units += 1;
     this.lastOp = op;

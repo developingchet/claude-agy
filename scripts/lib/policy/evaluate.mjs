@@ -10,6 +10,7 @@ import { parseCommandLine } from './parse.mjs';
 import { SAFE_ENV_VARS, canonicalProgram, sameToken } from './programs.mjs';
 import { globMatchesPath, platformOf, resolveRequestPath, resolveRulePath } from './paths.mjs';
 import { parseClaudeRule, ruleFoundInText, ruleMatchesArgv, wildcardMatch } from './rules.mjs';
+import { readerOfFedCommands } from './stdin.mjs';
 import { fileTargets } from './targets.mjs';
 import { unwrapCommand } from './wrappers.mjs';
 
@@ -222,9 +223,11 @@ function evaluateCommand(line, shell, set, ctx) {
   const rules = set.allow.filter((r) => r.kind === 'command' && r.tool === toolForShell(shell));
   /** @type {string[]} */
   const matched = [];
-  for (const cmd of parsed.commands) {
+  for (const [index, cmd] of parsed.commands.entries()) {
     const { rule, reason } = allowingRule(cmd, rules, shell);
     if (!rule) return ask(reason);
+    const reader = readerOfFedCommands(parsed, index);
+    if (reader) return ask(`${reader} runs the commands it reads from its standard input`);
     if (!matched.includes(rule.source)) matched.push(rule.source);
   }
   for (const t of targets) {

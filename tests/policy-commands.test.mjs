@@ -242,6 +242,27 @@ test('gdb, sqlite3 and the ssh clients ask for options and commands that can run
   for (const line of unsafe) assert.match(evaluate(line, { allow: ['Bash(ssh:*)'] }, POSIX).reasons[0], /not known to run nothing/, line);
 });
 
+test('a program that reads commands from its input asks when the line feeds it', () => {
+  const allow = ['sqlite3', 'gdb', 'vim', 'ex', 'sftp', 'ssh', 'echo', 'cat', 'ls', 'wc', 'head', 'exec', 'cd', 'find'].map((p) => `Bash(${p}:*)`);
+  for (const line of [
+    'echo ".shell id" | sqlite3 a.db', 'cat f |& sqlite3 a.db', 'sqlite3 a.db < f', "sqlite3 a.db <<'EOF'\n.shell id\nEOF", "sqlite3 a.db <<< '.shell id'",
+    'cat f | timeout 5 sqlite3 a.db', '(echo x) | sqlite3 a.db', '((echo x)) | sqlite3 a.db', '(echo x) 2>/dev/null | sqlite3 a.db', 'cat f | (cd src; sqlite3 a.db)',
+    '(cd src && sqlite3 a.db) < f', '{ sqlite3 a.db; } < f', 'exec < f; sqlite3 a.db', 'exec 3< f; sqlite3 a.db <&3', 'cat f | find . -exec sqlite3 a.db \\;',
+    'echo "shell id" | gdb -q ./a.out', "echo ':!id' | vim a", 'ex a < f', "echo '!id' | sftp h", 'echo id | ssh h',
+  ]) assert.equal(decision(line, { allow: [...allow, 'Bash(find . -exec sqlite3 a.db \\;)'] }), 'ask', line);
+  for (const line of [
+    'sqlite3 a.db .tables', 'sqlite3 a.db .tables | head', 'ls | wc -l; sqlite3 a.db .tables', 'ls | wc -l && sqlite3 a.db .tables', '(cd src && sqlite3 a.db .tables) | head',
+    'sqlite3 a.db .tables < /dev/null', 'sqlite3 a.db .tables <&-', 'sqlite3 a.db .tables 2>&1', 'echo a | cat', 'ssh h < /dev/null',
+  ]) assert.equal(decision(line, { allow }), 'allow', line);
+  assert.match(evaluate('cat f | sqlite3 a.db', { allow }, POSIX).reasons[0], /sqlite3 runs the commands it reads/);
+  const ps = { allow: ['PowerShell(sqlite3:*)', 'PowerShell(Get-Content:*)'] };
+  assert.equal(decision('Get-Content f | sqlite3 a.db', ps, WIN), 'ask');
+  assert.equal(decision('sqlite3 a.db .tables', ps, WIN), 'allow');
+  const cmd = { ...WIN, shell: /** @type {const} */ ('cmd') };
+  for (const line of ['type f | sqlite3 a.db', '(type f) | sqlite3 a.db', 'sqlite3 a.db < f']) assert.equal(decision(line, { allow: ['Bash(sqlite3:*)', 'Bash(type:*)', 'Read(./**)'] }, cmd), 'ask', line);
+  assert.equal(decision('sqlite3 a.db .tables', { allow: ['Bash(sqlite3:*)'] }, cmd), 'allow');
+});
+
 test('a parameter of a file cmdlet never hides the file it is followed by', () => {
   const rules = { allow: ['PowerShell(Get-Content:*)', 'PowerShell(Set-Content:*)'], deny: ['Read(./private.txt)', 'Edit(./locked.txt)'] };
   for (const line of [

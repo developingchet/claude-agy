@@ -321,6 +321,9 @@ class PosixParser {
     if (!empty) {
       this.cmd.op = op;
       this.result.commands.push(this.cmd);
+    } else {
+      const last = this.result.commands.at(-1);
+      if (last) last.groupOp = op;
     }
     this.units += 1;
     this.lastOp = op;
