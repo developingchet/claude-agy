@@ -25,6 +25,7 @@
 - A run that syncs Claude `ask` rules warns that they act as deny rules in headless Auto, where nobody can approve the action.
 - Under `--contain bwrap`, a contained agent could create `.git/commondir` and so send the next `git commit` on the host to a configuration and hooks of its own. `commondir`, `config.worktree` and the configuration files a repository includes from the workspace are read-only in the sandbox, and one that a run or a `--verify` command creates is moved aside and reported.
 - Client enforcement splits a `sed` script where sed does. A delimiter inside `[...]` or a label hid the file of a `w` command from an `Edit` deny rule, and `sed 's/[^/]*$//'` asked for approval. A script that GNU and BSD sed read differently asks.
+- Under client enforcement, `tar xf -- --to-command='...'` and `tar -W use-compress-program=...` ask under a `Bash(tar:*)` allow rule. The first took the value of `f` for the end of the options, and bsdtar reads `-W` as a long option. `-H`, `-L` and `-s` ask as well, since GNU tar and bsdtar read them differently.
 
 ## 0.1.5
 

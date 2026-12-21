@@ -255,11 +255,13 @@ const sqliteOptions = safeOptionsOnly(SAFE_OPTIONS.sqlite3);
 
 /** @type {ArgScanner} */
 function tarScanner(args) {
-  // The first argument may be a cluster without a dash: `tar xzf a.tgz`.
+  // The first argument may be a cluster without a dash: `tar xzf a.tgz`. The
+  // values of its letters follow it in order, whatever they look like.
   const [first = '', ...rest] = args;
   if (first === '' || first.startsWith('-')) return tarOptions(args);
-  const letters = [...first].map((c) => `-${c}`);
-  return tarOptions(letters) ?? tarOptions(rest);
+  const letters = [...first];
+  const values = letters.filter((c) => SAFE_OPTIONS.tar.valued?.includes(c)).length;
+  return tarOptions(letters.map((c) => `-${c}`)) ?? tarOptions(rest.slice(values));
 }
 
 /**

@@ -90,9 +90,11 @@ export function safeOptionsOnly(spec) {
 
 /** @type {Record<string, SafeOptions>} */
 export const SAFE_OPTIONS = {
+  // -W, -s, -H and -L are left out: GNU tar and bsdtar disagree on whether
+  // they take a value, and -W carries a long option in bsdtar.
   tar: {
-    short: 'cxtrudAvzjJZakpPshlmoOwWUBGinRS',
-    valued: 'bCfgHKLNVX',
+    short: 'cxtrudAvzjJZakpPhlmoOwUBGinRS',
+    valued: 'bCfgKNVX',
     long: `create extract get list append update diff compare delete concatenate catenate verbose gzip gunzip ungzip
       bzip2 xz lzip lzma lzop zstd compress uncompress auto-compress file= directory= exclude= exclude-from= exclude-vcs
       exclude-vcs-ignores exclude-backups exclude-caches exclude-caches-all exclude-caches-under exclude-ignore=
