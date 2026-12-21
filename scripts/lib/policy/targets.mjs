@@ -274,7 +274,7 @@ function fileOperands(words, program, shell) {
   if (program === 'cat' || program === 'head' || program === 'tail') {
     return plainOperands(words, program === 'cat' ? new Set() : COUNT_OPTIONS).map((word) => ({ tool: 'Read', word }));
   }
-  if (program !== 'sed' && program !== 'gsed') return null;
+  if (program !== 'sed') return null;
   const sed = parseSedArgs(words.map((w) => w.value));
   const read = [...sed.scriptFiles, ...sed.files].filter((k) => words[k]);
   return [

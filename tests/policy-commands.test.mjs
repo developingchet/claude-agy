@@ -95,6 +95,33 @@ test('options that run a command are found in every spelling', () => {
   assert.equal(compileForAgy('Bash(rg TODO src)', { ...POSIX, list: 'allow' }).ok, true);
 });
 
+test('GNU programs are modelled under their Homebrew names', () => {
+  check([
+    ['Bash(gfind:*)', ['gfind . -delete', 'gfind . -exec touch x \\;', 'gfind $X']],
+    ['Bash(gtar:*)', ["gtar -xf a --to-command='touch x'", 'gtar -cf a.tar *']],
+    ['Bash(gtimeout:*)', ['gtimeout 5 rm x', 'gtimeout 5 bash -c id']],
+    ['Bash(gxargs:*)', ['gxargs rm', 'gxargs gfind .']],
+    ['Bash(genv:*)', ['genv A=1 rm x', 'genv -S "rm x"']],
+    ['Bash(gsed:*)', ["gsed '1e touch x' a"]],
+    ['Bash(gmake:*)', ['gmake SHELL=./x']],
+    ['Bash(gsort:*)', ['gsort --compress-program=./x a']],
+    ['Bash(gsplit:*)', ["gsplit --filter='touch x' a"]],
+    ['Bash(gnice:*) + Bash(gnohup:*) + Bash(gstdbuf:*) + Bash(gtime:*) + Bash(gchroot:*)', ['gnice rm x', 'gnohup rm x', 'gstdbuf -oL rm x', 'gtime rm x', 'gchroot . rm x']],
+    ['Bash(ls:*)', ['gtimeout 5 ls', 'gnice ls']],
+    ['Bash(find:*)', ['gfind . -type f']],
+  ], 'ask');
+  check([
+    ['Bash(gfind:*)', ["gfind . -name '*.js'"]],
+    ['Bash(gtar:*)', ['gtar czf a.tgz src']],
+    ['Bash(gtimeout 5 ls:*)', ['gtimeout 5 ls -l']],
+    ['Bash(gsed:*)', ['gsed -n p a']],
+    ['Bash(grep:*) + Bash(gid:*)', ['grep x a', 'gid x']],
+  ], 'allow');
+  assert.equal(decision('gtimeout 5 rm -rf x', { deny: ['Bash(rm *)'] }), 'deny', 'a deny rule sees what the launcher runs');
+  const rules = { allow: ['Bash(gcat:*)', 'Bash(ghead:*)', 'Bash(gtail:*)', 'Bash(gtee:*)'], deny: ['Read(./private.txt)', 'Edit(./private.txt)'] };
+  for (const program of ['gcat', 'ghead', 'gtail', 'gtee']) assert.equal(decision(`${program} private.txt`, rules), 'deny', program);
+});
+
 test('arguments xargs adds are unknown to a guarded program', () => {
   check([
     ['Bash(echo:*) + Bash(find:*)', ['echo . -delete | xargs find']],

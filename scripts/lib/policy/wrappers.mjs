@@ -13,7 +13,7 @@ import {
 } from './dispatch.mjs';
 import { analyseInterpreter } from './interpreters.mjs';
 import { walkOptions } from './options.mjs';
-import { canonicalProgram, interpreterFamily } from './programs.mjs';
+import { interpreterFamily, modelledProgram, programBaseName } from './programs.mjs';
 
 const MAX_HOPS = 16;
 /** A launcher found through PATH or in a directory only the system writes. */
@@ -26,13 +26,13 @@ const ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
  * @property {number} start argv index of the launcher
  * @property {number} inner argv index where the launched command starts
  * @property {boolean} strip Claude Code strips this launcher before matching rules; never
- *   set for one started by a path of its own, which can be any program
+ *   set for one started by a path of its own, which can be any program, or by another name
  */
 
 /**
  * @typedef {object} Unwrapped
  * @property {Layer[]} layers launchers in order, outermost first
- * @property {string} program canonical name of the program that finally runs
+ * @property {string} program name the program that finally runs is modelled by
  * @property {number} programIndex
  * @property {number} controlEnd last argv index that decides which code runs
  * @property {boolean} complete false when argv ends before the control prefix does
@@ -169,7 +169,7 @@ function applyLauncher(spec, argv, i, name, partial) {
     return { kind: 'inline', reason: `${name} runs its arguments as code`, code: { text: argv.slice(j).join(' '), shell: name === 'invoke-expression' ? 'powershell' : 'posix' } };
   }
   if (name === 'call' && argv.slice(j).some((a) => a.includes('%'))) return { kind: 'inline', reason: 'call expands variables a second time' };
-  const strip = Boolean(spec.strip) && SYSTEM_LAUNCHER_RE.test(argv[i]) && (name !== 'xargs' || j === i + 1);
+  const strip = Boolean(spec.strip) && SYSTEM_LAUNCHER_RE.test(argv[i]) && programBaseName(argv[i]) === name && (name !== 'xargs' || j === i + 1);
   return { kind: 'wrapper', next: j, strip, env };
 }
 
@@ -322,7 +322,7 @@ export function unwrapCommand(argv, opts = {}) {
       out.reasons.push('no program is named');
       return out;
     }
-    const name = canonicalProgram(argv[i], shell);
+    const name = modelledProgram(argv[i], shell);
     const step = analyseStep(argv, i, name, shell, partial, out);
     if (step.kind === 'wrapper') {
       out.layers.push({ name, start: i, inner: step.next, strip: step.strip });

@@ -1,7 +1,7 @@
 // Programs that read commands from their standard input. An allow rule names
 // the arguments of such a program, not what a pipe or a redirection feeds it.
 
-import { canonicalProgram } from './programs.mjs';
+import { modelledProgram } from './programs.mjs';
 import { unwrapCommand } from './wrappers.mjs';
 
 /** @typedef {import('./words.mjs').SimpleCommand} SimpleCommand */
@@ -42,7 +42,7 @@ export function readerOfFedCommands(parsed, index) {
   const { shell } = parsed;
   if (!cmd.argv.length) return null;
   const u = unwrapCommand(cmd.argv, { shell });
-  const started = [u.program, ...u.layers.map((l) => canonicalProgram(cmd.argv[l.inner] ?? '', shell))];
+  const started = [u.program, ...u.layers.map((l) => modelledProgram(cmd.argv[l.inner] ?? '', shell))];
   const reader = started.find((name) => COMMAND_READERS.has(name));
   if (!reader) return null;
   const earlier = parsed.commands.slice(0, index);

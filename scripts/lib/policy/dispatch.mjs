@@ -388,7 +388,6 @@ export const DANGEROUS_ARGS = {
   sftp: sshLike(SAFE_OPTIONS.sftp),
   zip: (args) => (args.some((a) => /^-[^-]*TT/.test(a)) ? 'zip -TT runs a command' : zipOptions(args)),
   sed: sedScanner,
-  gsed: sedScanner,
   vim: vimScanner,
   vi: vimScanner,
   nvim: vimScanner,
