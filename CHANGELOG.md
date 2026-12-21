@@ -15,6 +15,7 @@
 - Read and Edit deny and ask rules apply to the files given to `cat`, `head`, `tail`, `sed` and the PowerShell file cmdlets under client enforcement, as in Claude Code, and the file `time -o` writes needs an Edit rule. `Bash(cat:*)` allowed reading a file that `Read(...)` denies.
 - Client enforcement anchors `/path` rules of project settings at the working directory, as Claude Code and permission sync do. `Edit(/vault/**)` in a project protected `.claude/vault` instead of `vault`.
 - A user settings or `agy-projects.json` file that exists but cannot be parsed refuses the run (exit `1`) with the file and the reason. One trailing comma turned configured containment, client enforcement, permission sync and budgets off with only a warning. `doctor` still works and reports the file.
+- `--allow-unsandboxed=<value>` is a usage error. `--allow-unsandboxed=false` turned the option on.
 
 ## 0.1.5
 
