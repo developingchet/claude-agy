@@ -273,6 +273,51 @@ test('53. killProcessTree leaves an exited child alone, and kill-pid/kill-pids r
   }
 });
 
+// Stands in for a POSIX process group whose leader ends on SIGTERM and whose
+// other member may ignore it, so the signals are checked on every host.
+function fakeGroup({ memberIgnoresTerm }) {
+  const child = { pid: 4242, exitCode: null, signalCode: null, kill() {} };
+  const signals = [];
+  let member = true;
+  const kill = (pid, signal) => {
+    if (pid !== -child.pid) throw new Error(`unexpected signal ${signal} to ${pid}`);
+    if (child.signalCode !== null && !member) throw Object.assign(new Error('no such process'), { code: 'ESRCH' });
+    if (signal === 0) return true;
+    signals.push(signal);
+    if (signal === 'SIGKILL' || !memberIgnoresTerm) member = false;
+    child.signalCode ??= signal;
+    return true;
+  };
+  return { child, signals, kill };
+}
+
+test('a stop on Linux or macOS kills a group member that ignores SIGTERM after the leader has exited', async (t) => {
+  const group = fakeGroup({ memberIgnoresTerm: true });
+  const mocked = t.mock.method(process, 'kill', group.kill);
+  await killProcessTree(group.child, 'linux');
+  assert.deepEqual(group.signals, ['SIGTERM', 'SIGKILL']);
+
+  const clean = fakeGroup({ memberIgnoresTerm: false });
+  mocked.mock.mockImplementation(clean.kill);
+  await killProcessTree(clean.child, 'linux');
+  assert.deepEqual(clean.signals, ['SIGTERM'], 'a group that ended gets no second signal');
+});
+
+test('a descendant that ignores SIGTERM does not outlive a stop', { skip: process.platform === 'win32' && 'needs POSIX signals' }, async () => {
+  const member = "process.on('SIGTERM', () => {}); process.stdout.write('ready'); setInterval(() => {}, 1000);";
+  const leader = `const c = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(member)}], { stdio: ['ignore', 'pipe', 'ignore'] });
+    c.stdout.once('data', () => process.stdout.write(String(c.pid)));`;
+  const child = spawn(process.execPath, ['-e', leader], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  const pid = Number(await new Promise((resolve) => { child.stdout.once('data', resolve); }));
+  try {
+    assert.equal(isPidAlive(pid), true);
+    await killProcessTree(child);
+    assert.equal(await waitForCondition(() => !isPidAlive(pid), 5000), true);
+  } finally {
+    if (isPidAlive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+  }
+});
+
 test('only definitive absence confirms a stopped PID', async () => {
   const { confirmedGone } = await import('../scripts/lib/cmd-kill.mjs');
   for (const code of ['ESRCH', 'EPERM', 'EACCES', 'EINVAL', 'UNKNOWN']) {
