@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { compileForAgy, evaluate } from '../scripts/lib/policy/index.mjs';
+import { unknownOption } from '../scripts/lib/policy/safe-options.mjs';
 import { parseSedArgs, readSedScript } from '../scripts/lib/policy/sed.mjs';
 
 const POSIX = { cwd: '/home/u/proj', home: '/home/u', settingsDir: '/home/u/proj', platform: /** @type {const} */ ('posix') };
@@ -210,12 +211,12 @@ test('gdb, sqlite3 and the ssh clients ask for options and commands that can run
     ['Bash(scp:*)', ['scp -o StrictHostKeyChecking=no -oBatchMode=yes -i k a b:', "scp -o 'ServerAliveInterval 5' a b:", 'scp -J jump a b:']],
     ['Bash(sftp:*)', ['sftp -P 22 h', 'sftp h:a b']],
     ['Bash(sqlite3:*)', [
-      'sqlite3 a.db .tables', 'sqlite3 a.db ".schema t"', 'sqlite3 a.db ".separator |" "select a.short, b.shell from a"', 'sqlite3 .cache/a.db "select edited from t"',
+      'sqlite3 a.db .tables', 'sqlite3 a.db ".schema t"', 'sqlite3 a.db ".separator ," "select a.short, b.shell from a"', 'sqlite3 .cache/a.db "select edited from t"',
       'sqlite3 a.db ".import data.csv t"', 'sqlite3 -json a.db .dump',
     ]],
   ], 'allow');
   const unsafe = ['ssh -I ./x h', 'ssh -oSecurityKeyProvider=x h'];
-  for (const line of unsafe) assert.match(evaluate(line, { allow: ['Bash(ssh:*)'] }, POSIX).reasons[0], /can (?:name a program to run|run a program)/, line);
+  for (const line of unsafe) assert.match(evaluate(line, { allow: ['Bash(ssh:*)'] }, POSIX).reasons[0], /not known to run nothing/, line);
 });
 
 test('a parameter of a file cmdlet never hides the file it is followed by', () => {
@@ -230,4 +231,60 @@ test('a parameter of a file cmdlet never hides the file it is followed by', () =
     'gc a.txt -ErrorAction SilentlyContinue -Tail 5', 'gc a.txt -Enc utf8', 'gc -TotalCount 3 a.txt, b.txt', 'Set-Content -Path a.txt -Value private.txt -Force',
   ]) assert.equal(decision(line, rules, WIN), 'allow', line);
   assert.equal(decision('gc -NoSuchParameter x a.txt', { allow: rules.allow }, WIN), 'allow', 'without a file rule nothing is asked');
+});
+
+test('an option that is not known to be harmless is asked about', () => {
+  check([
+    ['Bash(gdb:*)', ['gdb -eix f a', 'gdb -eiex x a', 'gdb --early-init-command=f a', 'gdb -early-init-eval-command x a', 'gdb -no-such-option a', 'gdb -core --args -ex x']],
+    ['Bash(sqlite3:*)', ['sqlite3 a.db ".once -e"', 'sqlite3 a.db ".once -x"', 'sqlite3 a.db ".output -e"', 'sqlite3 a.db ".excel"', 'sqlite3 a.db ".nosuch"', 'sqlite3 a.db ".separator |"', 'sqlite3 -no-such-option a.db .tables']],
+    ['Bash(tar:*)', ['tar -T list -cf a.tar', 'tar cfI a.tar ./x b', 'tar --no-such-option -cf a b', 'tar -cM b']],
+    ['Bash(rsync:*)', ['rsync -ave ./x a b:', 'rsync --rsh=x a b:', 'rsync -M--x a b:', 'rsync --config=x a b:']],
+    ['Bash(make:*)', ['make -f x.mk', 'make -I dir', 'make CC=./x', "make V='$(shell id)'", "make V!='id'", 'make -E x', 'make --no-such-option']],
+    ['Bash(vim:*)', ['vim -i file a', 'vim -W out a', 'vim --servername x a', 'vim +x a']],
+    ['Bash(zip:*)', ['zip -r a.zip b -TT ./x', 'zip --unzip-command ./x a.zip b', 'zip --no-such-option a.zip b']],
+    ['Bash(sort:*)', ['sort --no-such-option a']],
+    ['Bash(rg:*)', ['rg --no-such-option a', 'rg -e -- --pre=./x a']],
+    ['Bash(go test:*)', ['go test -vettool=./x ./...', 'go test -exec ./x ./...', 'go test -overlay=x.json ./...', 'go test -no-such-flag ./...']],
+    ['Bash(go build:*)', ['go build -ldflags=-extld=./x .', "go build -ldflags '-s -extld ./x' .", 'go build -toolexec ./x .']],
+    ['Bash(git pull:*)', ['git pull -s x', 'git pull --strategy=x']],
+    ['Bash(git push:*)', ['git push --rece=x', 'git push --no-such-option']],
+    ['Bash(git archive:*)', ['git archive --remote=x HEAD']],
+    ['Bash(git config:*)', ['git config credential.x.helper y', 'git config set gpg.program ./x', 'git config no.such ./x']],
+    ['Bash(git filter-branch:*)', ['git filter-branch --tree-filter x HEAD']],
+  ], 'ask');
+  assert.equal(unknownOption(['-ab', '-c3', '--one', '--two', 'v', '--', '-z'], { short: 'ab', valued: 'c', long: 'one two=' }), null);
+  assert.equal(unknownOption(['-az'], { short: 'a' }), '-az');
+  assert.equal(unknownOption(['--two', '--', '-z'], { long: 'two=' }), '-z', 'a value is not the end of the options');
+  assert.equal(unknownOption(['--no-one'], { long: 'one' }), null);
+});
+
+test('everyday command lines of these programs need no approval', () => {
+  check([
+    ['Bash(gdb:*)', ['gdb ./a.out', 'gdb --args ./a.out -x y', 'gdb -tui -p 1']],
+    ['Bash(sqlite3:*)', ['sqlite3 -header -column a.db "select * from t"', 'sqlite3 a.db ".mode csv" ".headers on" "select 1"', 'sqlite3 a.db ".backup b.db"', 'sqlite3 a.db ".indexes t"', 'sqlite3 -separator , a.db .schema']],
+    ['Bash(tar:*)', ['tar xzf a.tgz', 'tar -xzvf a.tgz -C out --strip-components=1', "tar --exclude='*.o' -czf a.tgz src", 'tar tvf a.tar', 'tar -cJf a.txz -- src', 'tar --no-same-owner -xf a.tar', 'tar --zstd -cf a.zst b']],
+    ['Bash(rsync:*)', ['rsync -avz --delete a/ b:/c/', 'rsync -aP --exclude node_modules a b', 'rsync -rtvn --stats a b', 'rsync -a --no-perms --info=progress2 a b']],
+    ['Bash(scp:*)', ['scp a.txt host:b', 'scp -rp -P 2222 a host:', 'scp -C -i key a host:']],
+    ['Bash(ssh:*)', ['ssh host', 'ssh -p 22 -i key -N -L 8080:localhost:80 host']],
+    ['Bash(make:*)', ['make', 'make -j8 all', 'make -j 8 -C sub test', 'make V=1 build', 'make DESTDIR=/tmp/x PREFIX=/usr install', 'make -n', 'make --silent -k clean']],
+    ['Bash(vim:*)', ['vim a b', 'vim -d a b', 'vim -p a b', 'vim --clean a']],
+    ['Bash(zip:*)', ['zip -r a.zip src', "zip -rq9 a.zip src -x '*.o'", 'zip -j a.zip b/c', 'zip -T a.zip']],
+    ['Bash(sort:*)', ['sort -t, -k2,2n -r a', 'sort -rn a', 'sort -h', 'sort --unique --field-separator=, a', 'sort -V -o out a']],
+    ['Bash(split:*)', ['split -b 10m a part-', 'split -d -n 4 a', 'split -1000 a']],
+    ['Bash(rg:*)', ['rg TODO', 'rg -n --hidden foo src', "rg -tjs -A3 -B 2 'a b'", 'rg -il --no-ignore x', 'rg -uu --files', 'rg -- --pre src', 'rg --json -e a -e b']],
+    ['Bash(fd:*)', ['fd', 'fd -HI name src', 'fd -e js -E dist', 'fd --type f --max-depth 2']],
+    ['Bash(go test:*)', ['go test ./...', 'go test -race -count=1 -run TestX -v ./pkg', 'go test -coverprofile=c.out ./...', 'go test ./... -args -custom x']],
+    ['Bash(go build:*)', ['go build -o bin/x ./cmd/x', "go build -ldflags '-s -w -X main.version=1.2' .", 'go build -ldflags=-w -tags netgo -trimpath .']],
+    ['Bash(go run ./cmd/x:*)', ['go run ./cmd/x -exec y --custom']],
+    ['Bash(go mod:*)', ['go mod tidy', 'go mod download -json']],
+    ['Bash(git fetch:*)', ['git fetch', 'git fetch --all --prune', 'git fetch origin main --depth=1', 'git fetch --no-tags -q']],
+    ['Bash(git pull:*)', ['git pull --rebase origin main', 'git pull --ff-only', 'git pull --no-rebase']],
+    ['Bash(git push:*)', ['git push -u origin main', 'git push --force-with-lease', 'git push origin --delete x', 'git push --tags --no-verify']],
+    ['Bash(git clone:*)', ['git clone --depth=1 --branch v1 https://example.com/a.git b', 'git clone --filter=blob:none x']],
+    ['Bash(git rebase:*)', ['git rebase --continue', 'git rebase -i HEAD~3', 'git rebase --onto main a b --autostash', 'git rebase --abort']],
+    ['Bash(git grep:*)', ['git grep -n foo', "git grep -il --untracked 'a b' -- src", 'git grep -E -3 x HEAD']],
+    ['Bash(git archive:*)', ['git archive --format=tar.gz -o a.tgz HEAD', 'git archive --prefix=x/ HEAD']],
+    ['Bash(git ls-remote:*)', ['git ls-remote --heads origin', 'git ls-remote --tags']],
+    ['Bash(git config:*)', ['git config --list', 'git config user.name', 'git config user.name "A B"', 'git config --get remote.origin.url', 'git config --local core.autocrlf false', 'git config branch.main.remote origin']],
+  ], 'allow');
 });
