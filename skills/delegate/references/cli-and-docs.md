@@ -174,6 +174,8 @@ Precedence (highest to lowest):
 5. User `~/.claude/settings.json` `pluginConfigs`
 6. Built-in defaults
 
+A user settings or `agy-projects.json` file that exists but cannot be read or parsed refuses every run (exit `1`), because containment, enforcement, permission sync and budgets set in it would be lost. `doctor` still works and reports the file. A project settings file that cannot be parsed is skipped with a warning.
+
 The user-owned preset accepts `default_model`, `default_effort`, `max_tokens`, `max_cost`,
 `min_quota`, `review_concurrency` (1–6) and `review_max_diff_chars` (2000–400000).
 Explicit review flags override these two review defaults. Check active sources with

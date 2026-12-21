@@ -336,15 +336,16 @@ function validateBooleanValue(raw, label) {
   fail(`Invalid boolean value for ${label}: ${String(raw)}`);
 }
 
-function readPluginSettingsFile(filePath, warnings) {
+/**
+ * @param {string} filePath
+ * @returns {{ doc: Record<string, any> | null, problem: string | null }}
+ */
+function readPluginSettingsFile(filePath) {
   const res = readJsonSafe(filePath, { requireObject: true });
-  if (!res.ok) {
-    if (res.error === 'PARSE_ERROR') warnings.push(`Malformed JSON in plugin settings file ${filePath}: ${res.message}`);
-    else if (res.error === 'INVALID_TYPE') warnings.push(`Invalid plugin settings file ${filePath}: expected JSON object`);
-    else warnings.push(`Failed to read plugin settings file ${filePath}: ${res.message}`);
-    return null;
-  }
-  return res.exists && !res.empty ? res.data : null;
+  if (res.ok) return { doc: res.exists && !res.empty ? res.data : null, problem: null };
+  if (res.error === 'PARSE_ERROR') return { doc: null, problem: `Malformed JSON in plugin settings file ${filePath}: ${res.message}` };
+  if (res.error === 'INVALID_TYPE') return { doc: null, problem: `Invalid plugin settings file ${filePath}: expected JSON object` };
+  return { doc: null, problem: `Failed to read plugin settings file ${filePath}: ${res.message}` };
 }
 
 function extractPluginConfigOptions(parsed) {
@@ -365,9 +366,15 @@ function extractPluginConfigOptions(parsed) {
 }
 
 /**
- * @param {{ cwd?: string, env?: NodeJS.ProcessEnv, homeDir?: string | null, includeProjectSettings?: boolean }} [options]
+ * Resolve the plugin options from the user settings, the project presets, the
+ * project settings and the environment. A user settings or preset file that
+ * exists but cannot be read may set containment, enforcement, permission sync
+ * or a budget, so it is an error; `diagnostic` reports it as a warning for
+ * commands that start no run. A project file can only tighten and is skipped
+ * with a warning.
+ * @param {{ cwd?: string, env?: NodeJS.ProcessEnv, homeDir?: string | null, includeProjectSettings?: boolean, diagnostic?: boolean }} [options]
  */
-export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, homeDir, includeProjectSettings = true } = {}) {
+export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, homeDir, includeProjectSettings = true, diagnostic = false } = {}) {
   const effectiveHome = homeDir ?? getEffectiveHomeDir(env);
   const warnings = [];
   const sources = [];
@@ -580,7 +587,14 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
   }
 
   for (const layer of fileLayers) {
-    const doc = readPluginSettingsFile(layer.filePath, warnings);
+    const { doc, problem } = readPluginSettingsFile(layer.filePath);
+    if (problem) {
+      const ownFile = layer.kind === 'user' || layer.kind === 'preset';
+      if (ownFile && !diagnostic) {
+        fail(`${problem}. The run was refused because containment, enforcement, permission sync and budgets set in this file would be ignored. Hint: Fix or remove the file.`);
+      }
+      warnings.push(ownFile ? `${problem}. Every run is refused until the file is fixed or removed.` : problem);
+    }
     if (!doc) continue;
     if (layer.kind === 'preset') {
       const exact = Object.keys(doc).find(key => path.isAbsolute(key) && normPath(path.resolve(key)) === normPath(path.resolve(cwd)));

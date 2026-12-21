@@ -73,24 +73,25 @@ export function translateClaudePermissionRule(rule, {
  * @property {string[]} deny
  * @property {string[]} sources
  * @property {string[]} warnings
+ * @property {string[]} errors user and managed settings files that exist but cannot be read
  * @property {UnenforcedRule[]} unenforced deny and ask rules Antigravity cannot apply as written
  * @property {{roots: number, entries_scanned: number, capped: boolean}} expansion
  */
 
 /**
  * @param {string} filePath
- * @param {string[]} warnings
+ * @param {string[]} problems receives why an existing file could not be read
  * @returns {Record<string, any>|null}
  */
-function readJsonSettingsSafe(filePath, warnings) {
+function readJsonSettingsSafe(filePath, problems) {
   const res = readJsonSafe(filePath, { requireObject: true });
   if (!res.ok) {
     if (res.error === 'PARSE_ERROR') {
-      warnings.push(`Malformed JSON in Claude settings file ${filePath}: ${res.message}`);
+      problems.push(`Malformed JSON in Claude settings file ${filePath}: ${res.message}`);
     } else if (res.error === 'INVALID_TYPE') {
-      warnings.push(`Invalid Claude settings file ${filePath}: expected JSON object`);
+      problems.push(`Invalid Claude settings file ${filePath}: expected JSON object`);
     } else {
-      warnings.push(`Failed to read Claude settings file ${filePath}: ${res.message}`);
+      problems.push(`Failed to read Claude settings file ${filePath}: ${res.message}`);
     }
     return null;
   }
@@ -134,7 +135,7 @@ export function loadClaudePermissions({
   const normMode = String(mode ?? 'off').trim().toLowerCase();
   if (normMode === 'off') {
     return {
-      mode: 'off', allow: [], ask: [], deny: [], sources: [], warnings: [], unenforced: [],
+      mode: 'off', allow: [], ask: [], deny: [], sources: [], warnings: [], errors: [], unenforced: [],
       expansion: { roots: 0, entries_scanned: 0, capped: false },
     };
   }
@@ -144,6 +145,8 @@ export function loadClaudePermissions({
 
   /** @type {string[]} */
   const warnings = [];
+  /** @type {string[]} */
+  const errors = [];
   /** @type {string[]} */
   const sources = [];
   /** @type {Set<string>} */
@@ -202,7 +205,7 @@ export function loadClaudePermissions({
     if (seenPaths.has(key)) continue;
     seenPaths.add(key);
 
-    const doc = readJsonSettingsSafe(filePath, warnings);
+    const doc = readJsonSettingsSafe(filePath, kind === 'project' ? warnings : errors);
     if (!doc) continue;
     const perms = doc.permissions;
     if (!perms || typeof perms !== 'object' || Array.isArray(perms)) continue;
@@ -287,6 +290,7 @@ export function loadClaudePermissions({
     deny: [...denySet],
     sources,
     warnings,
+    errors,
     unenforced,
     expansion: { roots: expandRoots.length, entries_scanned: expansion.entriesScanned, capped: expansion.capped },
   };

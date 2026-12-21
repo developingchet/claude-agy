@@ -14,6 +14,7 @@
 - Client enforcement resolves a redirection target where a `cd` earlier in the command left the shell. `cd .. && echo x >> notes.txt` was judged as a file in the workspace.
 - Read and Edit deny and ask rules apply to the files given to `cat`, `head`, `tail`, `sed` and the PowerShell file cmdlets under client enforcement, as in Claude Code, and the file `time -o` writes needs an Edit rule. `Bash(cat:*)` allowed reading a file that `Read(...)` denies.
 - Client enforcement anchors `/path` rules of project settings at the working directory, as Claude Code and permission sync do. `Edit(/vault/**)` in a project protected `.claude/vault` instead of `vault`.
+- A user settings or `agy-projects.json` file that exists but cannot be parsed refuses the run (exit `1`) with the file and the reason. One trailing comma turned configured containment, client enforcement, permission sync and budgets off with only a warning. `doctor` still works and reports the file.
 
 ## 0.1.5
 
