@@ -32,6 +32,7 @@
 - Under client enforcement, Read and Edit rules recognize another spelling of a file in a command. On Windows `gc secret.txt.`, `gc 'secret.txt::$DATA'`, `FileSystem::` and `/cygdrive/c/` paths, and on macOS and Windows drives under WSL a name in another letter case, passed a deny rule for `secret.txt`. A drive-relative, 8.3, network or provider-qualified name asks when a deny or ask path rule could cover it.
 - A wildcard in a command (`cat src/*.js`) asks only when it can match a file that a deny or ask path rule covers, not beside any such rule.
 - A directory with brackets in its name no longer hides the rest of a path from Read and Edit rules (`cat 'a[1]/../.env'`).
+- A run that is stopped waits until every process the agent started has been ended before it restores refused writes. A program that ignored the stop signal could write again after the restore.
 
 ## 0.1.5
 

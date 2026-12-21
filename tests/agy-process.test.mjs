@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
-import { EXIT, classifyOutcome, killProcessTree } from '../scripts/agy.mjs';
+import { EXIT, classifyOutcome, killProcessTree, runAgyTurn } from '../scripts/agy.mjs';
+import { runAgyAcpTurn } from '../scripts/lib/acp.mjs';
 import {
   isPidAlive,
   runWrapperAsync,
@@ -271,6 +272,31 @@ test('53. killProcessTree leaves an exited child alone, and kill-pid/kill-pids r
   } finally {
     if (isPidAlive(sleeper.pid)) { try { process.kill(sleeper.pid, 'SIGKILL'); } catch {} }
   }
+});
+
+test('a stopped turn ends only after the kill of its process group has finished', { timeout: 20000 }, async () => {
+  let ended = false;
+  const slowKill = async (/** @type {import('node:child_process').ChildProcess} */ child) => {
+    child.kill('SIGKILL');
+    await new Promise((resolve) => { child.once('close', resolve); });
+    await new Promise((resolve) => { setTimeout(resolve, 700); });
+    ended = true;
+  };
+  const hang = ['-e', 'setInterval(() => {}, 1000)'];
+
+  const acp = await runAgyAcpTurn({
+    agyInvocation: { command: process.execPath, prefixArgs: hang }, cwd: process.cwd(), promptText: 'x', timeoutMs: 200, killProcessTree: slowKill,
+  });
+  assert.equal(acp.timedOut, true);
+  assert.equal(ended, true, 'ACP');
+
+  ended = false;
+  const stream = await runAgyTurn(
+    { command: process.execPath, prefixArgs: hang }, [], 'x',
+    { readOnly: true, stallTimeout: 0, timeout: { outerWallMs: 200 } }, process.cwd(), process.env, { killProcessTree: slowKill },
+  );
+  assert.equal(stream.timedOut, true);
+  assert.equal(ended, true, 'stream-json');
 });
 
 // Stands in for a POSIX process group whose leader ends on SIGTERM and whose

@@ -59,6 +59,7 @@ const LIVE_AUTH_REQUIRED_RE = /Authentication required/i;
  * @property {import('./budget/usage.mjs').BudgetMeter | null} [budget]
  * @property {string[]} [readOnlyPaths]
  * @property {(pid: number, startedAtMs: number) => void} [onChildPid]
+ * @property {(child: import('node:child_process').ChildProcess) => Promise<void>} [killProcessTree]
  * @property {(conversationId: string, initEvent?: any) => void} [onInit]
  * @property {(ev: any, stepsSeen: number) => void} [onEvent]
  */
@@ -159,7 +160,7 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
     const triggerKill = () => {
       if (!killPromise) {
         if (promptGateTimer) { clearTimeout(promptGateTimer); promptGateTimer = null; }
-        killPromise = killProcessTree(child).finally(() => armDrainTimer());
+        killPromise = (hooks.killProcessTree ?? killProcessTree)(child).catch(() => {}).finally(() => armDrainTimer());
       }
       return killPromise;
     };
@@ -403,7 +404,9 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
       try { child.stdin?.destroy(); } catch {}
       try { child.stdout?.destroy(); } catch {}
       try { child.stderr?.destroy(); } catch {}
-      resolve(st);
+      // The CLI's exit ends its streams, but the rest of its process group may
+      // still be writing until the kill has finished.
+      void Promise.resolve(killPromise).then(() => resolve(st));
     };
 
     const onSignal = () => {

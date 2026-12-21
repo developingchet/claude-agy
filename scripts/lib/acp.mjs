@@ -1045,7 +1045,10 @@ export async function runAgyAcpTurn({
 
   return finalizeResult();
 
-  function finalizeResult() {
+  async function finalizeResult() {
+    // The CLI's exit ends its streams, but the rest of its process group may
+    // still be writing until the kill has finished.
+    await killPromise;
     st.stderr = getStderrSnapshot();
     const authInfo = extractAuthDetails(st.agyError, st.stderr);
     if (authInfo.authRequired) {
