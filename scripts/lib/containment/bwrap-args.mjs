@@ -15,7 +15,11 @@
 //      directories read-only;
 //   5. the CLI's own installation and the run's generated files read-only;
 //   6. the workspace and --add-dir directories read-write;
-//   7. read-only overlays last, so nothing mounted before can make them
+//   7. every directory between a read-write mount and a path the next step
+//      protects, bound onto itself: a mount stops a rename of the mounted
+//      entry but not of the directories above it, and the agent could put a
+//      directory of its own at the name of a renamed parent;
+//   8. read-only overlays last, so nothing mounted before can make them
 //      writable: the protected configuration inside the state directories
 //      (an empty read-only tmpfs where a directory does not exist yet), the
 //      CLI's installation where it lies inside a state directory, the
@@ -104,6 +108,29 @@ function emptyReadOnlyDir(args, dir) {
 }
 
 /**
+ * The directories strictly between a read-write mount and the protected paths
+ * below it, parents first. Each one becomes a mount point, so that renaming or
+ * removing it fails with EBUSY.
+ *
+ * @param {Mount[]} writable
+ * @param {string[]} protectedPaths
+ * @returns {Mount[]}
+ */
+function parentMounts(writable, protectedPaths) {
+  /** @type {Map<string, string>} */
+  const found = new Map();
+  for (const p of unique(protectedPaths)) {
+    for (const m of writable) {
+      if (!p.startsWith(`${m.dest}/`)) continue;
+      for (let dir = path.posix.dirname(p); dir.length > m.dest.length; dir = path.posix.dirname(dir)) {
+        found.set(dir, path.posix.join(m.source, path.posix.relative(m.dest, dir)));
+      }
+    }
+  }
+  return [...found].map(([dest, source]) => ({ source, dest })).sort((a, b) => (a.dest < b.dest ? -1 : 1));
+}
+
+/**
  * @param {BwrapLayout} layout
  * @param {string[]} program  Command and arguments to run inside.
  * @returns {string[]}
@@ -116,6 +143,16 @@ export function buildBwrapArgs(layout, program) {
   for (const m of uniqueMounts(layout.configMounts)) args.push('--ro-bind-try', m.source, m.dest);
   for (const p of unique([...layout.runtimePaths, ...layout.readOnlyPaths])) args.push('--ro-bind', p, p);
   for (const dir of unique(layout.writableDirs)) args.push('--bind', dir, dir);
+  const writable = [...uniqueMounts(layout.stateMounts), ...unique(layout.writableDirs).map((dir) => ({ source: dir, dest: dir }))];
+  const emptyDirs = [...layout.protectedEmptyDirs, ...(layout.gitProtectEmptyDirs ?? [])];
+  const aboveEmptyDirs = new Set(parentMounts(writable, emptyDirs).map((m) => m.dest));
+  const overlaid = [...layout.protectedMounts, ...(layout.installMounts ?? []), ...layout.configMounts].map((m) => m.dest);
+  for (const m of parentMounts(writable, [...overlaid, ...layout.gitProtectPaths, ...emptyDirs])) {
+    // bubblewrap creates the mount point of an empty overlay with its missing
+    // parents; creating them here lets the bind find them.
+    if (aboveEmptyDirs.has(m.dest)) args.push('--dir', m.dest);
+    args.push('--bind-try', m.source, m.dest);
+  }
   for (const m of uniqueMounts(layout.protectedMounts)) args.push('--ro-bind-try', m.source, m.dest);
   for (const dir of unique(layout.protectedEmptyDirs)) emptyReadOnlyDir(args, dir);
   for (const m of uniqueMounts(layout.installMounts ?? [])) args.push('--ro-bind', m.source, m.dest);

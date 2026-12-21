@@ -120,6 +120,7 @@ test('containInvocation mounts in a fixed order with read-only overlays after th
     '--ro-bind', '/tmp/claude-agy-settings-x', '/tmp/claude-agy-settings-x',
     '--bind', '/home/dev/src/app', '/home/dev/src/app',
     '--bind', '/home/dev/src/lib', '/home/dev/src/lib',
+    '--bind-try', '/home/dev/src/app/.git', '/home/dev/src/app/.git',
     '--ro-bind-try', '/home/dev/.gemini/config', '/home/dev/.gemini/config',
     '--perms', '0555', '--tmpfs', '/home/dev/.gemini/commands', '--remount-ro', '/home/dev/.gemini/commands',
     '--ro-bind-try', '/home/dev/src/app/.git/config', '/home/dev/src/app/.git/config',
@@ -1015,6 +1016,59 @@ test('under bubblewrap, missing hooks directories, the CLI installation and its 
     assert.equal(fs.existsSync(targets.config), false);
     assert.equal(fs.statSync(quarantine.quarantined[0].moved_to).mode & 0o777, 0o600);
     assert.equal(fs.readFileSync(targets.session, 'utf8'), 'planted', 'the rest of the state directory stays writable');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    removeTempDir(dir);
+  }
+});
+
+// Tries to rename each named directory and records the outcome.
+const RENAME_PROBE = `import fs from 'node:fs';
+const [result, ...dirs] = process.argv.slice(2);
+const out = {};
+for (const dir of dirs) {
+  try { fs.renameSync(dir, dir + '.moved'); out[dir] = 'renamed'; } catch (err) { out[dir] = err.code || 'error'; }
+}
+fs.writeFileSync(result, JSON.stringify(out));
+`;
+
+test('under bubblewrap, no directory above a protected path can be renamed', { skip: liveBwrap() ? false : 'bubblewrap with user namespaces is not available' }, () => {
+  const home = fs.mkdtempSync(path.join(os.homedir(), '.claude-agy-contain-'));
+  const state = path.join(home, '.gemini');
+  fs.mkdirSync(path.join(state, 'antigravity-cli'), { recursive: true });
+  fs.writeFileSync(path.join(state, 'antigravity-cli', 'settings.json'), '{}');
+  const dir = makeTempDir();
+  try {
+    const ws = path.join(dir, 'ws');
+    fs.mkdirSync(ws);
+    initGitRepo(ws, { 'a.txt': 'a\n', 'src/b.txt': 'b\n' });
+    runGit(ws, ['config', 'core.hooksPath', 'tools/git/hooks']);
+    fs.mkdirSync(path.join(dir, 'bin'));
+    const program = path.join(dir, 'bin', 'probe.mjs');
+    fs.writeFileSync(program, RENAME_PROBE);
+
+    const plan = prepareContainment({ mode: 'bwrap', profile: 'agy', env: {}, homeDir: home, realHome: home, platform: 'linux' });
+    const { guard } = captureRunRepoGuard(ws);
+    const wrap = createSpawnWrapper(plan, [ws], { gitProtectPaths: gitProtectPaths(guard), gitHookDirs: gitHookDirs(guard) });
+    const targets = {
+      git: path.join(ws, '.git'),
+      hooksParent: path.join(ws, 'tools', 'git'),
+      hooksGrandparent: path.join(ws, 'tools'),
+      state: path.join(state, 'antigravity-cli'),
+      ordinary: path.join(ws, 'src'),
+    };
+    const resultFile = path.join(ws, 'result.json');
+    const inv = wrap({ command: process.execPath, prefixArgs: [program], args: [resultFile, ...Object.values(targets)], cwd: ws, env: process.env });
+    const res = spawnSync(inv.command, inv.args, { env: inv.env, encoding: 'utf8', timeout: 30000 });
+    assert.equal(res.status, 0, res.stderr);
+    const seen = JSON.parse(fs.readFileSync(resultFile, 'utf8'));
+    assert.deepEqual(Object.fromEntries(Object.entries(targets).map(([k, p]) => [k, seen[p]])), {
+      git: 'EBUSY',
+      hooksParent: 'EBUSY',
+      hooksGrandparent: 'EBUSY',
+      state: 'EBUSY',
+      ordinary: 'renamed',
+    });
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
     removeTempDir(dir);

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Under `--contain bwrap`, a contained agent could rename a directory above a read-only path (`.git`, `~/.gemini/antigravity-cli`) and put its own copy, with its own hooks or settings, at the old name. Those directories are now mount points that cannot be renamed or removed inside the sandbox.
+
 ## 0.1.5
 
 ### Fixed
