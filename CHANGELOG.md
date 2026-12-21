@@ -17,6 +17,8 @@
 - A user settings or `agy-projects.json` file that exists but cannot be parsed refuses the run (exit `1`) with the file and the reason. One trailing comma turned configured containment, client enforcement, permission sync and budgets off with only a warning. `doctor` still works and reports the file.
 - `--allow-unsandboxed=<value>` is a usage error. `--allow-unsandboxed=false` turned the option on.
 - An answer or a failed tool step that contains the words "Authentication required" no longer ends the run with exit `11` and loses the answer. Only text outside AGY's JSON events, and the error of an event that is not a step, count as a sign-in prompt.
+- Many AGY subagents started at once no longer lose a run record. An AGY subagent without one is refused, where its task went to the Claude model before, for `agy:reviewer` without the read-only limits.
+- An approval dialog nobody answers no longer holds a client-enforced run after its answer timeout. The question counts as denied and a later answer is ignored.
 
 ## 0.1.5
 

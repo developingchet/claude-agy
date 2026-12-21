@@ -136,6 +136,7 @@ function createModHarness({
   let copyResult = { isCopied: true };
   let askAnswer = async () => { throw new Error('dismissed'); };
   let paneOpenResult = { isPlaced: true };
+  let hostAgents = [];
 
   const stateStore = new Map();
   const stateKey = (ref) => `${ref.plugin}::${ref.key}${ref.id ? `::${ref.id}` : ''}`;
@@ -192,6 +193,15 @@ function createModHarness({
       async register(spec) {
         registeredAgents.push(spec);
         return { agent: `agy:${spec.name}` };
+      },
+      async list() {
+        return hostAgents;
+      },
+    },
+    clock: {
+      after(ms, fn) {
+        const timer = setTimeout(fn, ms);
+        return { cancel: () => clearTimeout(timer) };
       },
     },
     command: {
@@ -438,6 +448,7 @@ function createModHarness({
     setAskAnswer(fn) { askAnswer = fn; },
     setPaneOpenResult(result) { paneOpenResult = result; },
     setCwd(nextCwd) { currentCwd = nextCwd; },
+    setHostAgents(agents) { hostAgents = agents; },
     dispatch,
     dispatchStream,
   };
@@ -1495,14 +1506,14 @@ async function runClientEnforcedTurn(h, dir, agentId, turnId) {
   return h.dispatchStream('turn.step', { agentId, turnId, index: 0, model: 'test' }, async function* () { throw new Error('core'); });
 }
 
-function clientEnforcedHarness(dir, extraEnv = {}) {
+function clientEnforcedHarness(dir, extraEnv = {}, options = {}) {
   const cfg = path.join(dir, 'claude-config');
   fs.mkdirSync(cfg, { recursive: true });
   fs.writeFileSync(path.join(cfg, 'settings.json'), JSON.stringify({ permissions: { deny: ['Bash(git push *)'] } }));
   return createModHarness({
     cwd: dir,
     tempDir: dir,
-    options: { enforcement: 'client', permission_answer_timeout: 30, sync_claude_permissions: 'deny-ask' },
+    options: { enforcement: 'client', permission_answer_timeout: 30, sync_claude_permissions: 'deny-ask', ...options },
     extraEnv: {
       CLAUDE_CONFIG_DIR: cfg,
       ProgramData: path.join(dir, 'no-managed'),
@@ -1965,4 +1976,62 @@ test('session totals survive eviction, follow-up turns and discarded state retri
   state = nextRunState(state, runs => ({ ...runs, a61: { ...completed(61), turnId: 'next', status: 'running', detail: null } }));
   state = nextRunState(state, runs => ({ ...runs, a61: { ...completed(2), agentId: 'a61', turnId: 'next' } }));
   assert.deepEqual(totals(), { tracked: 63, measured: 62, priced: 62, tokens: 1893, estimated_usd: 0.062, unresolved: 1 });
+});
+
+test('a run is recorded while many other agents write the shared state', async () => {
+  await withTempDir(async (dir) => {
+    const h = createModHarness({ cwd: dir, tempDir: dir });
+    const set = h.$.state.set;
+    let rivals = 25;
+    h.$.state.set = async (ref, value, opts) => {
+      if (ref.key === 'runs' && rivals > 0) {
+        rivals -= 1;
+        const current = await h.$.state.get(ref);
+        await set(ref, { ...current.value, [`rival-${rivals}`]: { agentId: `rival-${rivals}`, status: 'running' } });
+      }
+      return set(ref, value, opts);
+    };
+    await h.dispatch('agent.spawn', { subagentType: 'agy:reviewer', prompt: 'Review.', cwd: dir }, async () => ({ agentId: 'crowded-agent' }));
+    const { value: runs } = await h.$.state.get({ plugin: 'agy', key: 'runs' });
+    assert.equal(runs['crowded-agent']?.role, 'reviewer');
+    assert.equal(rivals, 0);
+    assert.ok(runs['rival-0'], 'a concurrent write is kept');
+  });
+});
+
+test('an AGY agent without a run record is refused instead of asking the Claude model', async () => {
+  await withTempDir(async (dir) => {
+    const h = createModHarness({ cwd: dir, tempDir: dir });
+    const step = (agentId, core) => h.dispatchStream('turn.step', { agentId, turnId: 'untracked-turn', index: 0, model: 'test' }, core);
+    const claude = async function* () { throw new Error('the Claude model was asked'); };
+
+    const set = h.$.state.set;
+    h.$.state.set = async () => { throw new Error('state unavailable'); };
+    await h.dispatch('agent.spawn', { subagentType: 'agy:reviewer', prompt: 'Review.', cwd: dir }, async () => ({ agentId: 'unrecorded-agent' }));
+    h.$.state.set = set;
+    assert.match((await step('unrecorded-agent', claude)).result.answer, /no record of the run\. No provider was launched/);
+
+    h.setHostAgents([{ id: 'earlier-agent', type: 'agy:reviewer' }, { id: 'claude-agent', type: 'general-purpose' }]);
+    assert.match((await step('earlier-agent', claude)).result.answer, /no record of the run/);
+
+    const own = async function* () { return { answer: 'from Claude' }; };
+    assert.equal((await step('claude-agent', own)).result.answer, 'from Claude');
+    h.$.agent.list = async () => { throw new Error('not available'); };
+    assert.equal((await step('unlisted-agent', own)).result.answer, 'from Claude');
+    assert.equal(h.processSpawns.length, 0);
+  });
+});
+
+test('an approval dialog nobody answers does not hold the run past the deadline', async () => {
+  await withTempDir(async (dir) => {
+    const h = clientEnforcedHarness(dir, {}, { permission_answer_timeout: 1 });
+    let answerLate = (/** @type {string} */ _label) => {};
+    h.setAskAnswer(() => new Promise((resolve) => { answerLate = resolve; }));
+    const step = await runClientEnforcedTurn(h, dir, 'silent-agent', 'silent-turn');
+    assert.match(step.result.answer, /PERMISSION_DENIED|denied/i);
+    assert.ok(h.toasts.some((t) => /timed out and was denied/.test(t.text)));
+    answerLate('Allow once');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(h.writtenFiles.some((f) => /agy-answers-silent-agent/.test(f.path)), false, 'a late answer is not written');
+  });
 });
