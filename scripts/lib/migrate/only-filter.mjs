@@ -5,13 +5,16 @@
 import path from 'node:path';
 
 import { isInsideRoot } from './path-guard.mjs';
+import { agentsMdDetail } from './plan-projects.mjs';
 
 const PARITY_KEYS_BY_CATEGORY = Object.freeze({
   standalone_skill: ['skills'],
   skill_frontmatter: ['skills'],
   skill_missing_manifest: ['skills'],
   skill_symlink: ['skills'],
+  standalone_skills: ['skills'],
   plugin_skill: ['skills', 'plugins'],
+  plugin_skills_link: ['skills', 'plugins'],
   plugin_skill_frontmatter: ['skills', 'plugins'],
   standalone_command: ['commands'],
   standalone_command_frontmatter: ['commands'],
@@ -33,7 +36,10 @@ const PARITY_KEYS_BY_CATEGORY = Object.freeze({
   custom_agents: ['agents'],
   project_agent: ['agents'],
   agent_link_frontmatter: ['agents'],
+  custom_agents_link: ['agents'],
   mcp: ['mcp_servers'],
+  mcp_servers: ['mcp_servers'],
+  workspace_mcp: ['mcp_servers'],
   agy_mcp_config: ['mcp_servers'],
   plugin_mcp: ['mcp_servers', 'plugins'],
   plugin_mcp_entry: ['mcp_servers', 'plugins'],
@@ -42,11 +48,15 @@ const PARITY_KEYS_BY_CATEGORY = Object.freeze({
   claude_plugin: ['plugins'],
   native_plugin_import: ['plugins'],
   hooks: ['hooks'],
+  user_hooks: ['hooks'],
   hooks_unmapped: ['hooks'],
   plugin_hooks: ['hooks', 'plugins'],
   permissions: ['permissions'],
+  permissions_proposed: ['permissions'],
+  permissions_notes: ['permissions'],
   permissions_merge: ['permissions'],
   permissions_widening: ['permissions'],
+  user_memory: ['user_memory'],
   user_memory_chunked: ['user_memory'],
   private_auto_memory: ['user_memory'],
   settings: ['settings'],
@@ -55,6 +65,37 @@ const PARITY_KEYS_BY_CATEGORY = Object.freeze({
   agy_settings: ['settings'],
 });
 
+const MARKER_CATEGORIES = new Set(['claude_user_plugin', 'claude_project_plugin', 'claude_plugin']);
+
+// One AGENTS.md update can hold CLAUDE.md and rule references, which belong
+// to different groups.
+function keepSelectedLines(agentsMdAppends, onlyCategories) {
+  for (let i = agentsMdAppends.length - 1; i >= 0; i -= 1) {
+    const append = agentsMdAppends[i];
+    const kept = append.line_categories
+      .map((category, index) => ({ category, line: append.lines[index] }))
+      .filter((item) => onlyCategories.has(item.category));
+    if (kept.length === 0) {
+      agentsMdAppends.splice(i, 1);
+      continue;
+    }
+    const lines = kept.map((item) => item.line);
+    agentsMdAppends[i] = {
+      ...append,
+      lines,
+      line_categories: kept.map((item) => item.category),
+      category: kept[0].category,
+      detail: agentsMdDetail(lines, !append.create_if_missing),
+    };
+  }
+}
+
+/**
+ * Narrow the plan's operation lists in place.
+ * @returns {string[]} existing plugin manifests that differ from the planned
+ *   one and whose plugin still holds a selected artifact: --only leaves them
+ *   as they are, and --sync must not take them for files whose source is gone
+ */
 export function filterPlanByOnly({
   onlyCategories,
   filesToWrite,
@@ -66,19 +107,19 @@ export function filterPlanByOnly({
   unchangedItems,
   parity,
 }) {
-  if (!onlyCategories) return;
+  if (!onlyCategories) return [];
   // A scoped migration still needs the AGY discovery marker for each plugin
-  // receiving selected files. Include unchanged components so rerunning a
-  // pre-fix migration repairs a missing marker without recopying the skill.
-  const markerCategories = new Set(['claude_user_plugin', 'claude_project_plugin', 'claude_plugin']);
+  // holding selected files, whether those files are planned or unchanged.
   const selectedArtifacts = [...filesToWrite, ...copiedPluginFiles, ...unchangedItems]
-    .filter((item) => onlyCategories.has(item.category) && !markerCategories.has(item.category))
+    .filter((item) => onlyCategories.has(item.category) && !MARKER_CATEGORIES.has(item.category))
     .map((item) => item.target || item.path)
     .filter(Boolean);
-  const requiredMarkers = new Set(filesToWrite.filter((item) =>
-    item.action === 'create' && markerCategories.has(item.category)
-    && selectedArtifacts.some((file) => isInsideRoot(path.dirname(item.path), file))
-  ));
+  const markers = [...filesToWrite, ...unchangedItems].filter((item) => MARKER_CATEGORIES.has(item.category)
+    && selectedArtifacts.some((file) => isInsideRoot(path.dirname(item.path || item.target), file)));
+  const requiredMarkers = new Set(markers.filter((item) => item.action !== 'update'));
+  const differingMarkers = markers
+    .filter((item) => item.action === 'update' && !onlyCategories.has(item.category))
+    .map((item) => item.path);
   const filterInPlace = (arr) => {
     for (let i = arr.length - 1; i >= 0; i -= 1) {
       if (!onlyCategories.has(arr[i].category) && !requiredMarkers.has(arr[i])) arr.splice(i, 1);
@@ -89,7 +130,7 @@ export function filterPlanByOnly({
   filterInPlace(nativePluginImports);
   filterInPlace(filesToWrite);
   filterInPlace(copiedPluginFiles);
-  filterInPlace(agentsMdAppends);
+  keepSelectedLines(agentsMdAppends, onlyCategories);
   filterInPlace(unchangedItems);
 
   for (const row of Object.values(parity)) {
@@ -109,8 +150,9 @@ export function filterPlanByOnly({
     ...nativePluginImports,
     ...filesToWrite,
     ...copiedPluginFiles,
-    ...agentsMdAppends,
   ];
   for (const op of operations) count(op.category, 'planned');
+  for (const append of agentsMdAppends) for (const category of append.line_categories) count(category, 'planned');
   for (const item of unchangedItems) count(item.category, 'unchanged');
+  return differingMarkers;
 }

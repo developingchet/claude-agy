@@ -31,6 +31,7 @@ import {
 import { assertSafeDestination } from './destination-guard.mjs';
 import { ensureDirTracked } from './manifest.mjs';
 import { resolveContainedDestination } from './path-guard.mjs';
+import { recordWorkspaceServers } from './workspace-mcp.mjs';
 
 function readJsonObjectForMerge(filePath, what) {
   const parsed = readJsonSafe(filePath, { allowEmptyObject: true });
@@ -175,6 +176,7 @@ export function writeTextFiles(ctx) {
     const writeOpts = path.basename(fileOp.path).toLowerCase() === 'mcp_config.json' ? { mode: 0o600 } : {};
     atomicWriteFileSync(fileOp.path, fileOp.content, writeOpts);
     recordWrite(fileOp.path, sha256Hex(Buffer.from(fileOp.content, 'utf8')));
+    if (fileOp.workspace_servers) recordWorkspaceServers(manifest, fileOp.path, fileOp.workspace_servers);
     checkpointManifest();
     appliedChanges.push({
       type: fileOp.action === 'create' ? 'create_file' : 'update_file',
@@ -198,7 +200,7 @@ export function copyPluginFiles(ctx) {
       throw new Error(`Refusing to copy ${copyOp.source}: it changed after the plan was built`);
     }
     ensureDirTracked(path.dirname(copyOp.target), manifest, paths.manifestPath);
-    atomicWriteFileSync(copyOp.target, buf);
+    atomicWriteFileSync(copyOp.target, buf, { executeBits: copyOp.execute_bits });
     recordWrite(copyOp.target, hash);
     checkpointManifest();
     appliedChanges.push({

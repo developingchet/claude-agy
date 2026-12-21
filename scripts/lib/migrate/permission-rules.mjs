@@ -18,7 +18,7 @@ import { translateClaudeRule } from '../policy/translate.mjs';
  */
 
 /**
- * @typedef {{ ok: true, original: string, rule: string, rules: string[], notes: string[] }} PermissionTranslation
+ * @typedef {{ ok: true, original: string, rule: string, rules: string[], notes: string[], unmatched: string | null }} PermissionTranslation
  * @typedef {{ ok: false, original: string, reason: string, blocked_wildcard?: boolean, detail?: string }} PermissionRefusal
  */
 
@@ -42,7 +42,7 @@ export function translateClaudePermissionRule(rule, bucket = 'allow', context = 
     workspaceRelative: !ctx.cwd,
   });
   if (res.ok) {
-    return { ok: true, original: s, rule: res.rules[0], rules: res.rules, notes: res.notes };
+    return { ok: true, original: s, rule: res.rules[0], rules: res.rules, notes: res.notes, unmatched: res.unmatched ?? null };
   }
   if (!res.reportable) {
     return { ok: false, original: s, reason: `No Antigravity permission rule equivalent (${res.reason}).` };
@@ -93,15 +93,19 @@ export function buildPermissionsNotesMarkdown(rawBuckets, translated, applyPermi
       for (const rawRule of rawList) {
         const bases = permissionContexts.get(`${bucketKey}\0${rawRule}`) || [{ ctx: null, scope: 'user' }];
         const rendered = [];
+        /** @type {string | null} */
+        let unmatched = null;
         /** @type {PermissionRefusal | null} */
         let failure = null;
         for (const base of bases) {
           const tr = translateClaudePermissionRule(rawRule, bucketKey, base.ctx);
-          if (tr.ok) rendered.push(...tr.rules.filter((r) => !rendered.includes(r)));
-          else failure = tr;
+          if (tr.ok) {
+            rendered.push(...tr.rules.filter((r) => !rendered.includes(r)));
+            unmatched = unmatched ?? tr.unmatched;
+          } else failure = tr;
         }
         if (rendered.length > 0) {
-          lines.push(`- \`${rawRule}\` -> \`${rendered.join('`, `')}\``);
+          lines.push(`- \`${rawRule}\` -> \`${rendered.join('`, `')}\`${unmatched ? ` (**may not be enforced:** ${unmatched})` : ''}`);
         } else {
           lines.push(`- \`${rawRule}\` -> _(unconverted: ${failure?.reason})_`);
         }

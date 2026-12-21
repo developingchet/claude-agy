@@ -15,7 +15,7 @@ import {
   sha256Hex,
   unlinkWithRetrySync,
 } from './fs-utils.mjs';
-import { assertSafeDestination } from './destination-guard.mjs';
+import { assertSafeDestination, migrationDestinationRoot } from './destination-guard.mjs';
 import { createBackupSnapshot, loadManifest, saveManifest } from './manifest.mjs';
 import { canonicalAbsolutePath, resolveContainedRealpath } from './path-guard.mjs';
 import { buildUninstallPlan } from './uninstall-plan.mjs';
@@ -58,16 +58,20 @@ export function applyUninstallPlan(options = {}) {
 
   const { paths, operations } = plan;
   const targetsToBackup = [
+    ...operations.files_to_remove.map((f) => f.path),
     ...operations.json_entry_removals.map((j) => j.file),
     ...(operations.permission_rule_removals || []).map((pr) => pr.file),
     ...operations.agents_line_removals.map((a) => a.file),
+    ...operations.mcp_server_removals.map((m) => m.file),
     ...(operations.restore_files || []).filter((r) => r.action === 'restore').map((r) => r.path),
   ];
+  // Repositories can lie outside the home directory, and --restore writes only
+  // below a root recorded with the backup.
   const backupRecord = createBackupSnapshot(paths.backupsRoot, targetsToBackup, [
     paths.homeDir,
     paths.geminiConfigDir,
     path.dirname(paths.geminiCliSettingsPath),
-    ...(operations.restore_files || []).map((r) => r.owning_root),
+    ...targetsToBackup.map((target) => migrationDestinationRoot(target, paths)),
   ]);
   if (backupRecord) {
     const preManifest = loadManifest(paths);
@@ -128,6 +132,21 @@ export function applyUninstallPlan(options = {}) {
     }
   }
 
+  // 3b. Remove the servers migration added to repositories' .agents/mcp_config.json
+  for (const m of operations.mcp_server_removals) {
+    assertSafeDestination(m.file, paths, 'update');
+    if (!isRegularFile(m.file) || sha256Hex(fs.readFileSync(m.file)) !== m.sha256) {
+      throw new Error(`Refusing to update ${m.file}: it changed after the plan was built`);
+    }
+    if (m.delete_file) {
+      unlinkWithRetrySync(m.file);
+      appliedChanges.push({ type: 'remove_workspace_mcp_file', target: m.file });
+    } else {
+      atomicWriteFileSync(m.file, m.next_content, { mode: 0o600 });
+      appliedChanges.push({ type: 'remove_workspace_mcp_servers', target: m.file });
+    }
+  }
+
   // 4. Clean up empty tracked/plugin directories (deepest first; never delete non-empty dirs)
   for (const dir of operations.dirs_to_cleanup) {
     if (!isDirectory(dir)) continue;
@@ -142,7 +161,7 @@ export function applyUninstallPlan(options = {}) {
     }
   }
 
-  // 5. Restore files migration overwrote, then update or remove manifest.json
+  // 5. Restore files migration overwrote, then update the manifest
   const skippedJsonFiles = Array.isArray(operations.skipped_json_files) ? operations.skipped_json_files : [];
   const manifest = loadManifest(paths);
   const remainingModified = [];
@@ -184,12 +203,23 @@ export function applyUninstallPlan(options = {}) {
   }
   manifest.modified_files = remainingModified;
 
-  if (operations.skipped_modified_files.length === 0 && skippedJsonFiles.length === 0 && remainingModified.length === 0) {
+  const nothingKept = operations.skipped_modified_files.length === 0 && skippedJsonFiles.length === 0
+    && remainingModified.length === 0;
+  if (nothingKept && manifest.backups.length === 0) {
     unlinkWithRetrySync(paths.manifestPath);
   } else {
+    // The manifest stays while it lists backups: --restore accepts only a
+    // backup whose hashes a signed manifest records. The copies are retired, so
+    // a later migration and uninstall never take them for the user's originals.
+    for (const file of manifest.backups.flatMap((backup) => (backup && Array.isArray(backup.files) ? backup.files : []))) {
+      if (file && typeof file.original === 'string' && !keptRecords.has(normalizePathForCompare(file.original))) file.retired = true;
+    }
     const preservedFileSet = new Set(operations.skipped_modified_files.map((s) => normalizePathForCompare(s.path)));
     const preservedJsonSet = new Set(skippedJsonFiles.map((s) => normalizePathForCompare(s.file)));
-    manifest.created_files = manifest.created_files.filter((f) => preservedFileSet.has(normalizePathForCompare(f.path)));
+    const isPreserved = (file) => typeof file === 'string'
+      && (preservedFileSet.has(normalizePathForCompare(file)) || preservedJsonSet.has(normalizePathForCompare(file)));
+    manifest.created_files = manifest.created_files.filter((f) => f && isPreserved(f.path));
+    manifest.workspace_mcp_servers = manifest.workspace_mcp_servers.filter((rec) => rec && isPreserved(rec.file));
     manifest.modified_json_entries = manifest.modified_json_entries.filter((e) =>
       e && e.file && preservedJsonSet.has(normalizePathForCompare(e.file))
     );

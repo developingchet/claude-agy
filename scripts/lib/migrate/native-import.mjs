@@ -10,8 +10,10 @@ import path from 'node:path';
 
 import { resolveAgyBinaryForMigrate } from './agy-binary.mjs';
 import { SCRUB_ENV_KEYS } from './constants.mjs';
+import { assertSafeDestination } from './destination-guard.mjs';
 import {
   atomicWriteFileSync,
+  executeBits,
   isDirectory,
   isRegularFile,
   normalizePathForCompare,
@@ -37,8 +39,32 @@ import {
 import { isDeniedName } from './path-guard.mjs';
 import { computePluginTreeSha256, walkSafeContainedDirectory } from './plugin-discovery.mjs';
 
+/**
+ * The planned import a directory AGY produced belongs to: the one whose target
+ * directory has that name, or else the only one whose plugin name (alone or
+ * with its marketplace) matches the directory or the imported manifest.
+ * @param {any[]} nativeImports
+ * @param {string} dirName
+ * @param {string | null} manifestName
+ */
+function plannedImportFor(nativeImports, dirName, manifestName) {
+  const exact = nativeImports.find((item) => item.targetPluginName === dirName);
+  if (exact) return exact;
+  const produced = [dirName, manifestName].filter(Boolean).map((name) => safeSlug(name));
+  const matches = nativeImports.filter((item) => {
+    const names = [item.pluginName, `${item.pluginName}-${item.marketplace}`].map((name) => safeSlug(name));
+    return [item.targetPluginName, ...names, ...names.map((name) => `claude-${name}`)].some((name) => produced.includes(name));
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
 export function executeNativePluginImports(nativeImports, paths, denySetLower, manifest, appliedChanges, warnings) {
   if (!Array.isArray(nativeImports) || nativeImports.length === 0) return null;
+  // A file an earlier import created stays migration's own when it is written
+  // again, so uninstall removes it instead of restoring an older import.
+  const createdNorms = new Set(manifest.created_files
+    .filter((rec) => rec && typeof rec.path === 'string')
+    .map((rec) => normalizePathForCompare(rec.path)));
 
   const agyBinPath = resolveAgyBinaryForMigrate(process.env, process.platform);
 
@@ -176,6 +202,12 @@ export function executeNativePluginImports(nativeImports, paths, denySetLower, m
     const pluginInstallPlans = [];
     const preExistingTargets = [];
     const preExistingTargetNorms = new Set();
+    const recordWrite = (target, hash) => {
+      const norm = normalizePathForCompare(target);
+      if (createdNorms.has(norm) || !preExistingTargetNorms.has(norm)) recordCreatedFile(manifest, target, hash);
+      else recordModifiedFile(manifest, target, hash, 'overwritten');
+    };
+    const mappedImports = new Map();
 
     const importedDirs = fs.readdirSync(importedPluginsRoot).sort();
     for (const dirName of importedDirs) {
@@ -231,7 +263,15 @@ export function executeNativePluginImports(nativeImports, paths, denySetLower, m
         continue;
       }
 
-      const destPluginDir = path.join(paths.pluginsDir, dirName);
+      const planned = plannedImportFor(nativeImports, dirName, importedManifestName);
+      if (!planned) {
+        throw new Error(`\`agy plugin import claude\` produced "${dirName}", which matches no single planned plugin; no plugin was installed`);
+      }
+      if (mappedImports.has(planned)) {
+        throw new Error(`\`agy plugin import claude\` produced both "${mappedImports.get(planned)}" and "${dirName}" for ${planned.fullKey}; no plugin was installed`);
+      }
+      mappedImports.set(planned, dirName);
+      const destPluginDir = planned.targetPluginDir;
       const srcReal = safeRealpath(srcPluginDir);
       const visited = new Set([srcReal]);
       const files = [];
@@ -313,8 +353,16 @@ export function executeNativePluginImports(nativeImports, paths, denySetLower, m
         }
       }
 
+      for (const target of [
+        ...filesToInstall.map((f) => f.destFile),
+        ...preExistingActiveHooks.map((hook) => hook.path),
+        targetProposedPath,
+      ]) {
+        assertSafeDestination(target, paths, 'write');
+      }
+
       pluginInstallPlans.push({
-        dirName,
+        dirName: planned.targetPluginName,
         destPluginDir,
         filesToInstall,
         collectedHookDocs,
@@ -340,6 +388,7 @@ export function executeNativePluginImports(nativeImports, paths, denySetLower, m
     for (const pPlan of pluginInstallPlans) {
       for (const activeHook of pPlan.preExistingActiveHooks) {
         if (!isRegularFile(activeHook.path)) continue;
+        assertSafeDestination(activeHook.path, paths, 'remove');
         const oldHash = sha256Hex(fs.readFileSync(activeHook.path));
         unlinkWithRetrySync(activeHook.path);
         recordModifiedFile(manifest, activeHook.path, oldHash, 'quarantined_hooks');
@@ -360,14 +409,10 @@ export function executeNativePluginImports(nativeImports, paths, denySetLower, m
         const disabledDoc = mergeDisabledHooksDocs(pPlan.collectedHookDocs);
         const content = `${JSON.stringify(disabledDoc, null, 2)}\n`;
         const buf = Buffer.from(content, 'utf8');
+        assertSafeDestination(pPlan.targetProposedPath, paths, 'write');
         ensureDirTracked(path.dirname(pPlan.targetProposedPath), manifest, paths.manifestPath);
         atomicWriteFileSync(pPlan.targetProposedPath, content);
-        const hash = sha256Hex(buf);
-        if (preExistingTargetNorms.has(normalizePathForCompare(pPlan.targetProposedPath))) {
-          recordModifiedFile(manifest, pPlan.targetProposedPath, hash, 'overwritten');
-        } else {
-          recordCreatedFile(manifest, pPlan.targetProposedPath, hash);
-        }
+        recordWrite(pPlan.targetProposedPath, sha256Hex(buf));
         saveManifest(paths.manifestPath, manifest);
         const labelList = [...new Set(pPlan.interceptedHookLabels)].join(', ');
         warnings.push({
@@ -383,19 +428,17 @@ export function executeNativePluginImports(nativeImports, paths, denySetLower, m
       }
 
       for (const fileItem of pPlan.filesToInstall) {
+        assertSafeDestination(fileItem.destFile, paths, 'write');
         ensureDirTracked(path.dirname(fileItem.destFile), manifest, paths.manifestPath);
         const buf =
           fileItem.overrideContent !== null
             ? Buffer.from(fileItem.overrideContent, 'utf8')
             : fs.readFileSync(fileItem.source);
-        const writeOpts = path.basename(fileItem.destFile).toLowerCase() === 'mcp_config.json' ? { mode: 0o600 } : {};
+        const writeOpts = path.basename(fileItem.destFile).toLowerCase() === 'mcp_config.json'
+          ? { mode: 0o600 }
+          : { executeBits: executeBits(fileItem.source) };
         atomicWriteFileSync(fileItem.destFile, buf, writeOpts);
-        const hash = sha256Hex(buf);
-        if (preExistingTargetNorms.has(normalizePathForCompare(fileItem.destFile))) {
-          recordModifiedFile(manifest, fileItem.destFile, hash, 'overwritten');
-        } else {
-          recordCreatedFile(manifest, fileItem.destFile, hash);
-        }
+        recordWrite(fileItem.destFile, sha256Hex(buf));
         saveManifest(paths.manifestPath, manifest);
         appliedChanges.push({
           type: 'native_plugin_import_file',

@@ -228,7 +228,7 @@ export function planCredentialsAndSessions(ctx) {
 export function planCustomAgents(ctx) {
   const { claudeDirReal, claudeUserPluginDir, deferredRepoStayAgents, denySetLower,
     effectiveAgentsMode, flags, options, parity, paths, skippedDenied, stageJsonArrayPointer,
-    stageTextFile, staysBehind, usedUserAgentSlugs, warnings } = ctx;
+    stageTextFile, staysBehind, usedUserAgentSlugs, warnings, youCheck } = ctx;
   const agentsDir = path.join(paths.claudeDir, 'agents');
   const stayingAgentPaths = [...deferredRepoStayAgents];
   if (claudeDirReal && pathExists(agentsDir)) {
@@ -330,7 +330,8 @@ export function planCustomAgents(ctx) {
               message: `Custom agent "${af.relPath}" collided with "${baseSlug}"; written as agents/${finalSlug}.md.`,
             });
           }
-          const converted = convertCustomAgentMarkdown(finalSlug, readUtf8Safe(af.source), af.source, warnings);
+          const converted = convertCustomAgentMarkdown(finalSlug, readUtf8Safe(af.source), af.source, warnings, youCheck);
+          if (!converted) continue;
           flags.needsClaudeUserPlugin = true;
           const st = stageTextFile(
             path.join(claudeUserPluginDir, 'agents', `${finalSlug}.md`),

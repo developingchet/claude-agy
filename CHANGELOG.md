@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `task --rollback-on-fail` removes only files the task created. A file that only an uncommitted `.gitignore` edit ignores, or that was staged with `git add -f`, is no longer deleted. Every path that is not as it was before the task, or could not be checked, is listed in the new `rollback.unrestored`, with `rollback.ok` false, instead of a successful rollback.
+- Git has no copy of the files it ignores: one that the task deleted or changed is listed in `rollback.unrestored`, and one that it added inside an ignored directory stays unlisted. They are compared by size and modification time, inside an ignored directory such as `node_modules/` up to 50000 files per directory and 200000 in all; a larger directory is listed as not checked.
+- The rollback also covers a tracked directory the task replaced with a link, local edits hidden by `--assume-unchanged` or `--skip-worktree`, sparse checkouts, exact bytes under `core.autocrlf`, and names changed only by case. It lists a submodule or embedded repository that is gone or at another commit, without looking at edits inside it, and never writes through a link the task created.
+- `task --rollback-on-fail` refuses a work tree with an open merge, cherry-pick, revert or rebase, whose state a rollback would lose.
+- `task` and `fanout` keep the Git LFS filter when it is configured in git's system config, as Git for Windows does. LFS files are no longer listed as modified, rolled back to pointer text or committed as plain blobs. Only the values `git lfs install` writes are taken over, and a changed `.lfsconfig` now counts as a changed git configuration.
+- A `--verify` command returns when it exits, and `--verify-timeout` ends it, also when a background process it started keeps the output open.
+- `task` without `--rollback-on-fail` starts during an unfinished merge or beside an embedded repository without a commit, with a warning and without a diff.
+- `migrate --uninstall` removes only the MCP servers migration wrote and keeps servers added by hand, also between two migrations. It backs up every file it removes and keeps the signed manifest, so `--restore` works for every listed backup after an uninstall. It also removes a natively imported plugin that was imported more than once and an `AGENTS.md` that a later migration extended.
+- A migration dry-run lists destinations that apply would refuse, such as a path behind a symlink or junction, in `refused_destinations`. It prints no apply command for such a plan, and an apply writes nothing. A home directory under git, or a repository whose `.agents` is a link, is skipped with a warning.
+- `migrate --use-native-import` installs each plugin where the dry-run said. It stops before any change when AGY's output matches no single planned plugin, and it never writes or deletes through a link.
+- `migrate --sync` changes nothing after a migration limited with `--only`, and removes nothing while a Claude Code file that names the sources cannot be read. It updates workspace MCP servers that migration wrote and nobody edited.
+- `migrate --only` covers every category, and its review items leave out groups that were not selected.
+- An agent whose listed tools have no AGY equivalent is skipped with a warning instead of getting AGY's default tools.
+- A private MCP server (local scope, or a git-ignored `.mcp.json`) is written to a repository only when git ignores `.agents/mcp_config.json`, whatever its definition holds. Otherwise it is listed in `you_check` as `mcp_private_server`.
+- MCP servers in an `.agents/mcp_config.json` that an earlier version created are recorded by the next migration that writes to the file. `migrate --uninstall` names the servers that no record covers, and leaves a file that several migrations wrote to before servers were recorded instead of deleting or restoring it with the servers added by hand.
+- Migrated deny and ask rules that AGY may not enforce are listed under `you_check` and marked in `MIGRATION_NOTES.md`.
+- Migration reads YAML block scalars, multi-line values and quoted keys in frontmatter. A `paths` or `tools` list that starts or continues on a later line no longer turns a scoped rule into one that is always on, or loses tool names.
+- Migration keeps the execute bits of copied scripts and never adds a reference to a `CLAUDE.md` that is the same file as `AGENTS.md`.
+
 ## 0.1.5
 
 ### Fixed

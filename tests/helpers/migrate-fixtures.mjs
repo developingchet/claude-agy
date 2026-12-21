@@ -79,6 +79,19 @@ export function runMigrateCli(args, extraEnv = null) {
   };
 }
 
+export function fixtureArgs(fx, ...flags) {
+  return ['--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir, '--json', ...flags];
+}
+
+// Run a dry-run, then the apply it describes, and return both results.
+export function dryRunAndApply(args, extraEnv = null) {
+  const dry = runMigrateCli(args, extraEnv);
+  assert.equal(dry.code, 0, dry.stdout);
+  const applied = runMigrateCli([...args, '--apply', '--plan-id', dry.json.plan_id], extraEnv);
+  assert.equal(applied.code, 0, applied.stdout);
+  return { dry: dry.json, applied: applied.json };
+}
+
 // The manifest key a migration run with --home <homeDir> creates.
 export function manifestKeyFile(homeDir) {
   return process.platform === 'win32'
@@ -112,8 +125,9 @@ export function writeSignedManifest(filePath, homeDir, manifest) {
 
 /**
  * Builds a realistic synthetic Claude Code + Antigravity home layout in temp dirs.
+ * `localServers` are MCP servers in local scope for repoNormal.
  */
-export function buildSyntheticFixture(root) {
+export function buildSyntheticFixture(root, { localServers } = {}) {
   const homeDir = path.join(root, 'home');
   const claudeDir = path.join(homeDir, '.claude');
   const geminiConfigDir = path.join(root, 'gemini', 'config');
@@ -195,7 +209,7 @@ export function buildSyntheticFixture(root) {
       },
     },
     projects: {
-      [repoNormal]: { hasTrustDialogAccepted: true },
+      [repoNormal]: { hasTrustDialogAccepted: true, mcpServers: localServers },
       [repoCircular]: { hasTrustDialogAccepted: true },
     },
   });

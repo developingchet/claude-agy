@@ -69,15 +69,28 @@ export function convertRuleToAgyReference(label, targetRefPath, rawContent) {
   return { globs, isScoped, byteSize, hasCircularRef, ruleMd };
 }
 
-export function convertCustomAgentMarkdown(slug, rawContent, sourcePath, warnings) {
+/**
+ * Translate a Claude Code agent into an AGY subagent, or return null when its
+ * tool restriction cannot be carried over: AGY gives an agent without a
+ * `tools` field its default tools, so an agent whose listed tools have no
+ * equivalent would come out with more access than it had.
+ * @param {string} slug
+ * @param {string} rawContent
+ * @param {string} sourcePath
+ * @param {object[]} warnings
+ * @param {object[]} [youCheck]
+ */
+export function convertCustomAgentMarkdown(slug, rawContent, sourcePath, warnings, youCheck = []) {
   const normalized = stripBom(rawContent);
   const parsed = parseFrontmatter(normalized);
 
   const agentName = extractYamlScalar(parsed, 'name') || slug;
   const description = extractYamlScalar(parsed, 'description') || `Migrated from Claude Code custom agent ${agentName}.`;
 
-  // Map tools
-  const rawTools = extractYamlStringList(parsed, 'tools');
+  // Map tools. `*` stands for every tool, like leaving the field out.
+  const listedTools = extractYamlStringList(parsed, 'tools');
+  const restrictsTools = parsed.keys.some((key) => key.toLowerCase() === 'tools') && !listedTools.includes('*');
+  const rawTools = restrictsTools ? listedTools : [];
   const mappedTools = [];
   const seenTools = new Set();
   for (const rawTool of rawTools) {
@@ -96,6 +109,17 @@ export function convertCustomAgentMarkdown(slug, rawContent, sourcePath, warning
         message: `Custom agent "${agentName}" dropped unknown/unmapped Claude tool "${rawTool}".`,
       });
     }
+  }
+
+  if (restrictsTools && mappedTools.length === 0) {
+    const item = {
+      category: 'agent_tools_unmapped',
+      target: sourcePath,
+      message: `Custom agent "${agentName}" was not migrated: it is limited to ${rawTools.length > 0 ? `tools AGY has no equivalent for (${rawTools.join(', ')})` : 'no tools'}, and without a tools list AGY would give it its default tools. Write an AGY agent for it by hand if you need it.`,
+    };
+    warnings.push(item);
+    youCheck.push({ ...item });
+    return null;
   }
 
   // Map model
