@@ -71,16 +71,59 @@ export function parseSedArgs(args) {
 }
 
 /**
- * Index after the next unescaped delimiter, or -1.
+ * Where sed implementations read a script differently.
+ * @typedef {object} SedDialect
+ * @property {boolean} bracketEscapes a backslash inside `[...]` makes the next
+ *   character a member (FreeBSD); elsewhere it is a member itself
+ * @property {boolean} lineLabels a label is the rest of the line (BSD); in GNU
+ *   sed it ends at a blank, `;` or `}`
+ */
+
+/** @type {SedDialect[]} */
+const DIALECTS = [false, true].flatMap((bracketEscapes) => [false, true].map((lineLabels) => ({ bracketEscapes, lineLabels })));
+
+/**
+ * Index of the `]` that closes the bracket expression at `open`, or -1. A
+ * `]` right after the opening, or after `^`, is a member, and so is what a
+ * class such as `[:alpha:]` contains.
+ * @param {string} s
+ * @param {number} open
+ * @param {SedDialect} dialect
+ * @returns {number}
+ */
+function bracketEnd(s, open, dialect) {
+  let k = open + 1;
+  if (s[k] === '^') k += 1;
+  if (s[k] === ']') k += 1;
+  for (; k < s.length && s[k] !== '\n'; k += 1) {
+    if (s[k] === ']') return k;
+    if (s[k] === '\\' && dialect.bracketEscapes) k += 1;
+    else if (s[k] === '[' && /[.:=]/.test(s[k + 1] ?? '')) {
+      const end = s.indexOf(`${s[k + 1]}]`, k + 2);
+      if (end < 0) return -1;
+      k = end + 1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Index after the next unescaped delimiter, or -1. In a regular expression
+ * a delimiter inside `[...]` is a literal character.
  * @param {string} s
  * @param {number} from
  * @param {string} delimiter
+ * @param {SedDialect|null} regex null for text that is no regular expression
  * @returns {number}
  */
-function afterDelimiter(s, from, delimiter) {
+function afterDelimiter(s, from, delimiter, regex) {
   for (let k = from; k < s.length; k += 1) {
     if (s[k] === '\\') k += 1;
     else if (s[k] === delimiter) return k + 1;
+    else if (s[k] === '[' && regex) {
+      k = bracketEnd(s, k, regex);
+      if (k < 0) return -1;
+    }
   }
   return -1;
 }
@@ -89,15 +132,16 @@ function afterDelimiter(s, from, delimiter) {
  * Index after an address, `from` when there is none, -1 when it is malformed.
  * @param {string} s
  * @param {number} from
+ * @param {SedDialect} dialect
  * @returns {number}
  */
-function afterAddress(s, from) {
+function afterAddress(s, from, dialect) {
   if (s[from] === '$') return from + 1;
   const line = /^[+~]?\d+(?:~\d+)?/.exec(s.slice(from));
   if (line) return from + line[0].length;
   let end = from;
-  if (s[from] === '/') end = afterDelimiter(s, from + 1, '/');
-  else if (s[from] === '\\' && s[from + 1]) end = afterDelimiter(s, from + 2, s[from + 1]);
+  if (s[from] === '/') end = afterDelimiter(s, from + 1, '/', dialect);
+  else if (s[from] === '\\' && s[from + 1]) end = afterDelimiter(s, from + 2, s[from + 1], dialect);
   if (end <= from) return end;
   while (s[end] === 'I' || s[end] === 'M') end += 1;
   return end;
@@ -105,7 +149,8 @@ function afterAddress(s, from) {
 
 /**
  * @typedef {object} SedScript
- * @property {boolean} runs a program runs, or the script cannot be read
+ * @property {boolean} runs a program runs, or the script cannot be read or
+ *   names other files in another implementation of sed
  * @property {string[]} reads files named by `r` and `R`
  * @property {string[]} writes files named by `w`, `W` and `s///w`
  */
@@ -114,11 +159,26 @@ function afterAddress(s, from) {
 const STREAM_NAMES = new Set(['/dev/stdin', '/dev/stdout', '/dev/stderr']);
 
 /**
+ * What a script does, read in every dialect.
  * @param {string} script
  * @returns {SedScript}
  */
 export function readSedScript(script) {
-  const s = script;
+  const all = DIALECTS.map((dialect) => readInDialect(script, dialect));
+  const files = (/** @type {SedScript} */ r) => JSON.stringify([r.reads, r.writes]);
+  return {
+    runs: all.some((r) => r.runs || files(r) !== files(all[0])),
+    reads: [...new Set(all.flatMap((r) => r.reads))],
+    writes: [...new Set(all.flatMap((r) => r.writes))],
+  };
+}
+
+/**
+ * @param {string} s
+ * @param {SedDialect} dialect
+ * @returns {SedScript}
+ */
+function readInDialect(s, dialect) {
   let k = 0;
   /** @type {SedScript} */
   const out = { runs: false, reads: [], writes: [] };
@@ -138,22 +198,27 @@ export function readSedScript(script) {
   };
   // The text of a, i and c goes on after a backslash at the end of a line.
   const text = () => {
+    let from = k;
     line();
-    while (k < s.length && /(?:^|[^\\])(?:\\\\)*\\$/.test(s.slice(0, k))) {
+    while (k < s.length) {
+      let slashes = 0;
+      while (k - slashes > from && s[k - slashes - 1] === '\\') slashes += 1;
+      if (slashes % 2 === 0) return;
       k += 1;
+      from = k;
       line();
     }
   };
   for (;;) {
     while (k < s.length && /[\s;{}]/.test(s[k])) k += 1;
     if (k >= s.length) return out;
-    k = afterAddress(s, k);
+    k = afterAddress(s, k, dialect);
     if (k < 0) return opaque();
     blanks();
     if (s[k] === ',') {
       k += 1;
       blanks();
-      const end = afterAddress(s, k);
+      const end = afterAddress(s, k, dialect);
       if (end <= k) return opaque();
       k = end;
       blanks();
@@ -165,8 +230,8 @@ export function readSedScript(script) {
     if (command === 's' || command === 'y') {
       const delimiter = s[k];
       if (!delimiter) return opaque();
-      k = afterDelimiter(s, k + 1, delimiter);
-      if (k > 0) k = afterDelimiter(s, k, delimiter);
+      k = afterDelimiter(s, k + 1, delimiter, command === 's' ? dialect : null);
+      if (k > 0) k = afterDelimiter(s, k, delimiter, null);
       if (k < 0) return opaque();
       if (command === 'y') continue;
       const flags = /^[gpIiMme0-9]*/.exec(s.slice(k))?.[0] ?? '';
@@ -185,7 +250,12 @@ export function readSedScript(script) {
     } else if (command === '#') {
       line();
     } else if (':btT'.includes(command ?? ' ')) {
-      while (k < s.length && !/[;\n}]/.test(s[k])) k += 1;
+      if (dialect.lineLabels) {
+        line();
+        continue;
+      }
+      blanks();
+      while (k < s.length && !/[\s;}]/.test(s[k])) k += 1;
     } else if ('qQlL'.includes(command ?? ' ')) {
       blanks();
       while (/\d/.test(s[k] ?? '')) k += 1;

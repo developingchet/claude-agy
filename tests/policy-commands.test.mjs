@@ -125,6 +125,25 @@ test('a sed script that reaches a program is told from one that does not', () =>
   ]) assert.equal(readSedScript(script).runs, false, script);
 });
 
+test('a sed script is split where sed splits it', () => {
+  // A delimiter inside brackets belongs to a regular expression; y and the
+  // replacement have no brackets, and a label ends before its line does.
+  for (const [script, writes] of /** @type {Array<[string, string[]]>} */ ([
+    ['s/[/]/x/w f', ['f']], ['s/[]/]/x/w f', ['f']], ['s/[^]/]/x/w f', ['f']], ['s/[[:alpha:]/]/x/w f', ['f']], ['s/[[.].]/]/x/w f', ['f']],
+    ['/[/]/w f', ['f']], ['\\,[,],w f', ['f']], ['1,/[/]/w f', ['f']], ['s/a/[/w f', ['f']], ['y/[/]/;w f', ['f']], ['s/\\[/x/w f', ['f']],
+    ['s[a[b[w f', ['f']], ['s/[^/]*$//', []], ['/[/]/p', []], ['s/["/]//g', []],
+  ])) assert.deepEqual(readSedScript(script), { runs: false, reads: [], writes }, script);
+  for (const script of ['s/[/]/x/e', '/[/]/e id', 's/[/x/', 's/[[:alpha:/]/x/', 'y/[/]/e id']) assert.equal(readSedScript(script).runs, true, script);
+  for (const script of [':a w f', ':a;w f', 'ba;w f', '/x/{ta}\nw f\n:a', 's/[\\]/x/w f\n/]/x/w g']) {
+    const read = readSedScript(script);
+    assert.ok(read.writes.includes('f') && read.runs === !script.startsWith('/x/'), `${script}: implementations of sed disagree on the files`);
+  }
+  const rules = { allow: ['Bash(sed:*)'], deny: ['Edit(./keep/**)'] };
+  for (const line of ["sed 's/[/]/x/w keep/a' b", "sed ':a w keep/a' b"]) assert.equal(decision(line, rules), 'deny', line);
+  for (const line of ["sed 's/[^/]*$//' b", "sed -n '/[/]/p' b", "sed ':a;N;$!ba;s/[\\n/]/ /g' b"]) assert.equal(decision(line, rules), 'allow', line);
+  assert.equal(decision("sed ':a w out' b", rules), 'ask', 'BSD sed reads a longer label');
+});
+
 test('file targets are resolved where a cd earlier in the line left the shell', () => {
   const rules = {
     allow: ['Bash(cd:*)', 'Bash(pushd:*)', 'Bash(popd)', 'Bash(echo:*)', 'Bash(true)', 'Edit(./**)'],

@@ -240,13 +240,11 @@ const SSH_SPEC = {
  */
 const BENIGN_SSH_OPTION_RE = /^(?:addkeystoagent|addressfamily|batchmode|bind(?:address|interface)|canonical(?:domains|ize\w+)|casignaturealgorithms|certificatefile|channeltimeout|checkhostip|ciphers|clearallforwardings|compression|connectionattempts|connecttimeout|control(?:master|path|persist)|dynamicforward|enableescapecommandline|escapechar|exitonforwardfailure|fingerprinthash|forkafterauthentication|forward(?:agent|x11\w*)|gatewayports|globalknownhostsfile|gssapi\w+|hashknownhosts|host(?:basedauthentication|basedacceptedalgorithms|keyalgorithms|keyalias|name)|identit(?:iesonly|yagent|yfile)|ipqos|kbdinteractive\w+|kexalgorithms|localforward|loglevel|logverbose|macs|nohostauthenticationforlocalhost|numberofpasswordprompts|obscurekeystroketiming|passwordauthentication|permitremoteopen|port|preferredauthentications|proxyjump|proxyusefdpass|pubkey\w+|rekeylimit|remoteforward|requesttty|requiredrsasize|revokedhostkeys|sendenv|serveralive\w+|sessiontype|setenv|stdinnull|streamlocalbind\w+|stricthostkeychecking|syslogfacility|tcpkeepalive|tunnel(?:device)?|updatehostkeys|user|userknownhostsfile|verifyhostkeydns|visualhostkey)$/i;
 
-const SED_EXEC_RE = /(?:^|[;{}\n\s\d$/!])e(?:\s|;|}|$)|s(.)(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[gpIiMm0-9]*e/;
-
 /** @type {ArgScanner} */
 function sedScanner(args) {
   const { scripts, scriptFiles } = parseSedArgs(args);
   if (scriptFiles.length) return 'sed -f runs a script file';
-  return scripts.some((s) => SED_EXEC_RE.test(s)) || readSedScript(scripts.join('\n')).runs ? 'sed script runs a command' : null;
+  return readSedScript(scripts.join('\n')).runs ? 'sed script runs a command' : null;
 }
 
 const tarOptions = safeOptionsOnly(SAFE_OPTIONS.tar);
