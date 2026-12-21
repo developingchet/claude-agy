@@ -5,7 +5,7 @@ import test from 'node:test';
 
 import { createAcpPolicyBroker, describeToolCall, isProtectedPath, visibleText } from '../scripts/lib/acp-policy.mjs';
 import { decideCommand, decidePath, loadClientRules } from '../scripts/lib/client-rules.mjs';
-import { GUARD_LIMITS, createWorkspaceGuard, resolveRealPath } from '../scripts/lib/workspace-guard.mjs';
+import { GUARD_LIMITS, createWorkspaceGuard, resolveRealPath, win32FileName } from '../scripts/lib/workspace-guard.mjs';
 import { initGitRepo, withTempDir } from './helpers/agy-harness.mjs';
 
 const PLATFORM = process.platform === 'win32' ? 'win32' : 'posix';
@@ -111,6 +111,62 @@ test('unmatched writes to protected paths and writes without a path stop the run
 
       const allowing = brokerFor(dir, ws, { allow: ['Edit(.git/**)'] }, guard);
       assert.equal(allowing.audit(writeCall('w4', path.join(ws, '.git', 'hooks', 'pre-commit'))).kill, false);
+    } finally {
+      guard.cleanup();
+    }
+  });
+});
+
+test('an update that names only the call and its status is judged by what was reported before', async () => {
+  await withTempDir(async (dir) => {
+    const ws = path.join(dir, 'ws');
+    fs.mkdirSync(ws);
+    const broker = brokerFor(dir, ws, { deny: ['Read(secret.txt)'] });
+    const finish = (id) => broker.audit({ sessionUpdate: 'tool_call_update', toolCallId: id, status: 'completed' }).kill;
+
+    assert.equal(broker.audit({ sessionUpdate: 'tool_call', toolCallId: 'c1', name: 'run_command', kind: 'execute', status: 'in_progress', rawInput: { CommandLine: 'rm -rf build' } }).kill, false);
+    assert.equal(finish('c1'), true);
+    assert.equal(broker.audit({ sessionUpdate: 'tool_call', toolCallId: 'r1', name: 'view_file', kind: 'read', status: 'pending' }).kill, false);
+    assert.equal(broker.audit({ sessionUpdate: 'tool_call_update', toolCallId: 'r1', status: 'in_progress', rawInput: { AbsolutePath: path.join(ws, 'secret.txt') } }).kill, false);
+    assert.equal(finish('r1'), true);
+    assert.equal(broker.audit({ sessionUpdate: 'tool_call', toolCallId: 'w1', name: 'write_to_file', kind: 'edit', status: 'pending', rawInput: {} }).kill, false);
+    assert.equal(finish('w1'), true, 'a write that never named a path');
+    assert.deepEqual(broker.finalize().map((v) => v.command ?? v.path ?? v.reason), [
+      'rm -rf build', path.join(ws, 'secret.txt'), 'the write names no path the policy can check',
+    ]);
+
+    broker.audit({ sessionUpdate: 'tool_call', toolCallId: 'r2', name: 'view_file', kind: 'read', status: 'pending', rawInput: { AbsolutePath: path.join(ws, 'other.txt') } });
+    assert.equal(finish('r2'), false);
+  });
+});
+
+test('a Windows path is judged by the name the system opens', () => {
+  for (const [given, opened] of [
+    ['C:\\ws\\AGENTS.md.', 'C:\\ws\\AGENTS.md'],
+    ['C:\\ws\\secret.txt ', 'C:\\ws\\secret.txt'],
+    ['C:\\ws\\secret.txt::$DATA', 'C:\\ws\\secret.txt'],
+    ['C:\\ws\\secret.txt. .:note', 'C:\\ws\\secret.txt'],
+    ['C:\\ws\\.git.\\config', 'C:\\ws\\.git\\config'],
+    ['C:\\ws\\.git::$INDEX_ALLOCATION\\config', 'C:\\ws\\.git\\config'],
+    ['C:\\ws\\.env.local', 'C:\\ws\\.env.local'],
+    ['\\\\host\\share\\a.', '\\\\host\\share\\a'],
+    ['C:\\', 'C:\\'],
+  ]) assert.equal(win32FileName(given), opened, given);
+});
+
+test('writes and reads under a Windows alias of a protected or denied file stop the run', { skip: process.platform !== 'win32' && 'needs Windows paths' }, async () => {
+  await withTempDir(async (dir) => {
+    const ws = path.join(dir, 'ws');
+    fs.mkdirSync(ws);
+    const guard = createWorkspaceGuard({ roots: [ws] });
+    try {
+      const broker = brokerFor(dir, ws, { allow: ['Edit(docs/**)'], deny: ['Edit(secret.txt)', 'Read(secret.txt)', 'Edit(docs/private.md)'] }, guard);
+      const names = ['secret.txt.', 'secret.txt ', 'secret.txt::$DATA', 'AGENTS.md.', 'AGENTS.md::$DATA', '.git.\\config', '.claude.\\settings.json', 'docs\\private.md.'];
+      names.forEach((name, i) => assert.equal(broker.audit(writeCall(`a${i}`, `${ws}\\${name}`)).kill, true, name));
+      assert.equal(broker.finalize().length, names.length, 'one violation for each write');
+      const read = { sessionUpdate: 'tool_call', toolCallId: 'r', name: 'view_file', kind: 'read', status: 'completed', rawInput: { AbsolutePath: `${ws}\\secret.txt.` } };
+      assert.equal(broker.audit(read).kill, true);
+      assert.equal(broker.audit(writeCall('ok', `${ws}\\src\\main.js.`)).kill, false);
     } finally {
       guard.cleanup();
     }

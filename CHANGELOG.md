@@ -7,6 +7,9 @@
 - Under `--contain bwrap`, a contained agent could rename a directory above a read-only path (`.git`, `~/.gemini/antigravity-cli`) and put its own copy, with its own hooks or settings, at the old name. Those directories are now mount points that cannot be renamed or removed inside the sandbox, and the run is refused when one of them became a link after the sandbox was planned.
 - On Windows, git is started from an absolute `PATH` directory. A `git.exe` at the root of a workspace was found before `PATH` and ran on the host, for example for the workspace check of a `--read-only` run.
 - On Linux and macOS, a cancel, timeout, budget or policy stop also ends a command that ignores `SIGTERM` after AGY itself has exited. It could keep running and writing before.
+- Under client enforcement, a tool update that carries only its id and status is judged by what was reported for that call before, and a session message over 8 MiB stops the run (exit `15`) instead of being skipped with a warning.
+- On Windows, client enforcement also judges a reported path by the name the system opens, so a write to `AGENTS.md.` or `secret.txt::$DATA` no longer passes the rules and defaults for `AGENTS.md` and `secret.txt`.
+- An ACP launch that fails, for example because containment refuses it, reports its error and exit code. It ended without any output before.
 
 ## 0.1.5
 

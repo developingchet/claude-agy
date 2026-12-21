@@ -22,7 +22,7 @@
 import { decideCommand, decidePath, decideUrl } from './client-rules.mjs';
 import { answerFile, newAnswerTokens, newRequestId, waitForAnswer } from './permission-answers.mjs';
 import { DEFAULT_ANSWER_TIMEOUT_SECONDS } from './plugin-config.mjs';
-import { normalizeReportedPath, resolveRealPath } from './workspace-guard.mjs';
+import { normalizeReportedPath, resolveRealPath, win32FileName } from './workspace-guard.mjs';
 
 /**
  * @typedef {import('./client-rules.mjs').ClientRules} ClientRules
@@ -121,10 +121,10 @@ export function isProtectedPath(p) {
 /**
  * Describe a tool call from a permission request or a session update.
  * @param {unknown} rawCall
- * @param {{cwd?: string|null}} [opts] session directory relative paths resolve against
+ * @param {{cwd?: string|null, platform?: string}} [opts] session directory relative paths resolve against
  * @returns {ToolRequest}
  */
-export function describeToolCall(rawCall, { cwd = null } = {}) {
+export function describeToolCall(rawCall, { cwd = null, platform = process.platform } = {}) {
   const call = obj(rawCall);
   const input = { ...obj(call.args), ...obj(call.rawInput) };
   const tool = String(call.name ?? call.title ?? call.kind ?? 'unknown_tool');
@@ -139,12 +139,15 @@ export function describeToolCall(rawCall, { cwd = null } = {}) {
   /** @type {string[]} */
   const paths = [];
   // Both the reported path and its real location are judged, so a link inside
-  // the workspace cannot carry a write past a rule on its target.
+  // the workspace cannot carry a write past a rule on its target. On Windows
+  // so is the name the system opens for it.
   const addPath = (/** @type {unknown} */ raw) => {
     const p = normalizeReportedPath(raw, cwd);
     if (!p) return;
-    for (const candidate of [p, resolveRealPath(p)]) {
-      if (!paths.includes(candidate)) paths.push(candidate);
+    for (const name of platform === 'win32' ? [p, win32FileName(p)] : [p]) {
+      for (const candidate of [name, resolveRealPath(name)]) {
+        if (!paths.includes(candidate)) paths.push(candidate);
+      }
     }
   };
   for (const [key, value] of Object.entries(input)) {
@@ -217,6 +220,27 @@ function targetOf(req) {
   return req.command ?? req.url ?? req.paths[0] ?? req.tool;
 }
 
+// Fields of a tool call the policy reads.
+const CALL_FIELDS = /** @type {const} */ (['name', 'title', 'kind', 'args', 'rawInput', 'locations']);
+
+/**
+ * A tool call with a later update applied. An update names only what changed,
+ * so a field it leaves out, or sends empty, keeps its earlier value.
+ * @param {Record<string, unknown>} known
+ * @param {Record<string, unknown>} update
+ * @returns {Record<string, unknown>}
+ */
+function mergeCall(known, update) {
+  const merged = { ...known, ...update };
+  for (const field of CALL_FIELDS) {
+    const value = update[field];
+    const empty = value === undefined || value === null || value === ''
+      || (typeof value === 'object' && Object.keys(value).length === 0);
+    if (empty && known[field] !== undefined) merged[field] = known[field];
+  }
+  return merged;
+}
+
 /**
  * Create the broker for one run.
  * @param {object} opts
@@ -244,9 +268,13 @@ export function createAcpPolicyBroker({
   const auditedCalls = new Set();
   /** @type {Set<string>} */
   const writesWithPaths = new Set();
+  // Calls that have not finished, as reported so far.
+  /** @type {Map<string, Record<string, unknown>>} */
+  const openCalls = new Map();
   let finalized = false;
 
-  const describe = (/** @type {unknown} */ call) => describeToolCall(call, { cwd: ctx.cwd });
+  const describe = (/** @type {unknown} */ call) => describeToolCall(call, { cwd: ctx.cwd, platform: ctx.platform });
+  const landsAt = (/** @type {string} */ p) => resolveRealPath(ctx.platform === 'win32' ? win32FileName(p) : p);
   const isInside = (/** @type {string} */ p) => (guard ? guard.isInside(p) : false);
   // An unmatched write is allowed by default only inside the workspace and
   // off the protected paths.
@@ -329,7 +357,7 @@ export function createAcpPolicyBroker({
       if (d.decision === 'allow' || (d.decision === 'ask' && !d.ruleMatched && defaultAllowsWrite(p))) continue;
       // A write is judged under its reported path and its real location; it
       // is one refused write when both name the same file.
-      const file = `${callId}\0${resolveRealPath(p)}`;
+      const file = `${callId}\0${landsAt(p)}`;
       if (refusedWrites.has(file)) continue;
       refusedWrites.add(file);
       let reason = d.reason;
@@ -420,13 +448,26 @@ export function createAcpPolicyBroker({
      * @returns {{kill: boolean}}
      */
     audit(update) {
-      const call = obj(update);
-      const req = describe(call);
-      const callId = String(call.toolCallId ?? call.id ?? '');
-      if (req.kind === 'write') return { kill: auditWrite(req, callId, call) };
+      const reported = obj(update);
+      const callId = String(reported.toolCallId ?? reported.id ?? '');
+      const call = mergeCall(openCalls.get(callId) ?? {}, reported);
       const finished = FINISHED_STATUSES.has(String(call.status ?? '').toLowerCase());
+      if (finished) openCalls.delete(callId);
+      else if (callId) openCalls.set(callId, Object.fromEntries(CALL_FIELDS.map((field) => [field, call[field]])));
+      const req = describe(call);
+      if (req.kind === 'write') return { kill: auditWrite(req, callId, call) };
       if (!finished || (callId && answeredCalls.has(callId))) return { kill: false };
       return { kill: auditUnasked(req, callId) };
+    },
+
+    /**
+     * Record a message too large to read. It can be the report of a write, so
+     * the run must stop.
+     * @returns {{kill: boolean}}
+     */
+    auditSkipped() {
+      violations.push({ tool: 'unknown_tool', access: 'write', decision: 'ask', rule: null, reason: 'a message over 8 MiB could not be checked against the policy', reverted: false });
+      return { kill: true };
     },
 
     /**

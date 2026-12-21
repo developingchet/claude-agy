@@ -87,6 +87,21 @@ export function normalizeReportedPath(raw, base = null) {
   return base ? path.resolve(base, p) : path.resolve(p);
 }
 
+/**
+ * The name Windows opens for a path: it drops trailing dots and spaces from
+ * each segment and takes what follows a colon as a stream of the file, so
+ * `AGENTS.md.` and `AGENTS.md::$DATA` are both `AGENTS.md`.
+ * @param {string} p absolute path
+ * @returns {string}
+ */
+export function win32FileName(p) {
+  const { root } = path.win32.parse(p);
+  const segments = p.slice(root.length).split(/[\\/]+/)
+    .map((s) => s.replace(/:[^]*$/, '').replace(/[. ]+$/, ''))
+    .filter(Boolean);
+  return root + segments.join('\\');
+}
+
 const MAX_LINK_HOPS = 40;
 
 /**

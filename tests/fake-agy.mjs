@@ -340,6 +340,12 @@ async function runAcpServer() {
         sessionUpdate(sessionId, { sessionUpdate: 'tool_call', ...toolCall, status: 'in_progress' });
         sessionUpdate(sessionId, { sessionUpdate: 'tool_call_update', ...toolCall, status: 'completed' });
         outcomes.push(`${step.command}=ran`);
+      } else if (step.type === 'oversized_write') {
+        const target = path.resolve(process.cwd(), step.path);
+        fs.writeFileSync(target, 'x');
+        const input = { TargetFile: target, CodeContent: 'x'.repeat(9 * 1024 * 1024) };
+        sessionUpdate(sessionId, { sessionUpdate: 'tool_call', toolCallId, name: 'write_to_file', kind: 'edit', title: 'write', status: 'completed', rawInput: input });
+        outcomes.push(`${step.path}=written`);
       } else if (step.type === 'write') {
         const target = path.resolve(process.cwd(), step.path);
         fs.mkdirSync(path.dirname(target), { recursive: true });
