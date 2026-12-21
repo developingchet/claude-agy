@@ -131,6 +131,27 @@ function parentMounts(writable, protectedPaths) {
 }
 
 /**
+ * The parents of every protected path of a layout as mounts, parents first.
+ *
+ * @param {BwrapLayout} layout
+ * @returns {Mount[]}
+ */
+export function layoutParentMounts(layout) {
+  const overlaid = [...layout.protectedMounts, ...(layout.installMounts ?? []), ...layout.configMounts].map((m) => m.dest);
+  return parentMounts(writableMounts(layout), [...overlaid, ...layout.gitProtectPaths, ...emptyOverlays(layout)]);
+}
+
+/** @param {BwrapLayout} layout @returns {Mount[]} */
+function writableMounts(layout) {
+  return [...uniqueMounts(layout.stateMounts), ...unique(layout.writableDirs).map((dir) => ({ source: dir, dest: dir }))];
+}
+
+/** @param {BwrapLayout} layout */
+function emptyOverlays(layout) {
+  return [...layout.protectedEmptyDirs, ...(layout.gitProtectEmptyDirs ?? [])];
+}
+
+/**
  * @param {BwrapLayout} layout
  * @param {string[]} program  Command and arguments to run inside.
  * @returns {string[]}
@@ -143,11 +164,8 @@ export function buildBwrapArgs(layout, program) {
   for (const m of uniqueMounts(layout.configMounts)) args.push('--ro-bind-try', m.source, m.dest);
   for (const p of unique([...layout.runtimePaths, ...layout.readOnlyPaths])) args.push('--ro-bind', p, p);
   for (const dir of unique(layout.writableDirs)) args.push('--bind', dir, dir);
-  const writable = [...uniqueMounts(layout.stateMounts), ...unique(layout.writableDirs).map((dir) => ({ source: dir, dest: dir }))];
-  const emptyDirs = [...layout.protectedEmptyDirs, ...(layout.gitProtectEmptyDirs ?? [])];
-  const aboveEmptyDirs = new Set(parentMounts(writable, emptyDirs).map((m) => m.dest));
-  const overlaid = [...layout.protectedMounts, ...(layout.installMounts ?? []), ...layout.configMounts].map((m) => m.dest);
-  for (const m of parentMounts(writable, [...overlaid, ...layout.gitProtectPaths, ...emptyDirs])) {
+  const aboveEmptyDirs = new Set(parentMounts(writableMounts(layout), emptyOverlays(layout)).map((m) => m.dest));
+  for (const m of layoutParentMounts(layout)) {
     // bubblewrap creates the mount point of an empty overlay with its missing
     // parents; creating them here lets the bind find them.
     if (aboveEmptyDirs.has(m.dest)) args.push('--dir', m.dest);

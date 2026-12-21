@@ -1,17 +1,22 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { buildBwrapArgs } from '../scripts/lib/containment/bwrap-args.mjs';
+import { buildBwrapArgs, layoutParentMounts } from '../scripts/lib/containment/bwrap-args.mjs';
 
 const WS = '/home/dev/src/app';
 const STATE = '/home/dev/.gemini';
 
 /** @param {Partial<import('../scripts/lib/containment/bwrap-args.mjs').BwrapLayout>} layout */
-function build(layout) {
-  return buildBwrapArgs({
+function complete(layout) {
+  return {
     hiddenRoots: [], systemFiles: [], stateMounts: [], configMounts: [], runtimePaths: [], readOnlyPaths: [], writableDirs: [],
     protectedMounts: [], protectedEmptyDirs: [], gitProtectPaths: [], cwd: WS, ...layout,
-  }, ['/usr/bin/agy']);
+  };
+}
+
+/** @param {Partial<import('../scripts/lib/containment/bwrap-args.mjs').BwrapLayout>} layout */
+function build(layout) {
+  return buildBwrapArgs(complete(layout), ['/usr/bin/agy']);
 }
 
 /** The mounts after the read-write ones, without the program. @param {string[]} args @param {string} lastWritable */
@@ -58,6 +63,23 @@ test('a directory above protected CLI configuration is mounted from the real sta
     '--bind-try', `${real}/antigravity-cli`, `${STATE}/antigravity-cli`,
     '--ro-bind-try', `${real}/settings.json`, `${STATE}/settings.json`,
     '--ro-bind-try', `${real}/antigravity-cli/settings.json`, `${STATE}/antigravity-cli/settings.json`,
+  ]);
+});
+
+test('the parent mounts of a layout name every directory above a protected path by its source', () => {
+  const real = '/home/dev/dotfiles/gemini';
+  assert.deepEqual(layoutParentMounts(complete({
+    stateMounts: [{ source: real, dest: STATE }],
+    writableDirs: [`${WS}/lib`, WS],
+    protectedMounts: [{ source: `${real}/a/b/settings.json`, dest: `${STATE}/a/b/settings.json` }],
+    gitProtectPaths: [`${WS}/lib/.git/config`],
+    gitProtectEmptyDirs: [`${WS}/.husky/_`],
+  })), [
+    { source: `${real}/a`, dest: `${STATE}/a` },
+    { source: `${real}/a/b`, dest: `${STATE}/a/b` },
+    { source: `${WS}/.husky`, dest: `${WS}/.husky` },
+    { source: `${WS}/lib`, dest: `${WS}/lib` },
+    { source: `${WS}/lib/.git`, dest: `${WS}/lib/.git` },
   ]);
 });
 

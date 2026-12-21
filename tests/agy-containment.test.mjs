@@ -483,6 +483,60 @@ test('a linked hooks directory or .git inside the workspace refuses the run befo
   }), 'a link outside the writable directories cannot be replaced from inside');
 });
 
+test('a link at any directory above a git control or protected CLI configuration refuses the run', () => {
+  const ws = '/home/dev/src/app';
+  const control = `${ws}/.git/modules/libs/core/config`;
+  const parents = [`${ws}/.git`, `${ws}/.git/modules`, `${ws}/.git/modules/libs`, `${ws}/.git/modules/libs/core`];
+  for (const link of parents) {
+    for (const opts of [{ gitProtectPaths: [control] }, { gitHookDirs: [`${ws}/.git/modules/libs/core/hooks`] }]) {
+      const fsProbe = fakeFs([control], { [link]: '/home/dev/shared' }, [ws, ...parents.filter((d) => d !== link)]);
+      assert.throws(
+        () => createSpawnWrapper(PLAN, [ws], { ...opts, fsProbe }),
+        (err) => isContainmentRefusal(err) && err.message.includes(`through the link ${link}`),
+        link,
+      );
+    }
+  }
+  const nested = cliStateLayout('agy', { homeDir: '/home/dev' }).protected.map((entry) => entry.path)
+    .filter((p) => p.split('/').length > 5);
+  assert.ok(nested.length > 0);
+  for (const target of nested) {
+    for (let link = path.posix.dirname(target); link !== '/home/dev/.gemini'; link = path.posix.dirname(link)) {
+      const above = [];
+      for (let dir = path.posix.dirname(link); dir !== '/home'; dir = path.posix.dirname(dir)) above.push(dir);
+      assert.throws(
+        () => prepare('agy', {}, fakeFs([target], { [link]: '/home/dev/dotfiles/agy' }, above)),
+        (err) => isContainmentRefusal(err) && err.message.includes(`through the link ${link}`),
+        link,
+      );
+    }
+  }
+});
+
+test('a directory above a protected path that became a link after planning refuses the spawn', () => {
+  const ws = '/home/dev/src/app';
+  const plan = {
+    ...PLAN,
+    protectedMounts: [{ source: '/home/dev/.gemini/antigravity-cli/settings.json', dest: '/home/dev/.gemini/antigravity-cli/settings.json' }],
+    protectedEmptyDirs: ['/home/dev/.gemini/config/skills'],
+  };
+  const dirs = [ws, `${ws}/lib`, `${ws}/lib/.git`, '/home/dev/.gemini/antigravity-cli', '/home/dev/.gemini/config'];
+  const links = {};
+  const fsProbe = fakeFs(['/usr/bin/agy'], links, dirs);
+  const wrap = createSpawnWrapper(plan, [`${ws}/lib`, ws], { gitProtectPaths: [`${ws}/lib/.git/config`], fsProbe });
+  const inv = { command: '/usr/bin/agy', prefixArgs: [], args: [], cwd: ws };
+  assert.doesNotThrow(() => wrap(inv));
+  for (const link of [
+    `${ws}/lib`, `${ws}/lib/.git`,
+    '/home/dev/.gemini/antigravity-cli', '/home/dev/.gemini/antigravity-cli/settings.json',
+    '/home/dev/.gemini/config', '/home/dev/.gemini/config/skills',
+  ]) {
+    links[link] = '/home/dev/elsewhere';
+    assert.throws(() => wrap(inv), (err) => isContainmentRefusal(err) && err.message.includes(link), link);
+    delete links[link];
+  }
+});
+
 test('git controls that git reports by the real path of a linked workspace are protected under the workspace\'s own name', () => {
   const fsProbe = fakeFs(['/usr/bin/agy'], { '/home/dev/src/app': '/data/app' }, ['/home/dev/src/app/.git/hooks']);
   const res = containInvocation(PLAN, {
