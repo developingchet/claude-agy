@@ -17,7 +17,8 @@
 - `migrate --sync` changes nothing after a migration limited with `--only`, and removes nothing while a Claude Code file that names the sources cannot be read. It updates workspace MCP servers that migration wrote and nobody edited.
 - `migrate --only` covers every category, and its review items leave out groups that were not selected.
 - An agent whose listed tools have no AGY equivalent is skipped with a warning instead of getting AGY's default tools.
-- A private MCP server that holds a credential (local scope, or a git-ignored `.mcp.json`) is written to a repository only when git ignores `.agents/mcp_config.json`.
+- A private MCP server (local scope, or a git-ignored `.mcp.json`) is written to a repository only when git ignores `.agents/mcp_config.json`, whatever its definition holds. Otherwise it is listed in `you_check` as `mcp_private_server`.
+- MCP servers in an `.agents/mcp_config.json` that an earlier version created are recorded by the next migration that writes to the file. `migrate --uninstall` names the servers that no record covers, and leaves a file that several migrations wrote to before servers were recorded instead of deleting or restoring it with the servers added by hand.
 - Migrated deny and ask rules that AGY may not enforce are listed under `you_check` and marked in `MIGRATION_NOTES.md`.
 - Migration reads YAML block scalars and multi-line values in frontmatter as their text.
 - Migration keeps the execute bits of copied scripts and never adds a reference to a `CLAUDE.md` that is the same file as `AGENTS.md`.

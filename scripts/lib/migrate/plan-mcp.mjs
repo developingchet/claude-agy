@@ -8,24 +8,21 @@ import path from 'node:path';
 
 import { MCP_LAUNCHER_SOURCE_PATH } from './constants.mjs';
 import { unsafeDestinationReason } from './destination-guard.mjs';
-import { isRegularFile, normalizePathForCompare, readJsonSafe, safeRealpath } from './fs-utils.mjs';
+import { isRegularFile, normalizePathForCompare, readJsonSafe, safeRealpath, sha256Hex } from './fs-utils.mjs';
 import { getClaudeDesktopConfigCandidates, transformMcpServer } from './mcp-transform.mjs';
 import { resolveContainedDestination, resolveContainedRealpath } from './path-guard.mjs';
-import {
-  carriesCredential,
-  isIgnoredByGit,
-  recordedWorkspaceServers,
-  workspaceServerHash,
-} from './workspace-mcp.mjs';
+import { isIgnoredByGit, recordedWorkspaceServers, workspaceServerHash } from './workspace-mcp.mjs';
 
 const WORKSPACE_MCP_REL = '.agents/mcp_config.json';
 
 /**
  * A stager for one workspace server definition. Adding a server to a file is
  * safe whatever else the file holds, and one that is already there is replaced
- * only when it is still as migration wrote it. `privateSource` marks
- * definitions git does not share: a credential in one goes only to a file git
- * ignores.
+ * only when it is still as migration wrote it. A server without a record is
+ * taken over when it equals the conversion and stands in a file migration
+ * created without recording servers and nobody changed since. `privateSource` marks definitions git does not share. A
+ * credential can sit anywhere in one (a header argument, a shell line, a URL
+ * path), so they go only to a file git ignores, whatever they hold.
  */
 function createWorkspaceServerStager({ mcpCtx, options, warnings, youCheck }) {
   const ignoredTargets = new Map();
@@ -57,16 +54,16 @@ function createWorkspaceServerStager({ mcpCtx, options, warnings, youCheck }) {
       });
       return;
     }
-    if (privateSource && carriesCredential(config) && !isTargetIgnored(repoRoot)) {
+    const mayStore = !privateSource || isTargetIgnored(repoRoot);
+    const reportUnignored = () => {
       const item = {
-        category: 'mcp_private_secret',
+        category: 'mcp_private_server',
         target,
-        message: `Workspace MCP server "${name}" ${current ? 'was left as it is' : 'was not migrated'}: it holds a credential that only your own configuration has, and git would track ${targetPath}. Add ${WORKSPACE_MCP_REL} to the repository's .gitignore or .git/info/exclude and run the migration again.`,
+        message: `Workspace MCP server "${name}" ${current ? 'was left as it is' : 'was not migrated'}: only your own configuration has it, it may hold a credential, and git does not ignore ${targetPath}. Add ${WORKSPACE_MCP_REL} to the repository's .gitignore or .git/info/exclude (and untrack the file if git tracks it), then run the migration again.`,
       };
       warnings.push(item);
       youCheck.push({ ...item });
-      return;
-    }
+    };
     const convert = (ctx) => transformMcpServer(name, config, sourceLabel, ctx, {
       rewritePluginRoot: false,
       destination: targetPath,
@@ -74,11 +71,19 @@ function createWorkspaceServerStager({ mcpCtx, options, warnings, youCheck }) {
     if (current) {
       const next = convert({ existingAgyServerNames: mcpCtx.existingAgyServerNames, warnings: [], youCheck: [] });
       const currentHash = workspaceServerHash(current);
-      if (next && workspaceServerHash(next) === currentHash) return;
+      if (next && workspaceServerHash(next) === currentHash) {
+        if (!recordedHash && draft.asMigrated) draft.adopted.push({ name, sha256: currentHash });
+        if (!mayStore) reportUnignored();
+        return;
+      }
       if (recordedHash !== currentHash) {
         collision();
         return;
       }
+    }
+    if (!mayStore) {
+      reportUnignored();
+      return;
     }
     const transformed = convert(mcpCtx);
     if (!transformed) return;
@@ -158,11 +163,16 @@ export function planMcpServers(ctx) {
       if (!doc.mcpServers || typeof doc.mcpServers !== 'object' || Array.isArray(doc.mcpServers)) {
         doc.mcpServers = {};
       }
+      const record = recordedServers.get(normalizePathForCompare(targetPath));
       draft = {
         doc,
         written: [],
+        adopted: [],
         claimed: new Set(),
-        recorded: recordedServers.get(normalizePathForCompare(targetPath)) || new Map(),
+        recorded: record?.servers || new Map(),
+        // Once servers are recorded, one without a record is the user's.
+        asMigrated: Boolean(record) && record.servers.size === 0 && isRegularFile(targetPath)
+          && record.fileHashes.has(sha256Hex(fs.readFileSync(targetPath))),
       };
       workspaceMcpDrafts.set(targetPath, draft);
     }
@@ -193,7 +203,7 @@ export function planMcpServers(ctx) {
       // The content starts from the file as it is, so writing it keeps every
       // server and setting the user has there.
       Object.assign(filesToWrite[filesToWrite.length - 1], {
-        workspace_servers: draft.written,
+        workspace_servers: [...draft.written, ...draft.adopted],
         merges_existing: true,
       });
       parity.mcp_servers.planned += draft.written.length;

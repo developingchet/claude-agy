@@ -26,6 +26,9 @@ import {
 import { isServerRecord, isWorkspaceMcpConfig, workspaceServerHash } from './workspace-mcp.mjs';
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
+// A server added by hand between two migrations is part of the file's last
+// recorded hash, so that hash does not make every server migration's.
+const UNTOLD_SERVERS = 'more than one migration wrote to it, and the manifest does not say which MCP servers they added';
 
 // The manifest is editable by anything that can write the AGY profile, so each
 // record's path must be a migration destination before uninstall acts on it.
@@ -126,9 +129,11 @@ function recordsOnlyBackups(manifest) {
 /**
  * Plan the removal of the servers migration wrote into repositories'
  * .agents/mcp_config.json. A server that no longer has its recorded hash was
- * edited and stays, as does every server migration did not write.
+ * edited and stays, as does every server migration did not write. One that
+ * neither a record nor the file's original explains is named: a migration
+ * that kept no record of its servers may have written it.
  */
-function planMcpServerRemovals(manifest, paths, { refuse, skipModified, skipUnparsed }) {
+function planMcpServerRemovals(manifest, paths, { refuse, skipModified, skipUnparsed, reportUnrecorded }) {
   const groups = new Map();
   for (const rec of manifest.workspace_mcp_servers) {
     if (!isServerRecord(rec)) continue;
@@ -161,6 +166,13 @@ function planMcpServerRemovals(manifest, paths, { refuse, skipModified, skipUnpa
     if (edited.length > 0) {
       skipModified(file, sha256Hex(raw), `MCP server(s) ${edited.map((rec) => rec.name).join(', ')} were edited after migration; preserving them.`);
     }
+    const createdByMigration = manifest.created_files.some((rec) => rec && typeof rec.path === 'string' && sameFile(rec.path, file));
+    const explained = new Set([
+      ...present.map((rec) => rec.name),
+      ...(createdByMigration ? [] : originalServerNames(manifest, file, paths)),
+    ]);
+    const unrecorded = Object.keys(servers).filter((name) => !explained.has(name)).sort();
+    if (unrecorded.length > 0) reportUnrecorded(file, unrecorded);
     if (removed.length === 0) continue;
 
     const names = new Set(removed.map((rec) => rec.name));
@@ -168,7 +180,6 @@ function planMcpServerRemovals(manifest, paths, { refuse, skipModified, skipUnpa
       ...parsed.data,
       mcpServers: Object.fromEntries(Object.entries(servers).filter(([name]) => !names.has(name))),
     };
-    const createdByMigration = manifest.created_files.some((rec) => rec && typeof rec.path === 'string' && sameFile(rec.path, file));
     const deleteFile = createdByMigration && Object.keys(next).length === 1 && Object.keys(next.mcpServers).length === 0;
     removals.push({
       file,
@@ -179,6 +190,20 @@ function planMcpServerRemovals(manifest, paths, { refuse, skipModified, skipUnpa
     });
   }
   return { removals: removals.sort((a, b) => a.file.localeCompare(b.file)), files: new Set(groups.keys()) };
+}
+
+// Servers a workspace file had before migration first wrote to it.
+function originalServerNames(manifest, file, paths) {
+  const backup = findRecordedBackup(manifest, file, paths);
+  const original = backup.path ? readJsonSafe(backup.path, { allowEmptyObject: true }) : null;
+  const servers = original?.ok ? original.data?.mcpServers : null;
+  return servers && typeof servers === 'object' ? Object.keys(servers) : [];
+}
+
+function countBackups(manifest, target) {
+  return manifest.backups.filter((snapshot) => snapshot && Array.isArray(snapshot.files) && snapshot.files.some((file) => (
+    file && file.retired !== true && typeof file.original === 'string' && sameFile(file.original, target)
+  ))).length;
 }
 
 // The backed-up original when nothing but migration's servers was added since,
@@ -246,6 +271,11 @@ export function buildUninstallPlan(options = {}) {
         message: `Could not parse ${file} during uninstall (${error}); its migrated MCP servers stay.`,
       });
     },
+    reportUnrecorded: (file, names) => warnings.push({
+      category: 'uninstall_unrecorded_server',
+      target: file,
+      message: `MCP server(s) ${names.join(', ')} in ${file} stay, because the manifest has no record of them. You or an earlier version of the migration added them; remove the ones you do not need by hand, since a definition can hold a credential.`,
+    }),
   });
   const isServerFile = (file) => mcpServers.files.has(normalizePathForCompare(file));
   // A path recorded as both created and overwritten was created by migration
@@ -282,6 +312,11 @@ export function buildUninstallPlan(options = {}) {
         target: resolved,
         message: 'Skipped deletion because the manifest records no valid hash for this file.',
       });
+    } else if (currentHash !== rec.sha256 && isWorkspaceMcpConfig(resolved)
+      && currentHash === overwrittenHashes.get(normalizePathForCompare(resolved))) {
+      const reason = `${UNTOLD_SERVERS}; remove the migrated ones by hand`;
+      skippedModifiedFiles.push({ path: resolved, expected_sha256: rec.sha256, actual_sha256: currentHash, reason });
+      warnings.push({ category: 'uninstall_unrecorded_server', target: resolved, message: `Left ${resolved} as it is: ${reason}.` });
     } else if (currentHash !== rec.sha256 && currentHash !== overwrittenHashes.get(normalizePathForCompare(resolved))) {
       skippedModifiedFiles.push({
         path: resolved,
@@ -587,6 +622,7 @@ export function buildUninstallPlan(options = {}) {
     } else if (!hashValid) reason = 'the manifest records no valid hash for this file; restore manually';
     else if (currentHash !== rec.sha256) reason = 'edited after migration; restore manually';
     else if (isHookConfigPath(resolved)) reason = 'hooks stay disabled; re-enable manually';
+    else if (isWorkspaceMcpConfig(resolved) && countBackups(manifest, resolved) > 1) reason = `${UNTOLD_SERVERS}; remove the migrated ones by hand`;
     else if (!backup.path) reason = 'no migration backup found inside the backup directory; restore manually';
     else if (!backup.expected) reason = `its backup is unverified (the signed manifest records no hash for it); check ${backup.path} and restore it by hand`;
     else if (backup.sha256 !== backup.expected) reason = `its backup ${backup.path} no longer matches the hash recorded when it was taken; restore manually`;

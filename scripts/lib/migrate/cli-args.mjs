@@ -28,7 +28,7 @@ const ONLY_GROUPS = Object.freeze({
   mcp: [
     'mcp', 'mcp_servers', 'mcp_launcher', 'workspace_mcp', 'agy_mcp_config', 'plugin_mcp',
     'plugin_mcp_entry', 'plugin_mcp_support', 'mcp_collision', 'mcp_headers', 'mcp_secrets',
-    'mcp_private_secret',
+    'mcp_private_server',
   ],
   plugins: [
     'plugins', 'claude_plugin', 'native_plugin_import', 'plugin_skill', 'plugin_skills_link',

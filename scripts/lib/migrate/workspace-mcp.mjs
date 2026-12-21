@@ -11,12 +11,8 @@
 import path from 'node:path';
 
 import { runGitSync } from '../git-snapshot.mjs';
-import { SECRET_KEY_PATTERN } from './constants.mjs';
 import { canonicalJson, isRegularFile, normalizePathForCompare, sha256Hex } from './fs-utils.mjs';
 import { loadManifest, manifestIntegrity } from './manifest.mjs';
-
-const PLACEHOLDER_RE = /^(?:Bearer\s+)?\$\{[A-Za-z_][A-Za-z0-9_]*\}$/i;
-const URL_CREDENTIALS_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/\s@]+@/i;
 
 /**
  * @param {object} server  a server definition in AGY's format
@@ -41,14 +37,23 @@ export function isServerRecord(rec) {
 }
 
 /**
- * Servers earlier applies wrote, as name to hash per file. A manifest that
- * cannot be read or verified vouches for none.
+ * What earlier applies recorded per workspace file: the servers they wrote,
+ * as name to hash, and the hashes of the file as they left it. Those hashes
+ * are listed only for a file migration created, since an older file may have
+ * had the same server before. A manifest that cannot be read or verified
+ * vouches for nothing.
  * @param {any} paths  runtime paths
- * @returns {Map<string, Map<string, string>>}
+ * @returns {Map<string, { servers: Map<string, string>, fileHashes: Set<string> }>}
  */
 export function recordedWorkspaceServers(paths) {
-  /** @type {Map<string, Map<string, string>>} */
+  /** @type {Map<string, { servers: Map<string, string>, fileHashes: Set<string> }>} */
   const recorded = new Map();
+  const recordOf = (/** @type {string} */ file) => {
+    const key = normalizePathForCompare(file);
+    const record = recorded.get(key) || { servers: new Map(), fileHashes: new Set() };
+    recorded.set(key, record);
+    return record;
+  };
   if (!isRegularFile(paths.manifestPath)) return recorded;
   let manifest;
   try {
@@ -59,10 +64,13 @@ export function recordedWorkspaceServers(paths) {
   }
   if (manifestIntegrity(manifest).status !== 'verified') return recorded;
   for (const rec of manifest.workspace_mcp_servers) {
-    if (!isServerRecord(rec) || rec.unverified === true) continue;
-    const key = normalizePathForCompare(rec.file);
-    if (!recorded.has(key)) recorded.set(key, new Map());
-    /** @type {Map<string, string>} */ (recorded.get(key)).set(rec.name, rec.sha256);
+    if (isServerRecord(rec) && rec.unverified !== true) recordOf(rec.file).servers.set(rec.name, rec.sha256);
+  }
+  const trusted = (/** @type {any[]} */ records) => records.filter((rec) => rec && rec.unverified !== true
+    && typeof rec.path === 'string' && typeof rec.sha256 === 'string' && isWorkspaceMcpConfig(rec.path));
+  const created = new Set(trusted(manifest.created_files).map((rec) => normalizePathForCompare(rec.path)));
+  for (const rec of trusted([...manifest.created_files, ...manifest.modified_files])) {
+    if (created.has(normalizePathForCompare(rec.path))) recordOf(rec.path).fileHashes.add(rec.sha256);
   }
   return recorded;
 }
@@ -81,37 +89,6 @@ export function recordWorkspaceServers(manifest, file, servers) {
     )),
     ...servers.map(({ name, sha256 }) => ({ file: resolved, name, sha256 })),
   ];
-}
-
-function holdsSecret(name, value) {
-  if (typeof value !== 'string' || !value.trim() || PLACEHOLDER_RE.test(value.trim())) return false;
-  return SECRET_KEY_PATTERN.test(name) || URL_CREDENTIALS_RE.test(value.trim());
-}
-
-/**
- * Whether a Claude Code server definition carries a credential as text: an
- * HTTP header, a secret-named env value or argument, or a URL with a
- * password or a secret-named parameter. `${VAR}` references do not count.
- * @param {any} config
- */
-export function carriesCredential(config) {
-  if (!config || typeof config !== 'object') return false;
-  const headers = Object.values(config.headers && typeof config.headers === 'object' ? config.headers : {});
-  if (headers.some((value) => typeof value === 'string' && value.trim() && !PLACEHOLDER_RE.test(value.trim()))) return true;
-  if (Object.entries(config.env && typeof config.env === 'object' ? config.env : {}).some(([k, v]) => holdsSecret(k, v))) return true;
-  const args = (Array.isArray(config.args) ? config.args : []).filter((arg) => typeof arg === 'string');
-  for (const [i, arg] of args.entries()) {
-    if (URL_CREDENTIALS_RE.test(arg)) return true;
-    const option = /^--?([^=]+)(?:=(.*))?$/.exec(arg);
-    if (option && holdsSecret(option[1], option[2] ?? args[i + 1] ?? '')) return true;
-  }
-  for (const raw of [config.serverUrl, config.httpUrl, config.url]) {
-    if (typeof raw !== 'string') continue;
-    if (URL_CREDENTIALS_RE.test(raw.trim())) return true;
-    const query = raw.includes('?') ? raw.slice(raw.indexOf('?') + 1) : '';
-    if ([...new URLSearchParams(query)].some(([k, v]) => holdsSecret(k, v))) return true;
-  }
-  return false;
 }
 
 /**

@@ -5,7 +5,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
-import { carriesCredential } from '../scripts/lib/migrate/workspace-mcp.mjs';
 import { initGitRepo } from './helpers/agy-harness.mjs';
 import {
   buildSyntheticFixture,
@@ -160,43 +159,32 @@ test('sync leaves out a workspace MCP server that was removed after migration', 
   });
 });
 
-test('a credential from local scope goes into a repository only when git ignores the file', async () => {
+test('a local-scope MCP server goes into a repository only when git ignores the file', async () => {
   await withTempDir(async (root) => {
     const localServers = {
+      header: { command: 'npx', args: ['mcp-remote', 'https://mcp.example.com', '--header', 'X-Auth: example-value'] },
       plain: { command: 'node', args: ['plain.js'] },
-      private: { command: 'node', args: ['private.js'], env: { SERVICE_TOKEN: 'example-value' } },
-      referenced: { command: 'node', env: { SERVICE_TOKEN: '${SERVICE_TOKEN}' } },
     };
     const fx = buildSyntheticFixture(root, { localServers });
     fs.rmSync(path.join(fx.repoNormal, '.git'), { recursive: true });
     initGitRepo(fx.repoNormal, {});
+    shareServers(fx, { shared: { command: 'node', args: ['shared.js'] } });
 
     const tracked = dryRunAndApply(fixtureArgs(fx, '--include-repos')).dry;
-    assert.deepEqual(Object.keys(readJson(workspaceConfig(fx)).mcpServers).sort(), ['plain', 'referenced']);
-    assert.match(messages(tracked.you_check, 'mcp_private_secret'), /"private" was not migrated.*\.agents\/mcp_config\.json/);
+    assert.deepEqual(Object.keys(readJson(workspaceConfig(fx)).mcpServers), ['shared']);
+    const left = messages(tracked.you_check, 'mcp_private_server');
+    assert.match(left, /"header" was not migrated.*\.agents\/mcp_config\.json/);
+    assert.match(left, /"plain" was not migrated/);
     assert.doesNotMatch(JSON.stringify(tracked), /example-value/);
 
-    writeText(path.join(fx.repoNormal, '.git', 'info', 'exclude'), '.agents/mcp_config.json\n');
+    const exclude = path.join(fx.repoNormal, '.git', 'info', 'exclude');
+    writeText(exclude, '.agents/mcp_config.json\n');
     const ignored = dryRunAndApply(fixtureArgs(fx, '--include-repos')).dry;
-    assert.equal(readJson(workspaceConfig(fx)).mcpServers.private.env.SERVICE_TOKEN, 'example-value');
-    assert.equal(messages(ignored.you_check, 'mcp_private_secret'), '');
-    assert.ok(messages(ignored.you_check, 'mcp_secrets').includes(`copied into ${workspaceConfig(fx)}: SERVICE_TOKEN`));
-  });
-});
+    assert.deepEqual(Object.keys(readJson(workspaceConfig(fx)).mcpServers).sort(), ['header', 'plain', 'shared']);
+    assert.equal(messages(ignored.you_check, 'mcp_private_server'), '');
 
-test('credentials are recognised in headers, env values, arguments and URLs, but not in references', () => {
-  for (const config of [
-    { url: 'https://mcp.example.com', headers: { Authorization: 'Bearer abc' } },
-    { command: 'x', env: { API_KEY: 'abc' } },
-    { command: 'x', args: ['--api-key', 'abc'] },
-    { command: 'x', args: ['--token=abc'] },
-    { command: 'x', args: ['postgres://user:pw@db.example.com/x'] },
-    { url: 'https://mcp.example.com/?access_token=abc' },
-  ]) assert.equal(carriesCredential(config), true, JSON.stringify(config));
-  for (const config of [
-    { url: 'https://mcp.example.com/v1', headers: { Authorization: 'Bearer ${TOKEN}' } },
-    { command: 'x', env: { API_KEY: '${API_KEY}', LOG_LEVEL: 'info' } },
-    { command: 'x', args: ['--api-key', '${API_KEY}', '--port', '80'] },
-    null,
-  ]) assert.equal(carriesCredential(config), false, JSON.stringify(config));
+    writeText(exclude, '');
+    const exposed = runMigrateCli(fixtureArgs(fx, '--include-repos')).json;
+    assert.match(messages(exposed.you_check, 'mcp_private_server'), /"plain" was left as it is/);
+  });
 });

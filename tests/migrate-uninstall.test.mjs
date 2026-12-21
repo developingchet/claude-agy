@@ -13,6 +13,7 @@ import {
   runMigrateCli,
   withTempDir,
   writeJson,
+  writeSignedManifest,
   writeText,
 } from './helpers/migrate-fixtures.mjs';
 
@@ -87,6 +88,74 @@ test('uninstall keeps and reports a migrated MCP server that was edited afterwar
     assert.equal(applied.skipped_modified_files.length, 1);
     assert.match(applied.skipped_modified_files[0].reason, /one were edited after migration/);
   });
+});
+
+// A manifest of a release that recorded files but not their MCP servers.
+function forgetServerRecords(fx) {
+  const file = path.join(fx.geminiRoot, '.claude-agy-migrate', 'manifest.json');
+  const { workspace_mcp_servers: servers, ...manifest } = readJson(file);
+  assert.ok(servers.length > 0);
+  writeSignedManifest(file, fx.homeDir, manifest);
+}
+
+function addServerByHand(fx) {
+  const config = readJson(workspaceConfig(fx));
+  config.mcpServers.byHand = server('by-hand.js');
+  writeJson(workspaceConfig(fx), config);
+}
+
+const unrecordedServers = (result) => result.compatibility_warnings
+  .filter((item) => item.category === 'uninstall_unrecorded_server').map((item) => item.message).join('\n');
+
+test('a migration takes over the servers of an mcp_config.json created before servers were recorded', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    shareServers(fx, { one: server('one.js') });
+    migrateRepos(fx);
+    forgetServerRecords(fx);
+    shareServers(fx, { one: server('one.js'), two: server('two.js') });
+    migrateRepos(fx);
+    const { dry } = uninstall(fx);
+    assert.equal(unrecordedServers(dry), '');
+    assert.equal(fs.existsSync(workspaceConfig(fx)), false);
+  });
+});
+
+test('uninstall names the MCP servers that no record covers and leaves them', async () => {
+  for (const existing of [null, { mcpServers: { mine: server('mine.js') } }]) {
+    await withTempDir(async (root) => {
+      const fx = buildSyntheticFixture(root);
+      if (existing) writeJson(workspaceConfig(fx), existing);
+      shareServers(fx, { one: server('one.js') });
+      migrateRepos(fx);
+      forgetServerRecords(fx);
+      addServerByHand(fx);
+      shareServers(fx, { one: server('one.js'), two: server('two.js') });
+      migrateRepos(fx);
+      const { dry } = uninstall(fx);
+      assert.match(unrecordedServers(dry), /MCP server\(s\) byHand, one in /);
+      assert.deepEqual(Object.keys(readJson(workspaceConfig(fx)).mcpServers).sort(), ['byHand', ...(existing ? ['mine'] : []), 'one']);
+    });
+  }
+});
+
+test('uninstall leaves an mcp_config.json that several migrations wrote without recording their servers', async () => {
+  for (const existing of [null, { mcpServers: { mine: server('mine.js') } }]) {
+    await withTempDir(async (root) => {
+      const fx = buildSyntheticFixture(root);
+      if (existing) writeJson(workspaceConfig(fx), existing);
+      shareServers(fx, { one: server('one.js') });
+      migrateRepos(fx);
+      addServerByHand(fx);
+      shareServers(fx, { one: server('one.js'), two: server('two.js') });
+      migrateRepos(fx);
+      forgetServerRecords(fx);
+      const before = fs.readFileSync(workspaceConfig(fx), 'utf8');
+      const { applied } = uninstall(fx);
+      assert.equal(fs.readFileSync(workspaceConfig(fx), 'utf8'), before);
+      assert.match(JSON.stringify(applied), /more than one migration wrote to it/);
+    });
+  }
 });
 
 test('every backup is restorable after an uninstall that left nothing behind', async () => {

@@ -95,6 +95,7 @@ export function finalizeMigrationPlan(ctx) {
       action: f.action,
       content: f.content,
       containment_root: f.containment_root || null,
+      workspace_servers: f.workspace_servers || null,
     })),
     copied_plugin_files: copiedPluginFiles.map((f) => ({
       source: f.source,

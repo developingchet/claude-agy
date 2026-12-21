@@ -125,6 +125,7 @@ function syncHashPayload(recorded, operations, expected, trust) {
     migration_options: recorded,
     files_to_write: operations.files_to_write.map((f) => ({
       path: f.path, action: f.action, content: f.content, containment_root: f.containment_root || null,
+      workspace_servers: f.workspace_servers || null,
     })),
     copied_plugin_files: operations.copied_plugin_files.map((f) => ({
       source: f.source, target: f.target, sha256: f.sha256, execute_bits: f.execute_bits,
