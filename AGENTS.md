@@ -67,6 +67,8 @@ npm run mutate -- --file scripts/lib/permissions.mjs --test "node --test --test-
 
 `scripts/typecheck.mjs` installs `typescript` and `@types/node` at pinned versions into a per-user cache outside the repository (`CLAUDE_AGY_TOOL_CACHE`, else the platform cache directory). The engine writes its types to `.claude-plugin/types/` (gitignored) when it loads the plugin; `CLAUDE_CODE_TYPES` points the contract test and the hooks typecheck at another copy. `scripts/mutate.mjs` mutates a temporary copy of the repository, never the working tree; CI runs it only on manual `workflow_dispatch`.
 
+The containment tests that start bubblewrap (`tests/agy-containment.test.mjs`) are skipped on a host that cannot run it. `AGY_TEST_REQUIRE_BWRAP=1` makes such a host fail them instead; CI installs bubblewrap and sets it on its Ubuntu legs.
+
 Live drift checks against a real authenticated `agy` binary are strictly opt-in in `tests/live-drift.test.mjs` (`AGY_LIVE=1` for zero-quota probes, `AGY_LIVE=1 AGY_LIVE_TURNS=1` for three single-turn checks that spend quota) and must never run in CI.
 
 `node scripts/canary.mjs` compares the installed agy with the capability baseline using version and help commands only, so it spends no quota; `--turns` spends one read-only AGY turn and must never run in CI. After a deliberate agy upgrade, run `node scripts/canary.mjs --update-baseline` and `node scripts/gen-compat.mjs`, and commit `scripts/lib/compat/baseline.json` with `docs/compatibility.md`. Known issues and sandbox notes for the page live in `scripts/lib/compat/notes.mjs`.

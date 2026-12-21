@@ -949,15 +949,23 @@ test('the stream-json turn spawns through the containment wrapper with its envir
 
 // Runs the fake CLI under real bubblewrap where the host has a root-owned
 // bwrap and allows unprivileged user namespaces; skipped elsewhere (Windows,
-// macOS, CI images whose AppArmor policy forbids the namespaces).
+// macOS, images whose AppArmor policy forbids the namespaces). With
+// AGY_TEST_REQUIRE_BWRAP=1, which CI sets on Ubuntu, a host that cannot run
+// them fails instead.
 function liveBwrap() {
-  if (process.platform !== 'linux') return null;
+  const unavailable = (reason) => {
+    if (process.env.AGY_TEST_REQUIRE_BWRAP === '1') throw new Error(`AGY_TEST_REQUIRE_BWRAP=1, but bubblewrap cannot run here: ${reason}`);
+    return null;
+  };
+  if (process.platform !== 'linux') return unavailable(`the platform is ${process.platform}`);
+  let probe;
   try {
     const bwrap = resolveBwrapBinary({ env: {} });
-    return probeBwrap(bwrap, { env: process.env }).ok ? bwrap : null;
-  } catch {
-    return null;
+    probe = { bwrap, ...probeBwrap(bwrap, { env: process.env }) };
+  } catch (err) {
+    return unavailable(err.message);
   }
+  return probe.ok ? probe.bwrap : unavailable(probe.reason);
 }
 
 test('a contained run writes the workspace but not the rest of the host', { skip: liveBwrap() ? false : 'bubblewrap with user namespaces is not available' }, async () => {

@@ -47,6 +47,18 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
 
+      # The containment tests start bubblewrap, which needs user namespaces;
+      # Ubuntu's AppArmor policy keeps them from unprivileged programs.
+      # AGY_TEST_REQUIRE_BWRAP=1 fails those tests where they would be skipped.
+      - name: Set up bubblewrap
+        if: matrix.os == 'ubuntu-latest'
+        timeout-minutes: 3
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          echo 'AGY_TEST_REQUIRE_BWRAP=1' >> "$GITHUB_ENV"
+
       - name: Syntax check ESM scripts
         run: node scripts/check-syntax.mjs
 
