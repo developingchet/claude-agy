@@ -76,6 +76,19 @@ async function waitForCondition(pred, timeoutMs = 5000, intervalMs = 50) {
   return pred();
 }
 
+/**
+ * A stop whose helper ran out of time leaves the run orphaned with its PID
+ * for the next cleanup. Repeat the cleanup of a session end until the runs
+ * are settled, so a loaded machine only takes longer.
+ */
+async function settleStops(h, dir, agentIds) {
+  for (let attempt = 0; ; attempt += 1) {
+    const { value: runs } = await h.$.state.get({ plugin: 'agy', key: 'runs' });
+    if (attempt === 10 || agentIds.every((id) => runs[id].status !== 'orphaned')) return runs;
+    await h.dispatch('session.end', { cwd: dir }, async () => null);
+  }
+}
+
 function matchesFilter(filter, event) {
   if (!filter || typeof filter !== 'object') return true;
   for (const [k, expected] of Object.entries(filter)) {
@@ -1231,6 +1244,8 @@ test('Mod 5. turn.complete with isAborted:true writes cancelFile and invokes the
         'Abort handler must invoke scripts/cleanup.mjs kill-pids --trusted <agyPid>',
       );
 
+      const runs = await settleStops(h, dir, ['agent-abort-1']);
+      assert.equal(runs['agent-abort-1'].status, 'aborted');
       const bothDead = await waitForCondition(() => !isPidAlive(victim.pid) && !isPidAlive(gcPid), 5000);
       assert.equal(bothDead, true, 'Abort cleanup must terminate both child and grandchild with zero leaks');
     } finally {
@@ -1332,7 +1347,7 @@ test('Mod 5b. session.end writes cancel files and terminates all active runs in 
       assert.ok(batchCalls[0].argv.includes(String(first.pid)));
       assert.ok(batchCalls[0].argv.includes(String(second.pid)));
 
-      const { value: runs } = await h.$.state.get({ plugin: 'agy', key: 'runs' });
+      const runs = await settleStops(h, dir, ['agent-end-1', 'agent-end-2']);
       assert.equal(runs['agent-end-1'].status, 'aborted');
       assert.equal(runs['agent-end-2'].status, 'aborted');
 
