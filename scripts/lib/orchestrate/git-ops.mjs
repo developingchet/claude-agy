@@ -35,7 +35,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { SUBMODULE_ISOLATION_CONFIG, withSubmodulesIgnored } from '../git-isolation.mjs';
+import { SUBMODULE_ISOLATION_CONFIG, gitProgram, withSubmodulesIgnored } from '../git-isolation.mjs';
 import { parsePorcelainStatus } from '../git-snapshot.mjs';
 import { filterEnv } from '../host-env.mjs';
 import { redactSecrets } from '../review.mjs';
@@ -120,7 +120,7 @@ function guardPaths() {
   /** @type {string[]} */
   const lines = [];
   for (const key of CARRIED_SYSTEM_KEYS) {
-    const res = spawnSync('git', ['config', '--system', '--get', key], {
+    const res = spawnSync(gitProgram(process.env), ['config', '--system', '--get', key], {
       env: filterEnv(process.env, (upper) => upper.startsWith('GIT_')),
       shell: false,
       windowsHide: true,
@@ -146,7 +146,7 @@ function guardPaths() {
  */
 export function git(cwd, args, { env = process.env, extraEnv = {}, timeout = 60000, input, repo = null } = {}) {
   const g = guardPaths();
-  const res = spawnSync('git', [
+  const res = spawnSync(gitProgram(env), [
     '-c', `core.hooksPath=${g.hooks}`,
     '-c', 'core.fsmonitor=false',
     '-c', `core.attributesFile=${g.attributes}`,

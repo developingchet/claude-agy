@@ -5,6 +5,7 @@
 ### Fixed
 
 - Under `--contain bwrap`, a contained agent could rename a directory above a read-only path (`.git`, `~/.gemini/antigravity-cli`) and put its own copy, with its own hooks or settings, at the old name. Those directories are now mount points that cannot be renamed or removed inside the sandbox.
+- On Windows, git is started from an absolute `PATH` directory. A `git.exe` at the root of a workspace was found before `PATH` and ran on the host, for example for the workspace check of a `--read-only` run.
 
 ## 0.1.5
 

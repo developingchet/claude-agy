@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isPrivateFilePath } from './context/private-paths.mjs';
-import { SUBMODULE_ISOLATION_CONFIG, withSubmodulesIgnored } from './git-isolation.mjs';
+import { SUBMODULE_ISOLATION_CONFIG, gitProgram, withSubmodulesIgnored } from './git-isolation.mjs';
 import { isInsideRoot, realPathSafe } from './util.mjs';
 
 const BASE_REF_RE = /^[A-Za-z0-9._/@~^-]+$/;
@@ -107,14 +107,15 @@ function scrubGitEnv(env) {
  * @returns {GitResult<string | Buffer>}
  */
 function runGit(cwd, args, gitEnv, opts = {}) {
-  return spawnSync('git', [
+  const env = scrubGitEnv(gitEnv);
+  return spawnSync(gitProgram(env), [
     '-c', 'core.fsmonitor=false',
     ...SUBMODULE_ISOLATION_CONFIG,
     '--no-optional-locks',
     ...withSubmodulesIgnored(args),
   ], {
     cwd,
-    env: scrubGitEnv(gitEnv),
+    env,
     shell: false,
     windowsHide: true,
     encoding: opts.encoding ?? 'utf8',

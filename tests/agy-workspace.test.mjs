@@ -4,11 +4,15 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { EXIT, READ_ONLY_SETTINGS } from '../scripts/agy.mjs';
+import { gitProgram } from '../scripts/lib/git-isolation.mjs';
+import { runGitSync } from '../scripts/lib/git-snapshot.mjs';
+import { git } from '../scripts/lib/orchestrate/git-ops.mjs';
 import {
   collectGitDiffContext,
   createIsolatedSnapshot,
   redactSecrets,
 } from '../scripts/lib/review.mjs';
+import { createWorkspaceGuard } from '../scripts/lib/workspace-guard.mjs';
 import {
   baseEnv,
   initGitRepo,
@@ -455,5 +459,37 @@ test('diff prompts omit private paths from branch, index, working tree and untra
     assert.match(diff.diff_text, /public edit/);
     assert.deepEqual(diff.skipped_files.filter((f) => f.reason === 'private').map((f) => f.path).sort(),
       ['.env', '.env.local', 'swap/auth.json', 'swap/deep/nested/.env']);
+  });
+});
+
+test('git resolves to the first git.exe in an absolute PATH directory on Windows and stays a bare name elsewhere', () => {
+  assert.equal(gitProgram({ PATH: '/usr/bin' }, 'linux'), 'git');
+  const missing = gitProgram({ Path: '.;tools;;C:relative' }, 'win32');
+  assert.match(missing, /^[A-Za-z]:\\.*\\System32\\git\.exe$/i, 'relative entries never name a program');
+});
+
+test('a git.exe in the workspace is not run in place of Git', { skip: process.platform === 'win32' ? false : 'only Windows searches the working directory' }, async () => {
+  await withTempDir(async (dir) => {
+    initGitRepo(dir, { 'a.txt': 'a\n' });
+    fs.copyFileSync(path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'hostname.exe'), path.join(dir, 'git.exe'));
+    // Windows skips the working directory when this variable is set.
+    const saved = process.env.NoDefaultCurrentDirectoryInExePath;
+    delete process.env.NoDefaultCurrentDirectoryInExePath;
+    try {
+      const args = ['rev-parse', '--is-inside-work-tree'];
+      assert.equal(runGitSync(dir, args, process.env).stdout.trim(), 'true');
+      assert.equal(git(dir, args).stdout.trim(), 'true');
+      assert.equal(collectGitDiffContext({ cwd: dir, gitEnv: process.env }).is_git_repo, true);
+      const guard = createWorkspaceGuard({ roots: [dir] });
+      try {
+        const created = path.join(dir, 'created.txt');
+        fs.writeFileSync(created, 'x');
+        assert.equal(guard.restore(created).action, 'deleted', 'git check-ignore answers for a file the run created');
+      } finally {
+        guard.cleanup();
+      }
+    } finally {
+      if (saved !== undefined) process.env.NoDefaultCurrentDirectoryInExePath = saved;
+    }
   });
 });
