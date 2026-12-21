@@ -27,6 +27,7 @@
 - Client enforcement splits a `sed` script where sed does. A delimiter inside `[...]` or a label hid the file of a `w` command from an `Edit` deny rule, and `sed 's/[^/]*$//'` asked for approval. Where implementations of sed read a script differently, everything one of them does counts.
 - Under client enforcement, `tar xf -- --to-command='...'` and `tar -W use-compress-program=...` ask under a `Bash(tar:*)` allow rule. The first took the value of `f` for the end of the options, and bsdtar reads `-W` as a long option. `-H`, `-L` and `-s` ask as well, since GNU tar and bsdtar read them differently.
 - Under client enforcement, `sqlite3`, `gdb`, the vim family, `sftp` and `ssh` ask when a pipe, an input redirection or a here-document feeds them, whatever rule allows them. They run the commands they read there, so `echo '.shell id' | sqlite3 a.db` ran a program under `Bash(sqlite3:*)`.
+- A `go build -ldflags=...` command of a certain form no longer hangs a client-enforced run. The check for harmless linker flags could take exponential time.
 
 ## 0.1.5
 

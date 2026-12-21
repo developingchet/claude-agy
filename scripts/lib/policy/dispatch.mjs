@@ -120,8 +120,48 @@ const PY_PROJECT = { flags: ['-q', '--quiet', '-v', '--verbose', '-n', '--no-int
 /** @type {ArgScanner} */
 const cargoConfig = (args) => (args.some((a) => /^--config(?:=|$)/.test(a)) ? '--config can name a program' : null);
 
-/** Linker flags that run nothing: `-s -w -X main.version=1`. */
-const SAFE_LDFLAGS_RE = /^(?:[\w./]+=)?\s*(?:-[sw]|-X[= ](?:'[^']*'|"[^"]*"|[^\s'"]+)|-H=?\w+|-buildid=\S*|\s)*$/;
+/**
+ * The words of a -ldflags value, split as go does: at blanks, with a word that
+ * starts with a quote reaching to the next one; null for an open quote.
+ * @param {string} value
+ * @returns {string[]|null}
+ */
+function ldflagWords(value) {
+  /** @type {string[]} */
+  const words = [];
+  let k = 0;
+  while (k < value.length) {
+    if (/\s/.test(value[k])) {
+      k += 1;
+      continue;
+    }
+    const quote = value[k] === "'" || value[k] === '"' ? value[k] : '';
+    const from = quote ? k + 1 : k;
+    let end = from;
+    while (end < value.length && (quote ? value[end] !== quote : !/\s/.test(value[end]))) end += 1;
+    if (quote && end === value.length) return null;
+    words.push(value.slice(from, end));
+    k = quote ? end + 1 : end;
+  }
+  return words;
+}
+
+/**
+ * Whether a -ldflags value holds only linker flags that run nothing, such as
+ * `-s -w -X main.version=1`. A package pattern may come first: `all=-s`.
+ * @param {string} value
+ * @returns {boolean}
+ */
+function safeLdflags(value) {
+  const flags = value.trim();
+  const words = ldflagWords(flags.startsWith('-') ? flags : flags.slice(flags.indexOf('=') + 1));
+  if (!words) return false;
+  for (let k = 0; k < words.length; k += 1) {
+    if (words[k] === '-X' || words[k] === '-H') k += 1;
+    else if (!/^-(?:[sw]$|[XH]=|buildid=)/.test(words[k])) return false;
+  }
+  return true;
+}
 
 /**
  * @param {boolean} first options end at the first operand, the program `go run` runs
@@ -135,7 +175,7 @@ function goScanner(first) {
     for (let k = 0; k < args.length; k += 1) {
       const m = /^--?ldflags(?:=([^]*))?$/.exec(args[k]);
       if (!m) others.push(args[k]);
-      else if (!SAFE_LDFLAGS_RE.test(m[1] ?? args[k += 1] ?? '')) return '-ldflags can name the linker to run';
+      else if (!safeLdflags(m[1] ?? args[k += 1] ?? '')) return '-ldflags can name the linker to run';
     }
     return options(others);
   };
