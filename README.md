@@ -1,3 +1,7 @@
+<p align="center">
+  <img src=".github/logo.webp" width="176" alt="A cyan crystal suspended inside a gyroscope">
+</p>
+
 # `claude-agy` (`agy` Plugin for Claude Code)
 
 [![CI](https://github.com/developingchet/claude-agy/actions/workflows/ci.yml/badge.svg)](https://github.com/developingchet/claude-agy/actions/workflows/ci.yml)
