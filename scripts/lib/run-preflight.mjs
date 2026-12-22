@@ -220,8 +220,16 @@ export function loadSyncedPermissions(opts, absCwd, homeDir, preWarnings) {
     platform: effPlatform,
     expandRoots: [absCwd, ...opts.addDirs],
   });
+  // A user or managed settings file that exists but cannot be read may hold
+  // deny rules; the run does not start without them.
+  if (syncedPerms.errors.length > 0) {
+    fail(`${syncedPerms.errors.join('; ')}. Permission sync does not run without these rules. Hint: Fix or remove the file.`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
+  }
   if (syncedPerms.warnings.length > 0) {
     preWarnings.push(...syncedPerms.warnings);
+  }
+  if (syncedPerms.ask.length > 0 && !opts.readOnly) {
+    preWarnings.push('Synced Claude ask rules act as deny rules in this run: headless Auto has nobody to approve the action. Use --enforce client to be asked.');
   }
   return syncedPerms;
 }

@@ -295,7 +295,7 @@ export function parseRunArgs(argv) {
         break;
       case '--require-quota': noVal(); opts.requireQuota = true; break;
       case '--answer-dir': opts.answerDir = nextVal(); break;
-      case '--allow-unsandboxed': opts.allowUnsandboxed = true; break;
+      case '--allow-unsandboxed': noVal(); opts.allowUnsandboxed = true; break;
       case '--answer-timeout': {
         opts.answerTimeout = validateAnswerTimeout(nextVal(), '--answer-timeout');
         opts.explicit.answerTimeout = true;

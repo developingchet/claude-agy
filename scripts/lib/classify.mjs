@@ -144,12 +144,12 @@ export function classifyOutcome(ctx) {
     const completed = result?.status === 'SUCCESS' && hasOutput && (childExitCode === 0 || salvaged)
       && (!parsedSchema || validateJsonSchema(structuredOutput, parsedSchema).valid);
     if (completed) {
-      return { status: 'SUCCESS', exitCode: EXIT.SUCCESS, error: null, warning: completedDenialWarning(deniedActions.length) };
+      return { status: 'SUCCESS', exitCode: EXIT.SUCCESS, error: null, refused: true, warning: completedDenialWarning(deniedActions.length) };
     }
     const permError = readOnly
       ? 'Action denied by AGY read-only policy. Hint: Narrow the request, retry without tools when the task can be answered from the prompt, or add --allow-url only when the task needs a URL fetch. Do not drop --read-only to retry the same action.'
       : 'Action denied by AGY permission policy. Hint: Check ~/.gemini/antigravity-cli/settings.json, admin_settings.json, or --sync-claude-permissions rules for blocking deny/ask entries.';
-    return { status: 'PERMISSION_DENIED', exitCode: EXIT.PERMISSION_DENIED, error: permError };
+    return { status: 'PERMISSION_DENIED', exitCode: EXIT.PERMISSION_DENIED, refused: true, error: permError };
   }
   // antigravity-cli#848 salvage: valid structured_output present on ERROR result without quota/auth/model/denial failure
   if (

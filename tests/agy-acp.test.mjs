@@ -4,6 +4,8 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { EXIT } from '../scripts/agy.mjs';
+import { CliError } from '../scripts/lib/cli.mjs';
+import { runAgyAcpTurn } from '../scripts/lib/acp.mjs';
 import { runWrapperAsync, withTempDir, writePromptFile } from './helpers/agy-harness.mjs';
 
 // ---------------------------------------------------------------------------
@@ -213,6 +215,19 @@ test('34a. ACP empty configOptions fails closed (exit 17), --read-only denies fe
     assert.equal(invalidSchemaRes.json?.status, 'SCHEMA_VALIDATION_FAILED');
     assert.ok(Array.isArray(invalidSchemaRes.json?.schema_errors) && invalidSchemaRes.json.schema_errors.length > 0);
   });
+});
+
+test('an ACP launch that throws ends the turn with the refusal or the launch error', { timeout: 10000 }, async () => {
+  const turn = (/** @type {() => never} */ wrapSpawn) => runAgyAcpTurn({
+    agyInvocation: { command: process.execPath }, cwd: process.cwd(), promptText: 'x', wrapSpawn,
+  });
+  await assert.rejects(
+    turn(() => { throw new CliError('no sandbox', EXIT.AUTO_UNAVAILABLE, 'CONTAINMENT_UNAVAILABLE'); }),
+    (err) => err instanceof CliError && err.exitCode === EXIT.AUTO_UNAVAILABLE,
+  );
+  const failed = await turn(() => { throw new Error('spawn UNKNOWN'); });
+  assert.equal(failed.dispatched, false);
+  assert.match(failed.agyError?.message ?? '', /spawn UNKNOWN/);
 });
 
 // ---------------------------------------------------------------------------

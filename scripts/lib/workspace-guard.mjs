@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { SUBMODULE_ISOLATION_CONFIG, withSubmodulesIgnored } from './git-isolation.mjs';
+import { SUBMODULE_ISOLATION_CONFIG, gitProgram, withSubmodulesIgnored } from './git-isolation.mjs';
 import { filterEnv } from './host-env.mjs';
 import { normPath, realPathSafe } from './util.mjs';
 
@@ -48,7 +48,7 @@ const SKIP_DIRS = new Set(['.git', 'node_modules']);
  * @param {NodeJS.ProcessEnv} env
  */
 function git(cwd, args, env) {
-  return spawnSync('git', [
+  return spawnSync(gitProgram(env), [
     '-c', 'core.fsmonitor=false',
     ...SUBMODULE_ISOLATION_CONFIG,
     '--no-optional-locks',
@@ -85,6 +85,21 @@ export function normalizeReportedPath(raw, base = null) {
   }
   if (/^\/[A-Za-z]:[\\/]/.test(p)) p = p.slice(1);
   return base ? path.resolve(base, p) : path.resolve(p);
+}
+
+/**
+ * The name Windows opens for a path: it drops trailing dots and spaces from
+ * each segment and takes what follows a colon as a stream of the file, so
+ * `AGENTS.md.` and `AGENTS.md::$DATA` are both `AGENTS.md`.
+ * @param {string} p absolute path
+ * @returns {string}
+ */
+export function win32FileName(p) {
+  const { root } = path.win32.parse(p);
+  const segments = p.slice(root.length).split(/[\\/]+/)
+    .map((s) => s.replace(/:[^]*$/, '').replace(/[. ]+$/, ''))
+    .filter(Boolean);
+  return root + segments.join('\\');
 }
 
 const MAX_LINK_HOPS = 40;

@@ -120,6 +120,7 @@ test('containInvocation mounts in a fixed order with read-only overlays after th
     '--ro-bind', '/tmp/claude-agy-settings-x', '/tmp/claude-agy-settings-x',
     '--bind', '/home/dev/src/app', '/home/dev/src/app',
     '--bind', '/home/dev/src/lib', '/home/dev/src/lib',
+    '--bind-try', '/home/dev/src/app/.git', '/home/dev/src/app/.git',
     '--ro-bind-try', '/home/dev/.gemini/config', '/home/dev/.gemini/config',
     '--perms', '0555', '--tmpfs', '/home/dev/.gemini/commands', '--remount-ro', '/home/dev/.gemini/commands',
     '--ro-bind-try', '/home/dev/src/app/.git/config', '/home/dev/src/app/.git/config',
@@ -480,6 +481,60 @@ test('a linked hooks directory or .git inside the workspace refuses the run befo
   assert.doesNotThrow(() => createSpawnWrapper(PLAN, [ws], {
     gitHookDirs: ['/home/dev/main/.git/hooks'], fsProbe: fakeFs([], { '/home/dev/main/.git/hooks': '/x' }, [ws]),
   }), 'a link outside the writable directories cannot be replaced from inside');
+});
+
+test('a link at any directory above a git control or protected CLI configuration refuses the run', () => {
+  const ws = '/home/dev/src/app';
+  const control = `${ws}/.git/modules/libs/core/config`;
+  const parents = [`${ws}/.git`, `${ws}/.git/modules`, `${ws}/.git/modules/libs`, `${ws}/.git/modules/libs/core`];
+  for (const link of parents) {
+    for (const opts of [{ gitProtectPaths: [control] }, { gitHookDirs: [`${ws}/.git/modules/libs/core/hooks`] }]) {
+      const fsProbe = fakeFs([control], { [link]: '/home/dev/shared' }, [ws, ...parents.filter((d) => d !== link)]);
+      assert.throws(
+        () => createSpawnWrapper(PLAN, [ws], { ...opts, fsProbe }),
+        (err) => isContainmentRefusal(err) && err.message.includes(`through the link ${link}`),
+        link,
+      );
+    }
+  }
+  const nested = cliStateLayout('agy', { homeDir: '/home/dev' }).protected.map((entry) => entry.path)
+    .filter((p) => p.split('/').length > 5);
+  assert.ok(nested.length > 0);
+  for (const target of nested) {
+    for (let link = path.posix.dirname(target); link !== '/home/dev/.gemini'; link = path.posix.dirname(link)) {
+      const above = [];
+      for (let dir = path.posix.dirname(link); dir !== '/home'; dir = path.posix.dirname(dir)) above.push(dir);
+      assert.throws(
+        () => prepare('agy', {}, fakeFs([target], { [link]: '/home/dev/dotfiles/agy' }, above)),
+        (err) => isContainmentRefusal(err) && err.message.includes(`through the link ${link}`),
+        link,
+      );
+    }
+  }
+});
+
+test('a directory above a protected path that became a link after planning refuses the spawn', () => {
+  const ws = '/home/dev/src/app';
+  const plan = {
+    ...PLAN,
+    protectedMounts: [{ source: '/home/dev/.gemini/antigravity-cli/settings.json', dest: '/home/dev/.gemini/antigravity-cli/settings.json' }],
+    protectedEmptyDirs: ['/home/dev/.gemini/config/skills'],
+  };
+  const dirs = [ws, `${ws}/lib`, `${ws}/lib/.git`, '/home/dev/.gemini/antigravity-cli', '/home/dev/.gemini/config'];
+  const links = {};
+  const fsProbe = fakeFs(['/usr/bin/agy'], links, dirs);
+  const wrap = createSpawnWrapper(plan, [`${ws}/lib`, ws], { gitProtectPaths: [`${ws}/lib/.git/config`], fsProbe });
+  const inv = { command: '/usr/bin/agy', prefixArgs: [], args: [], cwd: ws };
+  assert.doesNotThrow(() => wrap(inv));
+  for (const link of [
+    `${ws}/lib`, `${ws}/lib/.git`,
+    '/home/dev/.gemini/antigravity-cli', '/home/dev/.gemini/antigravity-cli/settings.json',
+    '/home/dev/.gemini/config', '/home/dev/.gemini/config/skills',
+  ]) {
+    links[link] = '/home/dev/elsewhere';
+    assert.throws(() => wrap(inv), (err) => isContainmentRefusal(err) && err.message.includes(link), link);
+    delete links[link];
+  }
 });
 
 test('git controls that git reports by the real path of a linked workspace are protected under the workspace\'s own name', () => {
@@ -894,15 +949,23 @@ test('the stream-json turn spawns through the containment wrapper with its envir
 
 // Runs the fake CLI under real bubblewrap where the host has a root-owned
 // bwrap and allows unprivileged user namespaces; skipped elsewhere (Windows,
-// macOS, CI images whose AppArmor policy forbids the namespaces).
+// macOS, images whose AppArmor policy forbids the namespaces). With
+// AGY_TEST_REQUIRE_BWRAP=1, which CI sets on Ubuntu, a host that cannot run
+// them fails instead.
 function liveBwrap() {
-  if (process.platform !== 'linux') return null;
+  const unavailable = (reason) => {
+    if (process.env.AGY_TEST_REQUIRE_BWRAP === '1') throw new Error(`AGY_TEST_REQUIRE_BWRAP=1, but bubblewrap cannot run here: ${reason}`);
+    return null;
+  };
+  if (process.platform !== 'linux') return unavailable(`the platform is ${process.platform}`);
+  let probe;
   try {
     const bwrap = resolveBwrapBinary({ env: {} });
-    return probeBwrap(bwrap, { env: process.env }).ok ? bwrap : null;
-  } catch {
-    return null;
+    probe = { bwrap, ...probeBwrap(bwrap, { env: process.env }) };
+  } catch (err) {
+    return unavailable(err.message);
   }
+  return probe.ok ? probe.bwrap : unavailable(probe.reason);
 }
 
 test('a contained run writes the workspace but not the rest of the host', { skip: liveBwrap() ? false : 'bubblewrap with user namespaces is not available' }, async () => {
@@ -935,6 +998,27 @@ test('a contained run writes the workspace but not the rest of the host', { skip
     } finally {
       fs.rmSync(inHome, { force: true });
     }
+  });
+});
+
+test('under bubblewrap, a commondir file that the run or a verify command creates is moved aside', { skip: liveBwrap() ? false : 'bubblewrap with user namespaces is not available' }, async () => {
+  await withTempDir(async (dir) => {
+    const ws = path.join(dir, 'ws');
+    fs.mkdirSync(ws);
+    initGitRepo(ws, { 'a.txt': 'a\n', 'seed/commondir': '../seed\n' });
+    const planted = path.join(fs.realpathSync(ws), '.git', 'commondir');
+    const plant = { AGY_TEST_PLATFORM: 'linux', FAKE_AGY_MUTATE_JSON: JSON.stringify([{ op: 'write', path: '.git/commondir', content: '../seed\n' }]) };
+    const run = await runWrapperAsync(['run', '--contain', 'bwrap', '--prompt-file', writePromptFile(dir, 'Reply with OK'), '--cwd', ws], { env: plant });
+    assert.equal(run.code, EXIT.SUCCESS, run.stdout + run.stderr);
+    assert.deepEqual(run.json.provenance.containment.quarantined_config_files.map((q) => q.path), [planted]);
+    assert.equal(fs.existsSync(planted), false);
+
+    const task = await runWrapperAsync([
+      'task', '--prompt', 'Reply with OK', '--cwd', ws, '--verify', 'cp seed/commondir .git/commondir', '--', '--contain', 'bwrap',
+    ], { env: { AGY_TEST_PLATFORM: 'linux' }, timeoutMs: 90000 });
+    assert.equal(task.code, EXIT.SUCCESS, task.stdout + task.stderr);
+    assert.ok(task.json.warnings.some((w) => w.startsWith('QUARANTINED CONFIGURATION') && w.includes(planted)), JSON.stringify(task.json.warnings));
+    assert.equal(fs.existsSync(planted), false);
   });
 });
 
@@ -1021,6 +1105,59 @@ test('under bubblewrap, missing hooks directories, the CLI installation and its 
   }
 });
 
+// Tries to rename each named directory and records the outcome.
+const RENAME_PROBE = `import fs from 'node:fs';
+const [result, ...dirs] = process.argv.slice(2);
+const out = {};
+for (const dir of dirs) {
+  try { fs.renameSync(dir, dir + '.moved'); out[dir] = 'renamed'; } catch (err) { out[dir] = err.code || 'error'; }
+}
+fs.writeFileSync(result, JSON.stringify(out));
+`;
+
+test('under bubblewrap, no directory above a protected path can be renamed', { skip: liveBwrap() ? false : 'bubblewrap with user namespaces is not available' }, () => {
+  const home = fs.mkdtempSync(path.join(os.homedir(), '.claude-agy-contain-'));
+  const state = path.join(home, '.gemini');
+  fs.mkdirSync(path.join(state, 'antigravity-cli'), { recursive: true });
+  fs.writeFileSync(path.join(state, 'antigravity-cli', 'settings.json'), '{}');
+  const dir = makeTempDir();
+  try {
+    const ws = path.join(dir, 'ws');
+    fs.mkdirSync(ws);
+    initGitRepo(ws, { 'a.txt': 'a\n', 'src/b.txt': 'b\n' });
+    runGit(ws, ['config', 'core.hooksPath', 'tools/git/hooks']);
+    fs.mkdirSync(path.join(dir, 'bin'));
+    const program = path.join(dir, 'bin', 'probe.mjs');
+    fs.writeFileSync(program, RENAME_PROBE);
+
+    const plan = prepareContainment({ mode: 'bwrap', profile: 'agy', env: {}, homeDir: home, realHome: home, platform: 'linux' });
+    const { guard } = captureRunRepoGuard(ws);
+    const wrap = createSpawnWrapper(plan, [ws], { gitProtectPaths: gitProtectPaths(guard), gitHookDirs: gitHookDirs(guard) });
+    const targets = {
+      git: path.join(ws, '.git'),
+      hooksParent: path.join(ws, 'tools', 'git'),
+      hooksGrandparent: path.join(ws, 'tools'),
+      state: path.join(state, 'antigravity-cli'),
+      ordinary: path.join(ws, 'src'),
+    };
+    const resultFile = path.join(ws, 'result.json');
+    const inv = wrap({ command: process.execPath, prefixArgs: [program], args: [resultFile, ...Object.values(targets)], cwd: ws, env: process.env });
+    const res = spawnSync(inv.command, inv.args, { env: inv.env, encoding: 'utf8', timeout: 30000 });
+    assert.equal(res.status, 0, res.stderr);
+    const seen = JSON.parse(fs.readFileSync(resultFile, 'utf8'));
+    assert.deepEqual(Object.fromEntries(Object.entries(targets).map(([k, p]) => [k, seen[p]])), {
+      git: 'EBUSY',
+      hooksParent: 'EBUSY',
+      hooksGrandparent: 'EBUSY',
+      state: 'EBUSY',
+      ordinary: 'renamed',
+    });
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    removeTempDir(dir);
+  }
+});
+
 test('under bubblewrap, a workspace opened through a link keeps its git controls read-only with husky\'s layout, and a linked hooks directory is refused', { skip: liveBwrap() ? false : 'bubblewrap with user namespaces is not available' }, () => {
   const dir = makeTempDir();
   try {
@@ -1084,7 +1221,7 @@ test('buildBwrapArgs mounts configuration read-only before and again after the w
   }, ['/usr/bin/cli']);
   const config = ['--ro-bind-try', '/home/dev/.config/cli-real', '/home/dev/.config/cli'];
   assert.deepEqual(args.slice(BWRAP_NAMESPACE_FLAGS.length + 7), [
-    ...config, '--bind', '/home/dev', '/home/dev', ...config, '--chdir', '/home/dev', '--', '/usr/bin/cli',
+    ...config, '--bind', '/home/dev', '/home/dev', '--bind-try', '/home/dev/.config', '/home/dev/.config', ...config, '--chdir', '/home/dev', '--', '/usr/bin/cli',
   ]);
 });
 
@@ -1100,8 +1237,11 @@ test('gitProtectPaths names the repository configuration, attributes and the poi
     const guard = { root: path.join(dir, 'wt'), gitDir: path.join(common, 'worktrees', 'wt'), commonDir: common, files: {} };
     const fixed = [
       path.join(common, 'config'),
-      path.join(common, 'worktrees', 'wt', 'config.worktree'),
       path.join(common, 'info', 'attributes'),
+      path.join(common, 'worktrees', 'wt', 'commondir'),
+      path.join(common, 'worktrees', 'wt', 'config.worktree'),
+      path.join(common, 'commondir'),
+      path.join(common, 'config.worktree'),
     ];
     assert.deepEqual(gitHookDirs(guard), [path.join(common, 'hooks')], 'a linked worktree runs the hooks of the common git directory');
     fs.mkdirSync(path.join(dir, 'wt', '.git'), { recursive: true });

@@ -4,6 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { EXIT } from '../scripts/agy.mjs';
+import { decidePath, loadClientRules } from '../scripts/lib/client-rules.mjs';
 import {
   loadClaudePermissions,
   translateClaudePermissionRule,
@@ -501,7 +502,7 @@ test('allow rules that name the launcher and the program translate, and interpre
 
 test('loadClaudePermissions reads modes, settings sources and malformed files as documented', async () => {
   assert.deepEqual(loadClaudePermissions({ mode: ' OFF ' }), {
-    mode: 'off', allow: [], ask: [], deny: [], sources: [], warnings: [], unenforced: [],
+    mode: 'off', allow: [], ask: [], deny: [], sources: [], warnings: [], errors: [], unenforced: [],
     expansion: { roots: 0, entries_scanned: 0, capped: false },
   });
   assert.throws(() => loadClaudePermissions({ mode: 'widen' }), /Invalid sync-claude-permissions mode "widen"/);
@@ -534,7 +535,7 @@ test('loadClaudePermissions reads modes, settings sources and malformed files as
     }).translatedAll;
     for (const rule of managedDeny) assert.ok(all.deny.includes(rule), `managed /path anchors at its own directory: ${rule}`);
     assert.deepEqual(all.sources, [userFile, projectFile, managedFile], 'files with only empty lists contribute nothing');
-    assert.ok(all.warnings.some((w) => w === `Invalid Claude settings file ${userLocal}: expected JSON object`));
+    assert.deepEqual(all.errors, [`Invalid Claude settings file ${userLocal}: expected JSON object`]);
     assert.ok(all.warnings.some((w) => w.startsWith(`Malformed JSON in Claude settings file ${projectLocal}: `)));
     assert.equal(all.warnings.some((w) => /Ignored 0/.test(w)), false, 'an empty project allow list is not reported');
 
@@ -560,4 +561,40 @@ test('a synced deny rule Antigravity may not match is kept and reported', () => 
   assert.deepEqual(res.translatedAll, ['read_file(/**/*.pem)']);
   assert.equal(res.unenforced, true);
   assert.match(res.reason, /deny rule "Read\(\/\/\*\*\/\*\.pem\)" may not be enforced/);
+});
+
+test('a /path rule of project settings is anchored at the working directory by both rule loaders', async () => {
+  await withTempDir(async (dir) => {
+    const cwd = path.join(dir, 'proj');
+    fs.mkdirSync(path.join(cwd, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(cwd, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Edit(/vault/**)'] } }), 'utf8');
+    const env = { CLAUDE_AGY_TEST_ISOLATED: '1' };
+
+    const synced = loadClaudePermissions({ cwd, env, homeDir: dir });
+    const vault = path.join(cwd, 'vault').replaceAll('\\', '/');
+    assert.ok(synced.deny.some((r) => r.includes(vault)), synced.deny.join(', '));
+
+    const rules = loadClientRules({ cwd, env, homeDir: dir });
+    const ctx = { cwd, home: dir, platform: /** @type {'win32'|'posix'} */ (process.platform === 'win32' ? 'win32' : 'posix') };
+    assert.equal(decidePath('Edit', path.join(cwd, 'vault', 'a'), rules, ctx).decision, 'deny');
+    assert.equal(decidePath('Edit', path.join(cwd, '.claude', 'vault', 'a'), rules, ctx).ruleMatched, false);
+  });
+});
+
+test('permission sync refuses a run when user settings cannot be parsed', async () => {
+  await withTempDir(async (dir) => {
+    const configDir = path.join(dir, 'config');
+    const cwd = path.join(dir, 'proj');
+    fs.mkdirSync(configDir);
+    fs.mkdirSync(cwd);
+    fs.writeFileSync(path.join(configDir, 'settings.local.json'), '{"permissions":{"deny":["Bash(rm:*)"],}}', 'utf8');
+    const marker = path.join(dir, 'spawned.log');
+    const res = await runWrapperAsync(
+      ['run', '--sync-claude-permissions', 'deny-ask', '--prompt-file', writePromptFile(dir, 'Sync.'), '--cwd', cwd, '--no-git-diff'],
+      { env: { CLAUDE_CONFIG_DIR: configDir, FAKE_AGY_SPAWN_MARKER: marker } },
+    );
+    assert.equal(res.code, EXIT.USAGE_ERROR, res.stdout + res.stderr);
+    assert.match(res.json.error, /Malformed JSON in Claude settings file .*settings\.local\.json.*Permission sync does not run/);
+    assert.equal(fs.existsSync(marker), false);
+  });
 });

@@ -59,6 +59,7 @@ const LIVE_AUTH_REQUIRED_RE = /Authentication required/i;
  * @property {import('./budget/usage.mjs').BudgetMeter | null} [budget]
  * @property {string[]} [readOnlyPaths]
  * @property {(pid: number, startedAtMs: number) => void} [onChildPid]
+ * @property {(child: import('node:child_process').ChildProcess) => Promise<void>} [killProcessTree]
  * @property {(conversationId: string, initEvent?: any) => void} [onInit]
  * @property {(ev: any, stepsSeen: number) => void} [onEvent]
  */
@@ -159,7 +160,7 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
     const triggerKill = () => {
       if (!killPromise) {
         if (promptGateTimer) { clearTimeout(promptGateTimer); promptGateTimer = null; }
-        killPromise = killProcessTree(child).finally(() => armDrainTimer());
+        killPromise = (hooks.killProcessTree ?? killProcessTree)(child).catch(() => {}).finally(() => armDrainTimer());
       }
       return killPromise;
     };
@@ -339,7 +340,9 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
           ].filter(Boolean).join('\n');
           if (evText) checkLiveAuthRequired(evText);
         }
-      } else if (ev.status !== 'SUCCESS') {
+      } else if (ev.status !== 'SUCCESS' && kind !== 'step_update') {
+        // A step carries the text of a tool or the model, which can name the
+        // phrase without AGY itself asking for a sign-in.
         const evText = [
           typeof ev.error === 'string' ? ev.error : '',
           typeof ev.message === 'string' ? ev.message : '',
@@ -401,7 +404,9 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
       try { child.stdin?.destroy(); } catch {}
       try { child.stdout?.destroy(); } catch {}
       try { child.stderr?.destroy(); } catch {}
-      resolve(st);
+      // The CLI's exit ends its streams, but the rest of its process group may
+      // still be writing until the kill has finished.
+      void Promise.resolve(killPromise).then(() => resolve(st));
     };
 
     const onSignal = () => {
@@ -472,9 +477,9 @@ export async function runAgyTurn(resolved, agyArgs, promptText, opts, absCwd, cl
         if (outLineBytes > MAX_LINE_BYTES) { dropLine = true; outBuf = ''; warnings.push('Skipped NDJSON line exceeding 8 MiB limit'); }
         else outBuf += rem;
       }
-      if (outBuf && !dropLine && LIVE_AUTH_REQUIRED_RE.test(outBuf)) {
-        checkLiveAuthRequired(outBuf);
-      }
+      // A sign-in prompt may end without a newline. An unfinished JSON event
+      // may hold the model's answer and is judged once it is complete.
+      if (outBuf && !dropLine && !outBuf.trimStart().startsWith('{')) checkLiveAuthRequired(outBuf);
     });
 
     child.stderr.on('data', (chunk) => {

@@ -21,7 +21,7 @@ import { EXIT, fail } from '../cli.mjs';
 import { getWslInfo } from '../host-env.mjs';
 import { DOCKER_CONTAINMENT_REFUSAL } from '../plugin-config.mjs';
 import { isTestIsolation } from '../util.mjs';
-import { buildBwrapArgs, normalizeMountPath } from './bwrap-args.mjs';
+import { buildBwrapArgs, layoutParentMounts, normalizeMountPath } from './bwrap-args.mjs';
 import { probeBwrap, refuseContainment, resolveBwrapBinary } from './resolve.mjs';
 import { CREDENTIAL_PATHS, cliStateLayout, otherCliStatePaths } from './state-dirs.mjs';
 
@@ -505,6 +505,27 @@ function gitControlMounts(writableDirs, inv, fsProbe) {
 }
 
 /**
+ * Refuses the spawn when a directory above a protected path, or protected CLI
+ * configuration itself, became a link after the layout was planned, for
+ * example through another run in the same workspace. bubblewrap follows a link
+ * in a bind source, so it would mount the link's target read-write.
+ *
+ * bubblewrap resolves the sources itself a moment after this check, once its
+ * process has started. A process outside this sandbox that can write to the
+ * workspace or the state directory can still swap a directory in that time.
+ *
+ * @param {import('./bwrap-args.mjs').BwrapLayout} layout
+ * @param {FsProbe} fsProbe
+ */
+function assertNoLinkedParents(layout, fsProbe) {
+  const sources = [...layoutParentMounts(layout), ...layout.protectedMounts].map((m) => m.source);
+  const link = [...sources, ...layout.protectedEmptyDirs].find((p) => fsProbe.isLink(p));
+  if (link) {
+    refuseContainment(`${link} is a link (to ${fsProbe.realpath(link)}) at or above a path the sandbox keeps read-only, inside a directory the agent can write. Replace the link with the directory or file it points to, and do not let another run change it, to use containment.`);
+  }
+}
+
+/**
  * Wraps one spawn in bubblewrap. Programs are started by their real path,
  * because symlinks into the hidden home directory do not resolve inside.
  * The returned environment is what bubblewrap is started with and passes
@@ -541,7 +562,8 @@ export function containInvocation(plan, inv, fsProbe = HOST_FS) {
   const covered = [...plan.protectedMounts.map((m) => m.dest), ...plan.protectedEmptyDirs];
   const installMounts = installMountsFor(programNames, plan, fsProbe)
     .filter((m) => !covered.some((dest) => isWithin(m.dest, dest)));
-  const args = buildBwrapArgs({
+  /** @type {import('./bwrap-args.mjs').BwrapLayout} */
+  const layout = {
     hiddenRoots: [...plan.hiddenRoots],
     systemFiles: [...plan.systemFiles],
     stateMounts: [...plan.stateMounts],
@@ -555,8 +577,10 @@ export function containInvocation(plan, inv, fsProbe = HOST_FS) {
     gitProtectPaths,
     gitProtectEmptyDirs,
     cwd,
-  }, [command, ...prefixArgs, ...inv.args]);
+  };
   const env = inv.env ? containedEnv(inv.env, [...plan.envKeys, ...(inv.keepEnv ?? [])]) : undefined;
+  const args = buildBwrapArgs(layout, [command, ...prefixArgs, ...inv.args]);
+  assertNoLinkedParents(layout, fsProbe);
   return { command: plan.binary, args, env };
 }
 

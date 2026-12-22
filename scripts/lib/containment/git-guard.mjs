@@ -13,6 +13,8 @@
 // directories too, an empty read-only tmpfs where one does not exist yet
 // (a run where any of them is a link inside the workspace is refused, since
 // the agent could replace the link),
+// moves aside a control file that did not exist before and that the run
+// created (a commondir file sends git to another configuration and hooks),
 // runs every host git call with the orchestration hardening (private hooks
 // directory, fsmonitor off, empty global attributes, no inherited GIT_*
 // variables, submodules ignored, the recorded git directory), and skips the
@@ -22,7 +24,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { captureRepoGuard, git, guardChanges } from '../orchestrate/git-ops.mjs';
+import { captureRepoGuard, git, guardChanges, includedConfigFiles } from '../orchestrate/git-ops.mjs';
 
 /** @typedef {import('../orchestrate/git-ops.mjs').RepoGuard} RepoGuard */
 
@@ -74,12 +76,48 @@ function isLink(p) {
 }
 
 /**
+ * @param {string} p
+ * @returns {string}
+ */
+function realPath(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+/**
+ * Files that redirect git or add configuration, and that an ordinary
+ * repository does not have: commondir and config.worktree in every git
+ * directory a person may run git in (the repository's, its linked
+ * worktrees' and its submodules'), and the files the repository's
+ * configuration includes. Listed whether or not they exist.
+ *
+ * @param {RepoGuard} guard
+ * @returns {string[]}
+ */
+function optionalControls(guard) {
+  const dirs = new Set([guard.gitDir, guard.commonDir]);
+  const worktrees = path.join(guard.commonDir, 'worktrees');
+  try {
+    for (const name of fs.readdirSync(worktrees)) dirs.add(path.join(worktrees, name));
+  } catch {}
+  for (const p of guard.submoduleFiles ?? []) {
+    if (path.basename(p) === 'config') dirs.add(path.dirname(p));
+  }
+  const files = [...dirs].flatMap((dir) => [path.join(dir, 'commondir'), path.join(dir, 'config.worktree')]);
+  return [...new Set([...files, ...includedConfigFiles(guard.root, guard.gitDir, guard.commonDir)])];
+}
+
+/**
  * Files to mount read-only in the sandbox so the agent cannot change what
- * host git runs: the repository and worktree config, info/attributes, the
- * .git pointer file of a linked worktree, and the
- * guarded submodule files that exist (config, config.worktree and
- * info/attributes under modules/, each submodule's .git pointer file and
- * .gitattributes files).
+ * host git runs: the repository config and the files it includes,
+ * info/attributes, commondir and config.worktree of every git directory,
+ * the .git pointer file of a linked worktree, and the guarded submodule
+ * files that exist (config and info/attributes under modules/, each
+ * submodule's .git pointer file and .gitattributes files). A path that does
+ * not exist is not mounted; watchGitControls covers it.
  *
  * @param {RepoGuard} guard
  * @returns {string[]}
@@ -87,8 +125,8 @@ function isLink(p) {
 export function gitProtectPaths(guard) {
   const paths = [
     path.join(guard.commonDir, 'config'),
-    path.join(guard.gitDir, 'config.worktree'),
     path.join(guard.commonDir, 'info', 'attributes'),
+    ...optionalControls(guard),
   ];
   const dotGit = path.join(guard.root, '.git');
   // A linked .git is named too, so that containment refuses it: the link
@@ -98,6 +136,25 @@ export function gitProtectPaths(guard) {
     if (isFile(p) && !paths.includes(p)) paths.push(p);
   }
   return paths;
+}
+
+/**
+ * The control files that do not exist before a contained run and that it
+ * could create in a writable directory, in the form quarantineCreatedConfig
+ * takes. They cannot be mounted: a mount would leave an empty file on the
+ * host, and an empty commondir breaks the repository.
+ *
+ * @param {RepoGuard | null} guard
+ * @param {string[]} writableDirs
+ * @returns {{ watchedFiles: string[], stateMounts: { dest: string }[] }}
+ */
+export function watchGitControls(guard, writableDirs) {
+  if (!guard) return { watchedFiles: [], stateMounts: [] };
+  const roots = writableDirs.map(realPath);
+  return {
+    watchedFiles: optionalControls(guard).filter((p) => !fs.lstatSync(p, { throwIfNoEntry: false })),
+    stateMounts: roots.map((dest) => ({ dest })),
+  };
 }
 
 /**

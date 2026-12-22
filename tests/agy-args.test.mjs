@@ -301,6 +301,7 @@ test('16g. Malformed CLI args (--model --read-only, empty --stall-timeout/--json
       ['run', '--prompt-file', promptPath, '--cwd', dir, '--timeout', '0'],
       ['run', '--prompt-file', promptPath, '--cwd', dir, '--timeout', '90000'],
       ['run', '--prompt-file', promptPath, '--cwd', dir, '--json-schema', ''],
+      ['run', '--prompt-file', promptPath, '--cwd', dir, '--allow-unsandboxed=false'],
       ['models', '--extra'],
       ['doctor', 'unexpected-arg'],
     ];

@@ -66,6 +66,12 @@ export function translateClaudePermissionRule(rule, {
 }
 
 /**
+ * The deny and ask rules a run synced, as written in the Claude settings, to
+ * name the one behind a refusal.
+ * @typedef {object} SyncedRules
+ * @property {import('./client-rules.mjs').ClientRules} rules
+ * @property {import('./client-rules.mjs').PolicyContext} ctx
+ *
  * @typedef {object} SyncedPermissions
  * @property {string} mode
  * @property {string[]} allow
@@ -73,24 +79,26 @@ export function translateClaudePermissionRule(rule, {
  * @property {string[]} deny
  * @property {string[]} sources
  * @property {string[]} warnings
+ * @property {string[]} errors user and managed settings files that exist but cannot be read
  * @property {UnenforcedRule[]} unenforced deny and ask rules Antigravity cannot apply as written
  * @property {{roots: number, entries_scanned: number, capped: boolean}} expansion
+ * @property {SyncedRules} [synced] absent when sync is off
  */
 
 /**
  * @param {string} filePath
- * @param {string[]} warnings
+ * @param {string[]} problems receives why an existing file could not be read
  * @returns {Record<string, any>|null}
  */
-function readJsonSettingsSafe(filePath, warnings) {
+function readJsonSettingsSafe(filePath, problems) {
   const res = readJsonSafe(filePath, { requireObject: true });
   if (!res.ok) {
     if (res.error === 'PARSE_ERROR') {
-      warnings.push(`Malformed JSON in Claude settings file ${filePath}: ${res.message}`);
+      problems.push(`Malformed JSON in Claude settings file ${filePath}: ${res.message}`);
     } else if (res.error === 'INVALID_TYPE') {
-      warnings.push(`Invalid Claude settings file ${filePath}: expected JSON object`);
+      problems.push(`Invalid Claude settings file ${filePath}: expected JSON object`);
     } else {
-      warnings.push(`Failed to read Claude settings file ${filePath}: ${res.message}`);
+      problems.push(`Failed to read Claude settings file ${filePath}: ${res.message}`);
     }
     return null;
   }
@@ -134,7 +142,7 @@ export function loadClaudePermissions({
   const normMode = String(mode ?? 'off').trim().toLowerCase();
   if (normMode === 'off') {
     return {
-      mode: 'off', allow: [], ask: [], deny: [], sources: [], warnings: [], unenforced: [],
+      mode: 'off', allow: [], ask: [], deny: [], sources: [], warnings: [], errors: [], unenforced: [],
       expansion: { roots: 0, entries_scanned: 0, capped: false },
     };
   }
@@ -144,6 +152,8 @@ export function loadClaudePermissions({
 
   /** @type {string[]} */
   const warnings = [];
+  /** @type {string[]} */
+  const errors = [];
   /** @type {string[]} */
   const sources = [];
   /** @type {Set<string>} */
@@ -196,19 +206,23 @@ export function loadClaudePermissions({
   const patternRules = [];
   /** @type {Array<{rule: string, list: 'deny'|'ask', source: string, reason: string}>} */
   const refusedRules = [];
+  /** @type {import('./client-rules.mjs').RuleGroup[]} */
+  const groups = [];
 
   for (const { kind, filePath } of candidates) {
     const key = normPath(filePath, platform);
     if (seenPaths.has(key)) continue;
     seenPaths.add(key);
 
-    const doc = readJsonSettingsSafe(filePath, warnings);
+    const doc = readJsonSettingsSafe(filePath, kind === 'project' ? warnings : errors);
     if (!doc) continue;
     const perms = doc.permissions;
     if (!perms || typeof perms !== 'object' || Array.isArray(perms)) continue;
 
     let fileContributed = false;
     const settingsDir = kind === 'project' ? absCwd : path.dirname(filePath);
+    /** @type {import('./client-rules.mjs').RuleGroup} */
+    const group = { source: filePath, kind, settingsDir: settingsDir ?? '', allow: [], ask: [], deny: [] };
 
     /**
      * @param {unknown} rawList
@@ -223,6 +237,7 @@ export function loadClaudePermissions({
           platform, listKind, cwd: absCwd, home: effectiveHome, settingsDir,
         });
         for (const translated of res.translatedAll) targetSet.add(translated);
+        if (listKind !== 'allow' && res.translatedAll.length) group[listKind].push(String(rawRule).trim());
         if (res.blocked) warnings.push(`${res.reason} (from ${filePath})`);
         if (!res.unenforced || listKind === 'allow') continue;
         const rule = typeof rawRule === 'string' ? rawRule.trim() : String(rawRule);
@@ -250,6 +265,7 @@ export function loadClaudePermissions({
 
     if (fileContributed) {
       sources.push(filePath);
+      groups.push(group);
     }
   }
 
@@ -287,8 +303,13 @@ export function loadClaudePermissions({
     deny: [...denySet],
     sources,
     warnings,
+    errors,
     unenforced,
     expansion: { roots: expandRoots.length, entries_scanned: expansion.entriesScanned, capped: expansion.capped },
+    synced: {
+      rules: { groups, sources, warnings: [], errors: [], counts: { allow: 0, ask: askSet.size, deny: denySet.size } },
+      ctx: { cwd: absCwd ?? '', home: effectiveHome, platform: platform === 'win32' ? 'win32' : 'posix' },
+    },
   };
 }
 

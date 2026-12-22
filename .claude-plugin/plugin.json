@@ -1,7 +1,7 @@
 {
   "name": "agy",
   "displayName": "Antigravity (AGY)",
-  "version": "0.1.5",
+  "version": "0.2.0",
   "description": "Delegate scoped Claude Code tasks to Google's official Antigravity CLI (agy) in fail-closed Auto or read-only mode, and migrate compatible configs safely.",
   "author": {
     "name": "developingchet"
@@ -92,7 +92,7 @@
     "sync_claude_permissions": {
       "type": "string",
       "title": "Sync Claude Code permissions live",
-      "description": "Sync Claude Code permission rules into AGY's session-only --settings: off (default), deny-ask (tightening-only), or all (adds scoped allow rules; never widens --read-only). --sync-claude-permissions and CLAUDE_PLUGIN_OPTION_SYNC_CLAUDE_PERMISSIONS cannot lower it (all counts as lower than deny-ask); --sync-claude-permissions off is accepted only on a write run under client enforcement, which applies the Claude Code rules itself.",
+      "description": "Sync Claude Code permission rules into AGY's session-only --settings: off (default), deny-ask (tightening-only), or all (adds scoped allow rules; never widens --read-only). Synced ask rules deny in headless Auto, where nobody can approve the action. --sync-claude-permissions and CLAUDE_PLUGIN_OPTION_SYNC_CLAUDE_PERMISSIONS cannot lower it (all counts as lower than deny-ask); --sync-claude-permissions off is accepted only on a write run under client enforcement, which applies the Claude Code rules itself.",
       "options": [
         "off",
         "deny-ask",

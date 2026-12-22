@@ -598,6 +598,18 @@ test('21. Live "Authentication required" output kills hung child promptly (<5s) 
   });
 });
 
+test('an answer or a tool error that quotes "Authentication required" does not end the run', async () => {
+  await withTempDir(async (dir) => {
+    const promptPath = writePromptFile(dir, 'Review the login code.');
+    const res = await runWrapperAsync(
+      ['run', '--prompt-file', promptPath, '--cwd', dir, '--no-git-diff'],
+      { env: { FAKE_AGY_SCENARIO: 'auth_text_in_events' } },
+    );
+    assert.equal(res.code, EXIT.SUCCESS, res.stdout + res.stderr);
+    assert.equal(res.json.response, 'login.js answers "Authentication required" without a token.');
+  });
+});
+
 // ---------------------------------------------------------------------------
 // 22. antigravity-cli#848 salvage + local --json-schema post-response validation
 // ---------------------------------------------------------------------------

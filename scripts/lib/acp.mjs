@@ -19,7 +19,9 @@ import {
   extractReportedMode,
   findConfigOptionId,
 } from './acp-messages.mjs';
+import { CliError } from './cli.mjs';
 import { contextMcpToolName, sessionMcpServers } from './context/mcp-launch.mjs';
+import { killProcessTree as killTree } from './process-tree.mjs';
 
 /** @typedef {import('node:child_process').ChildProcess} ChildProcess */
 /** @typedef {import('node:child_process').ChildProcessWithoutNullStreams} AcpChild */
@@ -30,6 +32,7 @@ import { contextMcpToolName, sessionMcpServers } from './context/mcp-launch.mjs'
  * @typedef {object} AcpPolicyBroker
  * @property {(params: unknown, signal?: AbortSignal | null) => Promise<{ decision: string }>} decide
  * @property {(update: unknown) => { kill: boolean }} audit
+ * @property {() => { kill: boolean }} auditSkipped  A message the turn could not read.
  */
 
 /**
@@ -126,40 +129,6 @@ function readPluginVersion() {
 const PLUGIN_VERSION = readPluginVersion();
 
 /**
- * @param {ChildProcess} child
- * @returns {Promise<unknown>}
- */
-function defaultKillProcessTree(child) {
-  const pid = child?.pid;
-  if (pid === undefined || !Number.isInteger(pid) || pid <= 0) return Promise.resolve();
-  try {
-    if (process.platform !== 'win32') {
-      try { process.kill(-pid, 'SIGTERM'); } catch { try { child.kill('SIGTERM'); } catch {} }
-    } else {
-      try { child.kill('SIGKILL'); } catch {}
-    }
-  } catch {}
-  return new Promise((/** @type {(value?: unknown) => void} */ resolve) => {
-    if (child.exitCode !== null || child.signalCode !== null) {
-      resolve();
-      return;
-    }
-    const t = setTimeout(() => {
-      try {
-        if (process.platform !== 'win32') {
-          try { process.kill(-pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch {} }
-        } else {
-          try { child.kill('SIGKILL'); } catch {}
-        }
-      } catch {}
-      resolve();
-    }, 500);
-    t.unref?.();
-    child.once('exit', () => { clearTimeout(t); resolve(); });
-  });
-}
-
-/**
  * Execute a single delegation turn over `agy acp`, launched in an empty
  * temporary directory. In Auto mode every client-side permission prompt is
  * refused instead of widening permissions. With a `policyBroker` the session
@@ -209,7 +178,7 @@ export async function runAgyAcpTurn({
   const targetMode = policyBroker ? 'default' : 'auto';
   const brokerAbort = new AbortController();
   let brokerPending = 0;
-  const killFn = typeof killProcessTree === 'function' ? killProcessTree : defaultKillProcessTree;
+  const killFn = typeof killProcessTree === 'function' ? killProcessTree : killTree;
 
   /** @type {string[]} */
   const warnings = [];
@@ -523,11 +492,7 @@ export async function runAgyAcpTurn({
     if (policyBroker && (kind === 'tool_call' || kind === 'tool_call_update')) {
       let verdict = { kill: false };
       try { verdict = policyBroker.audit(update); } catch { verdict = { kill: true }; }
-      if (verdict.kill && !st.policyStopped) {
-        st.policyStopped = true;
-        brokerAbort.abort();
-        void triggerKill();
-      }
+      if (verdict.kill) stopForPolicy();
     }
 
     if (kind === 'agent_message_chunk') {
@@ -574,6 +539,20 @@ export async function runAgyAcpTurn({
         onProgress({ type: kind, update, stepsSeen: st.stepsSeen, sessionId });
       } catch {}
     }
+  };
+
+  const stopForPolicy = () => {
+    if (st.policyStopped) return;
+    st.policyStopped = true;
+    brokerAbort.abort();
+    void triggerKill();
+  };
+
+  // A skipped line can hold the report of a refused write, so under client
+  // enforcement it ends the run.
+  const skipOversizedLine = () => {
+    warnings.push('Skipped ACP NDJSON line exceeding 8 MiB limit');
+    if (policyBroker?.auditSkipped().kill) stopForPolicy();
   };
 
   // Single ordered dispatcher: processes every NDJSON message strictly in arrival order
@@ -737,7 +716,7 @@ export async function runAgyAcpTurn({
         if (!dropLine) {
           outLineBytes += Buffer.byteLength(piece, 'utf8');
           if (outLineBytes > MAX_LINE_BYTES) {
-            warnings.push('Skipped ACP NDJSON line exceeding 8 MiB limit');
+            skipOversizedLine();
           } else {
             handleStdoutLine(outBuf + piece);
           }
@@ -753,7 +732,7 @@ export async function runAgyAcpTurn({
         if (outLineBytes > MAX_LINE_BYTES) {
           dropLine = true;
           outBuf = '';
-          warnings.push('Skipped ACP NDJSON line exceeding 8 MiB limit');
+          skipOversizedLine();
         } else {
           outBuf += rem;
         }
@@ -1044,10 +1023,16 @@ export async function runAgyAcpTurn({
       };
     }
     clearTimers();
-    try { child?.stdin?.end(); } catch {}
-    if (!closed) {
-      await triggerKill();
-      await exitPromise;
+    // Without a child there is no exit to wait for. A refusal to launch keeps
+    // its own exit code.
+    if (!child) {
+      if (err instanceof CliError) throw err;
+    } else {
+      try { child.stdin.end(); } catch {}
+      if (!closed) {
+        await triggerKill();
+        await exitPromise;
+      }
     }
   } finally {
     clearTimers();
@@ -1060,7 +1045,10 @@ export async function runAgyAcpTurn({
 
   return finalizeResult();
 
-  function finalizeResult() {
+  async function finalizeResult() {
+    // The CLI's exit ends its streams, but the rest of its process group may
+    // still be writing until the kill has finished.
+    await killPromise;
     st.stderr = getStderrSnapshot();
     const authInfo = extractAuthDetails(st.agyError, st.stderr);
     if (authInfo.authRequired) {

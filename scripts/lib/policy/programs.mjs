@@ -78,6 +78,23 @@ export function canonicalProgram(token, shell = 'posix') {
   return base;
 }
 
+/** GNU programs under the names Homebrew installs them by, next to the system's own. */
+const GNU_PREFIXED = new Map(['cat', 'chroot', 'env', 'find', 'head', 'make', 'nice', 'nohup', 'sed', 'sort', 'split', 'stdbuf', 'tail',
+  'tar', 'tee', 'time', 'timeout', 'xargs'].map((name) => [`g${name}`, name]));
+
+/**
+ * The name a program is modelled by: its canonical name, with `gfind` as
+ * `find`. Rules are not matched by it, so one for `find` says nothing about
+ * `gfind`.
+ * @param {string} token
+ * @param {import('./words.mjs').ShellKind} [shell]
+ * @returns {string}
+ */
+export function modelledProgram(token, shell = 'posix') {
+  const name = canonicalProgram(token, shell);
+  return GNU_PREFIXED.get(name) ?? name;
+}
+
 /**
  * Interpreter family of a canonical program name, or null.
  * @param {string} name

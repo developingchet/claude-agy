@@ -684,3 +684,31 @@ test('project presets are exact, user-owned, budget tightening only and cannot c
     assert.throws(() => loadPluginUserConfig({ cwd, env }), /Invalid AGY project preset/);
   });
 });
+
+test('user settings or presets that cannot be parsed refuse a run, and doctor still reports them', async () => {
+  await withTempDir(async (dir) => {
+    const configDir = path.join(dir, 'config');
+    const cwd = path.join(dir, 'proj');
+    fs.mkdirSync(configDir);
+    fs.mkdirSync(cwd);
+    const promptPath = writePromptFile(dir, 'Unreadable settings.');
+    const marker = path.join(dir, 'spawned.log');
+    const env = { CLAUDE_CONFIG_DIR: configDir, FAKE_AGY_SPAWN_MARKER: marker };
+    const broken = '{"pluginConfigs":{"agy":{"options":{"containment":"bwrap","enforcement":"client","max_tokens":1000,}}}}';
+    for (const name of ['settings.json', 'agy-projects.json']) {
+      const file = path.join(configDir, name);
+      fs.writeFileSync(file, broken, 'utf8');
+      const run = await runWrapperAsync(['run', '--prompt-file', promptPath, '--cwd', cwd, '--no-git-diff'], { env });
+      assert.equal(run.code, EXIT.USAGE_ERROR, run.stdout + run.stderr);
+      assert.ok(run.json.error.startsWith(`Malformed JSON in plugin settings file ${file}: `), run.json.error);
+      assert.match(run.json.error, /The run was refused because containment, enforcement/);
+      assert.equal(fs.existsSync(marker), false, 'AGY was not started');
+
+      const doctor = await runWrapperAsync(['doctor'], { cwd, env });
+      assert.equal(doctor.code, EXIT.SUCCESS, doctor.stdout + doctor.stderr);
+      assert.ok(doctor.json.plugin_config.warnings.some((w) => w.includes(file) && /Every run is refused/.test(w)), doctor.json.plugin_config.warnings.join('; '));
+      fs.rmSync(file);
+      fs.rmSync(marker, { force: true });
+    }
+  });
+});

@@ -28,4 +28,4 @@ export { compileRuleSet, evaluate } from './evaluate.mjs';
 export { compileForAgy } from './compile-agy.mjs';
 export { AGY_ACTIONS, translateClaudeRule } from './translate.mjs';
 export { interpreterCanaries } from './canaries.mjs';
-export { resolveRequestPath, resolveRulePath, toPosixForm } from './paths.mjs';
+export { caseInsensitiveVolume, resolveRequestPath, resolveRulePath, toPosixForm } from './paths.mjs';

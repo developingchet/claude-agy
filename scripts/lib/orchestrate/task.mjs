@@ -12,8 +12,9 @@ import { EXIT, emitJson, fail } from '../cli.mjs';
 import { buildContextBundle, writeBundleFiles } from '../context/bundle.mjs';
 import { CONTEXT_MCP_ENV, encodeContextMcpEnv } from '../context/mcp-launch.mjs';
 import { assertNotPrivateFile } from '../context/workspace-fs.mjs';
-import { captureRunRepoGuard, gitHookDirs, gitProtectPaths } from '../containment/git-guard.mjs';
+import { captureRunRepoGuard, gitHookDirs, gitProtectPaths, watchGitControls } from '../containment/git-guard.mjs';
 import { containmentPlatform, createSpawnWrapper, prepareContainment } from '../containment/index.mjs';
+import { quarantineCreatedConfig, quarantineWarnings } from '../containment/quarantine.mjs';
 import { buildCleanEnv, validateDirectoryPath, validateFilePath } from '../host-env.mjs';
 import { loadPluginUserConfig } from '../plugin-config.mjs';
 import { atomicWriteFile } from '../journal.mjs';
@@ -210,6 +211,7 @@ export async function runTask(opts, passthrough, { env = process.env } = {}) {
   const budget = createSharedBudget(opts);
   assertBudgetWithoutContextMcp(budget, opts, seen);
   const verifyWrap = verifyArgv.length > 0 ? verifyContainment(cwd, seen, env) : null;
+  const verifyWatch = verifyWrap ? watchGitControls(captureRunRepoGuard(cwd).guard, [cwd]) : null;
   const retries = opts.retries ?? TASK_LIMITS.defaultRetries;
   /** @type {string[]} */
   const warnings = [];
@@ -349,6 +351,8 @@ export async function runTask(opts, passthrough, { env = process.env } = {}) {
           timeoutSec: opts.verifyTimeout ?? VERIFY_LIMITS.defaultTimeoutSec,
         }));
       }
+      // Before the next attempt, whose git calls would read such a file.
+      warnings.push(...quarantineWarnings(quarantineCreatedConfig(verifyWatch)));
       if (record.verification.every((v) => v.ok)) {
         finalStatus = 'SUCCESS';
         exitCode = EXIT.SUCCESS;

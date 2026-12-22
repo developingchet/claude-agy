@@ -13,9 +13,11 @@ import {
 } from './dispatch.mjs';
 import { analyseInterpreter } from './interpreters.mjs';
 import { walkOptions } from './options.mjs';
-import { canonicalProgram, interpreterFamily } from './programs.mjs';
+import { interpreterFamily, modelledProgram, programBaseName } from './programs.mjs';
 
 const MAX_HOPS = 16;
+/** A launcher found through PATH or in a directory only the system writes. */
+const SYSTEM_LAUNCHER_RE = /^(?:\/(?:usr\/)?bin\/)?[^\\/]+$/;
 const ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 /**
@@ -23,18 +25,21 @@ const ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
  * @property {string} name canonical launcher name
  * @property {number} start argv index of the launcher
  * @property {number} inner argv index where the launched command starts
- * @property {boolean} strip Claude Code strips this launcher before matching rules
+ * @property {boolean} strip Claude Code strips this launcher before matching rules; never
+ *   set for one started by a path of its own, which can be any program, or by another name
  */
 
 /**
  * @typedef {object} Unwrapped
  * @property {Layer[]} layers launchers in order, outermost first
- * @property {string} program canonical name of the program that finally runs
+ * @property {string} program name the program that finally runs is modelled by
  * @property {number} programIndex
  * @property {number} controlEnd last argv index that decides which code runs
  * @property {boolean} complete false when argv ends before the control prefix does
  * @property {boolean} inlineCode a launcher or interpreter runs code given inline or on standard input
  * @property {boolean} opaque a launcher or option is not modelled
+ * @property {boolean} guarded an argument of the program can make it run a command, so
+ *   every argument has to be known
  * @property {string|null} interpreter interpreter family of the program, if any
  * @property {string[]} envAssignments NAME=value pairs set through a launcher such as env
  * @property {Array<{text: string, shell: import('./words.mjs').ShellKind}>} innerCode inline shell code, when known
@@ -164,7 +169,7 @@ function applyLauncher(spec, argv, i, name, partial) {
     return { kind: 'inline', reason: `${name} runs its arguments as code`, code: { text: argv.slice(j).join(' '), shell: name === 'invoke-expression' ? 'powershell' : 'posix' } };
   }
   if (name === 'call' && argv.slice(j).some((a) => a.includes('%'))) return { kind: 'inline', reason: 'call expands variables a second time' };
-  const strip = Boolean(spec.strip) && (name !== 'xargs' || j === i + 1);
+  const strip = Boolean(spec.strip) && SYSTEM_LAUNCHER_RE.test(argv[i]) && programBaseName(argv[i]) === name && (name !== 'xargs' || j === i + 1);
   return { kind: 'wrapper', next: j, strip, env };
 }
 
@@ -174,9 +179,10 @@ function applyLauncher(spec, argv, i, name, partial) {
  * @param {number} i
  * @param {string} name
  * @param {boolean} partial
+ * @param {Unwrapped} out
  * @returns {Step}
  */
-function applyDispatch(spec, argv, i, name, partial) {
+function applyDispatch(spec, argv, i, name, partial, out) {
   let start = i + 1;
   if (spec.skipPlus) while (argv[start]?.startsWith('+')) start += 1;
   const walk = walkOptions(argv, start, spec.global);
@@ -195,6 +201,7 @@ function applyDispatch(spec, argv, i, name, partial) {
   if (spec.opaqueSubs?.includes(subName)) return { kind: 'opaque', reason: `${name} ${subName} is not modelled` };
   const danger = spec.danger?.[subName] ?? spec.dangerAll;
   if (danger) {
+    out.guarded = true;
     if (partial) return { kind: 'more', reason: `a wildcard after ${name} ${subName} can add an option that runs a command` };
     const hit = danger(argv.slice(sub + 1));
     if (hit) return { kind: 'inline', reason: `${name} ${subName}: ${hit}` };
@@ -243,6 +250,7 @@ function interpreterStep(argv, i, family, partial, name) {
  * @returns {Step}
  */
 function findStep(argv, i, partial, shell, out) {
+  out.guarded = true;
   if (partial) return { kind: 'more', reason: 'a wildcard after find can add -exec or -delete' };
   let risky = false;
   for (let k = i + 1; k < argv.length; k += 1) {
@@ -278,12 +286,13 @@ function analyseStep(argv, i, name, shell, partial, out) {
   const family = interpreterFamily(name);
   if (family) return interpreterStep(argv, i, family, partial, name);
   const dispatch = DISPATCH[name];
-  if (dispatch) return applyDispatch(dispatch, argv, i, name, partial);
+  if (dispatch) return applyDispatch(dispatch, argv, i, name, partial, out);
   const executor = EXECUTORS[name];
   if (executor) return applyLauncher(executor, argv, i, name, partial);
   if (OPAQUE_LAUNCHERS.has(name)) return { kind: 'opaque', reason: `${name} runs another program in a way that is not modelled` };
   const scanner = DANGEROUS_ARGS[name];
   if (scanner) {
+    out.guarded = true;
     if (partial) return { kind: 'more', reason: `a wildcard after ${name} can add an option that runs a command` };
     const hit = scanner(argv.slice(i + 1));
     if (hit) return { kind: 'inline', reason: `${name}: ${hit}` };
@@ -304,7 +313,7 @@ export function unwrapCommand(argv, opts = {}) {
   /** @type {Unwrapped} */
   const out = {
     layers: [], program: '', programIndex: -1, controlEnd: -1, complete: true, inlineCode: false,
-    opaque: false, interpreter: null, envAssignments: [], innerCode: [], reasons: [],
+    opaque: false, guarded: false, interpreter: null, envAssignments: [], innerCode: [], reasons: [],
   };
   let i = 0;
   for (let hop = 0; hop < MAX_HOPS; hop += 1) {
@@ -313,7 +322,7 @@ export function unwrapCommand(argv, opts = {}) {
       out.reasons.push('no program is named');
       return out;
     }
-    const name = canonicalProgram(argv[i], shell);
+    const name = modelledProgram(argv[i], shell);
     const step = analyseStep(argv, i, name, shell, partial, out);
     if (step.kind === 'wrapper') {
       out.layers.push({ name, start: i, inner: step.next, strip: step.strip });

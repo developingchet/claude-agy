@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
-import { EXIT, classifyOutcome, killProcessTree } from '../scripts/agy.mjs';
+import { EXIT, classifyOutcome, killProcessTree, runAgyTurn } from '../scripts/agy.mjs';
+import { runAgyAcpTurn } from '../scripts/lib/acp.mjs';
 import {
   isPidAlive,
   runWrapperAsync,
@@ -270,6 +271,76 @@ test('53. killProcessTree leaves an exited child alone, and kill-pid/kill-pids r
     assert.equal(await waitForCondition(() => !isPidAlive(sleeper.pid), 5000), true);
   } finally {
     if (isPidAlive(sleeper.pid)) { try { process.kill(sleeper.pid, 'SIGKILL'); } catch {} }
+  }
+});
+
+test('a stopped turn ends only after the kill of its process group has finished', { timeout: 20000 }, async () => {
+  let ended = false;
+  const slowKill = async (/** @type {import('node:child_process').ChildProcess} */ child) => {
+    child.kill('SIGKILL');
+    await new Promise((resolve) => { child.once('close', resolve); });
+    await new Promise((resolve) => { setTimeout(resolve, 700); });
+    ended = true;
+  };
+  const hang = ['-e', 'setInterval(() => {}, 1000)'];
+
+  const acp = await runAgyAcpTurn({
+    agyInvocation: { command: process.execPath, prefixArgs: hang }, cwd: process.cwd(), promptText: 'x', timeoutMs: 200, killProcessTree: slowKill,
+  });
+  assert.equal(acp.timedOut, true);
+  assert.equal(ended, true, 'ACP');
+
+  ended = false;
+  const stream = await runAgyTurn(
+    { command: process.execPath, prefixArgs: hang }, [], 'x',
+    { readOnly: true, stallTimeout: 0, timeout: { outerWallMs: 200 } }, process.cwd(), process.env, { killProcessTree: slowKill },
+  );
+  assert.equal(stream.timedOut, true);
+  assert.equal(ended, true, 'stream-json');
+});
+
+// Stands in for a POSIX process group whose leader ends on SIGTERM and whose
+// other member may ignore it, so the signals are checked on every host.
+function fakeGroup({ memberIgnoresTerm }) {
+  const child = { pid: 4242, exitCode: null, signalCode: null, kill() {} };
+  const signals = [];
+  let member = true;
+  const kill = (pid, signal) => {
+    if (pid !== -child.pid) throw new Error(`unexpected signal ${signal} to ${pid}`);
+    if (child.signalCode !== null && !member) throw Object.assign(new Error('no such process'), { code: 'ESRCH' });
+    if (signal === 0) return true;
+    signals.push(signal);
+    if (signal === 'SIGKILL' || !memberIgnoresTerm) member = false;
+    child.signalCode ??= signal;
+    return true;
+  };
+  return { child, signals, kill };
+}
+
+test('a stop on Linux or macOS kills a group member that ignores SIGTERM after the leader has exited', async (t) => {
+  const group = fakeGroup({ memberIgnoresTerm: true });
+  const mocked = t.mock.method(process, 'kill', group.kill);
+  await killProcessTree(group.child, 'linux');
+  assert.deepEqual(group.signals, ['SIGTERM', 'SIGKILL']);
+
+  const clean = fakeGroup({ memberIgnoresTerm: false });
+  mocked.mock.mockImplementation(clean.kill);
+  await killProcessTree(clean.child, 'linux');
+  assert.deepEqual(clean.signals, ['SIGTERM'], 'a group that ended gets no second signal');
+});
+
+test('a descendant that ignores SIGTERM does not outlive a stop', { skip: process.platform === 'win32' && 'needs POSIX signals' }, async () => {
+  const member = "process.on('SIGTERM', () => {}); process.stdout.write('ready'); setInterval(() => {}, 1000);";
+  const leader = `const c = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(member)}], { stdio: ['ignore', 'pipe', 'ignore'] });
+    c.stdout.once('data', () => process.stdout.write(String(c.pid)));`;
+  const child = spawn(process.execPath, ['-e', leader], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  const pid = Number(await new Promise((resolve) => { child.stdout.once('data', resolve); }));
+  try {
+    assert.equal(isPidAlive(pid), true);
+    await killProcessTree(child);
+    assert.equal(await waitForCondition(() => !isPidAlive(pid), 5000), true);
+  } finally {
+    if (isPidAlive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch {} }
   }
 });
 

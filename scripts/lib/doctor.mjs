@@ -203,7 +203,7 @@ export async function cmdDoctor(rest = []) {
   }
 
   const skipHostGeminiAudits = isTestIsolation(process.env) && !process.env.CLAUDE_AGY_HOME?.trim();
-  const pluginCfg = loadPluginUserConfig({ cwd: process.cwd(), env: process.env, homeDir });
+  const pluginCfg = loadPluginUserConfig({ cwd: process.cwd(), env: process.env, homeDir, diagnostic: true });
   const stdioMcpServers = skipHostGeminiAudits ? [] : auditStdioMcpServers(homeDir);
   const adminSettings = skipHostGeminiAudits
     ? {

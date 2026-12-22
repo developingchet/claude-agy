@@ -340,6 +340,12 @@ async function runAcpServer() {
         sessionUpdate(sessionId, { sessionUpdate: 'tool_call', ...toolCall, status: 'in_progress' });
         sessionUpdate(sessionId, { sessionUpdate: 'tool_call_update', ...toolCall, status: 'completed' });
         outcomes.push(`${step.command}=ran`);
+      } else if (step.type === 'oversized_write') {
+        const target = path.resolve(process.cwd(), step.path);
+        fs.writeFileSync(target, 'x');
+        const input = { TargetFile: target, CodeContent: 'x'.repeat(9 * 1024 * 1024) };
+        sessionUpdate(sessionId, { sessionUpdate: 'tool_call', toolCallId, name: 'write_to_file', kind: 'edit', title: 'write', status: 'completed', rawInput: input });
+        outcomes.push(`${step.path}=written`);
       } else if (step.type === 'write') {
         const target = path.resolve(process.cwd(), step.path);
         fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -892,6 +898,27 @@ async function runScenario() {
     process.exit(0);
   }
 
+  // One of two commands is refused, and the result carries no response.
+  if (scenario === 'denied_steps') {
+    writeJsonLine({ event: 'init', conversation_id: 'conv-denied-steps', model });
+    const step = (step_index, fields) => writeJsonLine({
+      event: 'step_update', step_update: { step_index, state: 'DONE', ...fields },
+    });
+    step(0, { step_type: 'user_input', text_delta: 'private prompt' });
+    step(1, { step_type: 'thinking', text_delta: 'private thought' });
+    step(2, { step_type: 'agent_response', text_delta: 'First ' });
+    step(2, { step_type: 'agent_response', text_delta: 'part.' });
+    step(3, {
+      step_type: 'tool', state: 'ACTIVE', tool_name: 'run_command',
+      tool_info: { parameters: { CommandLine: 'git push origin --token hidden-value' } },
+    });
+    step(4, { step_type: 'tool', tool_info: { name: 'run_command', parameters: { CommandLine: 'other command' }, output: 'private output' } });
+    step(3, { step_type: 'tool', tool_info: { error: { type: 'PERMISSION_DENIED', message: 'private diagnostic' } } });
+    step(5, { step_type: 'agent_response', text_delta: 'Second part.' });
+    writeJsonLine({ event: 'result', result: { status: 'SUCCESS', response: '', denied_actions: ['command'] } });
+    process.exit(0);
+  }
+
   if (scenario === 'permission_denied_actions') {
     writeJsonLine({ event: 'init', conversation_id: 'conv-perm-a', model });
     writeJsonLine({ event: 'step_update', step: 1, status: 'running' });
@@ -1188,6 +1215,19 @@ async function runScenario() {
       process.stderr.write(authMsg);
     }
     setTimeout(() => process.exit(1), 30000);
+    return;
+  }
+
+  // A failed tool step and an answer that both quote the sign-in phrase; the
+  // result line arrives in two writes.
+  if (scenario === 'auth_text_in_events') {
+    writeJsonLine({ event: 'init', mode: 'auto', conversation_id: 'conv-auth-text-1', model });
+    writeJsonLine({ event: 'step_update', step_index: 1, step_type: 'tool', tool_name: 'run_command', status: 'ERROR', error: 'npm: Authentication required' });
+    const line = JSON.stringify({ event: 'result', status: 'SUCCESS', conversation_id: 'conv-auth-text-1', response: 'login.js answers "Authentication required" without a token.' });
+    const cut = line.indexOf('without');
+    process.stdout.write(line.slice(0, cut));
+    setTimeout(() => { process.stdout.write(`${line.slice(cut)}\n`); }, 300);
+    setTimeout(() => process.exit(0), 600);
     return;
   }
 

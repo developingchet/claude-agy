@@ -6,14 +6,15 @@ import { applyBudgetOutcome, budgetReport, resolveBudgetPlan } from './budget/pl
 import { classifyOutcome } from './classify.mjs';
 import { applyClientOutcome, prepareClientEnforcement } from './client-enforcement.mjs';
 import { EXIT, emitJson, fail, readJsonFileSafe } from './cli.mjs';
+import { clientDenialWarnings, createDenialTracker, denialWarnings, MAX_KEPT_TEXT } from './denial.mjs';
 import {
   containmentPlatform,
   containmentProvenance,
   createSpawnWrapper,
   prepareContainment,
 } from './containment/index.mjs';
-import { captureRunRepoGuard, changedGitControls, gitHookDirs, gitProtectPaths, hardenedGitRunner } from './containment/git-guard.mjs';
-import { quarantineCreatedConfig } from './containment/quarantine.mjs';
+import { captureRunRepoGuard, changedGitControls, gitHookDirs, gitProtectPaths, hardenedGitRunner, watchGitControls } from './containment/git-guard.mjs';
+import { quarantineCreatedConfig, quarantineWarnings } from './containment/quarantine.mjs';
 import { tryParseJsonFromResponse } from './envelope.mjs';
 import { snapshotGitWorkspace } from './git-snapshot.mjs';
 import {
@@ -127,9 +128,10 @@ async function runAcpTransport(ctx) {
 async function runStreamJsonTransport(ctx) {
   const { opts, resolved, execCwd, effectivePrompt, cleanEnv, absCancelFile, absAddDirs, validatedSchema } = ctx;
   const { syncedPerms, progressTracker, streamProgress, journal } = ctx;
+  const denials = createDenialTracker();
   const settings = externalizeLongSettings(buildAgyArgs(opts, execCwd, absAddDirs, validatedSchema, syncedPerms));
   try {
-    return await runAgyTurn(resolved, settings.args, effectivePrompt, opts, execCwd, cleanEnv, {
+    const run = await runAgyTurn(resolved, settings.args, effectivePrompt, opts, execCwd, cleanEnv, {
       cancelFile: absCancelFile,
       wrapSpawn: ctx.wrapSpawn,
       budget: ctx.budgetPlan?.meter ?? null,
@@ -137,31 +139,15 @@ async function runStreamJsonTransport(ctx) {
       onChildPid: (pid, startedAtMs) => streamProgress?.emitChildPid(pid, startedAtMs),
       onInit: (cid) => journal.recordInit(cid),
       onEvent: (ev, stepsSeen) => {
+        if ((ev.event ?? ev.type) === 'step_update') denials.observe(ev);
         progressTracker?.onStreamEvent(ev, stepsSeen);
         streamProgress?.onStreamEvent(ev, stepsSeen);
       },
     });
+    return { ...run, denial: denials.finish() };
   } finally {
     settings.cleanup();
   }
-}
-
-/**
- * Warnings for configuration a contained run created.
- * @param {ReturnType<typeof quarantineCreatedConfig>} quarantine
- * @returns {string[]}
- */
-function quarantineWarnings(quarantine) {
-  const out = [];
-  if (quarantine.quarantined.length > 0) {
-    const moves = quarantine.quarantined.map((q) => `${q.path} -> ${q.moved_to}`).join(', ');
-    out.push(`QUARANTINED CONFIGURATION: the contained run created configuration a later run of the CLI would load; it was moved aside unread (${moves}). Inspect it before renaming it back.`);
-  }
-  if (quarantine.failed.length > 0) {
-    const failed = quarantine.failed.map((f) => `${f.path} (${f.error})`).join(', ');
-    out.push(`UNPROTECTED CONFIGURATION CREATED: the contained run created ${failed}, which could not be moved aside and which a later uncontained run of the CLI loads. Inspect or remove it before running the CLI without containment.`);
-  }
-  return out;
 }
 
 // The repository's git controls are recorded before the run, so host git
@@ -188,7 +174,7 @@ function progressMeta(opts) {
 }
 
 // Collects the user-visible fields of a finished turn, redacted when requested.
-function prepareRunOutput(run, outcome, opts, preWarnings) {
+function prepareRunOutput(run, outcome, opts, preWarnings, syncedPerms) {
   const warnings = [...preWarnings, ...(run.warnings || [])];
   if (outcome.warning) warnings.push(outcome.warning);
   const fields = {
@@ -203,6 +189,15 @@ function prepareRunOutput(run, outcome, opts, preWarnings) {
     authUrl: outcome.authUrl ?? null,
     warnings,
   };
+  if (run.clientPolicy) warnings.push(...clientDenialWarnings(run.clientPolicy.decisions));
+  if (outcome.refused && run.denial) {
+    const ended = outcome.exitCode === EXIT.PERMISSION_DENIED;
+    warnings.push(...denialWarnings({ refused: run.denial.refused, reported: fields.deniedActions, ended }, syncedPerms?.synced ?? null));
+    if (ended && fields.responseText === null && run.denial.text.trim()) {
+      fields.responseText = run.denial.text;
+      warnings.push(`The result had no response; the response holds the agent's text from the run's steps${run.denial.truncated ? `, cut to its first ${MAX_KEPT_TEXT} characters` : ''}.`);
+    }
+  }
   const redacted = opts.redact ? redactRunOutput(fields) : fields;
   const { responseText, responseNonce } = finalizeResponseText(redacted.responseText, opts, redacted.warnings);
   return { output: { ...redacted, responseText }, responseNonce };
@@ -256,7 +251,7 @@ export async function cmdRun(argv) {
   let streamProgress = null;
   // Set once a contained CLI may have run, cleared once its configuration
   // was checked; the finally block checks it when the run ends by an error.
-  /** @type {import('./containment/index.mjs').ContainmentPlan | null} */
+  /** @type {Parameters<typeof quarantineCreatedConfig>[0]} */
   let pendingQuarantine = null;
 
   try {
@@ -328,7 +323,12 @@ export async function cmdRun(argv) {
       gitProtectPaths: gitCtx?.guard ? gitProtectPaths(gitCtx.guard) : [],
       gitHookDirs: gitCtx?.guard ? gitHookDirs(gitCtx.guard) : [],
     });
-    pendingQuarantine = containPlan;
+    const gitWatch = watchGitControls(gitCtx?.guard ?? null, [execCwd, ...absAddDirs]);
+    const quarantineScope = containPlan && {
+      watchedFiles: [...containPlan.watchedFiles, ...gitWatch.watchedFiles],
+      stateMounts: [...containPlan.stateMounts, ...gitWatch.stateMounts],
+    };
+    pendingQuarantine = quarantineScope;
     const turnCtx = {
       opts, resolved, execCwd, effectivePrompt, cleanEnv, absCancelFile, absAddDirs, parsedSchema, validatedSchema,
       syncedPerms, preWarnings, progressTracker, streamProgress, journal, homeDir, sandbox, wrapSpawn, budgetPlan,
@@ -342,7 +342,7 @@ export async function cmdRun(argv) {
       preWarnings.push(`The run changed git configuration, hooks or attributes (${changedFiles.git_config_changed.join(', ')}); changed files were not collected. Inspect these files before running git in this workspace.`);
     }
     pendingQuarantine = null;
-    const quarantine = quarantineCreatedConfig(containPlan);
+    const quarantine = quarantineCreatedConfig(quarantineScope);
     preWarnings.push(...quarantineWarnings(quarantine));
     const createdConfigFiles = quarantine.failed.map((f) => f.path);
     const baseOutcome = applyClientOutcome(
@@ -363,7 +363,7 @@ export async function cmdRun(argv) {
     } else if (budget && (budget.limits.tokens !== null || budget.limits.cost_usd !== null) && run.promptDispatched && !budget.live) {
       preWarnings.push('The CLI reported no usage while the turn ran, so the token or cost budget was checked only against the final result.');
     }
-    const { output, responseNonce } = prepareRunOutput(run, outcome, opts, preWarnings);
+    const { output, responseNonce } = prepareRunOutput(run, outcome, opts, preWarnings, syncedPerms);
 
     const durationMs = Date.now() - startedAt;
     const finalConvId = run.result?.conversation_id ?? run.conversationId ?? null;

@@ -118,6 +118,20 @@ function runTitle(run) {
 // Steps whose next(e) already ran, so a later hook error must not run it twice.
 const NEXTED_STEP_EVENTS = new WeakSet();
 
+// Whether an agent id belongs to an AGY subagent, asked for agents without a
+// run record: the step of an AGY subagent must not reach the Claude model.
+const AGY_AGENT_IDS = new Map();
+
+async function isAgyAgent($, agentId) {
+  if (AGY_AGENT_IDS.has(agentId)) return AGY_AGENT_IDS.get(agentId);
+  try {
+    // The host's list also covers agents started before this module loaded.
+    const agent = (await $.agent.list()).find((a) => a.id === agentId);
+    if (agent) AGY_AGENT_IDS.set(agentId, AGY_SUBAGENT_TYPES.includes(agent.type));
+  } catch {}
+  return AGY_AGENT_IDS.get(agentId) === true;
+}
+
 // A host may request another step after handback. Replay the answer without
 // dispatching another AGY turn.
 const FIRST_STEP_ANSWERS = new Map();
@@ -420,6 +434,9 @@ function formatEnvelopeAnswer(envelope, rawStdout, rawStderr, procExitCode = nul
   }
 
   const parts = [];
+  if (envelope.status === 'PERMISSION_DENIED' && (String(envelope.response ?? '').trim() || envelope.structured_output != null)) {
+    parts.push('Partial AGY output, from a run that did not complete because of a refused action:');
+  }
   if (typeof envelope.response === 'string' && envelope.response.trim()) {
     parts.push(envelope.response.trim());
   } else if (envelope.structured_output != null) {
@@ -747,8 +764,12 @@ async function readRuns($) {
   return unpackRunState(value).records;
 }
 
+// All runs share one state key. A lost compare-and-set means another agent's
+// write went through, so many parallel agents only need more attempts.
+const MAX_STATE_ATTEMPTS = 500;
+
 async function updateRuns($, mutator) {
-  for (let attempt = 0; attempt < 6; attempt += 1) {
+  for (let attempt = 0; attempt < MAX_STATE_ATTEMPTS; attempt += 1) {
     const { value, version } = await $.state.get(RUNS_STATE);
     const nextValue = nextRunState(value, mutator);
     const { isSet } = await $.state.set(RUNS_STATE, nextValue, { ifVersion: version });
@@ -1335,6 +1356,32 @@ async function resolveActiveCwd($, run) {
 // without tokens or a failed write is a deny.
 const ANSWER_TOKEN_RE = /^[0-9a-f]{32,128}$/;
 
+// At its own deadline the wrapper denies the request, while the dialog stays
+// open. The wait ends a moment later, so the run is reported without it.
+const ANSWER_GRACE_MS = 1000;
+
+// The chosen label, or null past the deadline.
+async function askUntilDeadline($, question, timeoutMs) {
+  const asked = $.ui.ask(question, { options: ['Allow once', 'Deny'], header: 'AGY approve' });
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return asked;
+  /** @type {(value: null) => void} */
+  let expire = () => {};
+  /** @type {Promise<null>} */
+  const expired = new Promise((resolve) => { expire = resolve; });
+  let timer;
+  try {
+    timer = $.clock.after(timeoutMs + ANSWER_GRACE_MS, () => expire(null));
+  } catch {
+    // A host without timers waits for the person alone.
+    return asked;
+  }
+  try {
+    return await Promise.race([asked, expired]);
+  } finally {
+    timer.cancel();
+  }
+}
+
 async function answerPermissionRequest($, run, ev, answerDir) {
   if (!answerDir || typeof ev.id !== 'string' || !/^perm-[A-Za-z0-9-]{8,80}$/.test(ev.id)) return 'deny';
   const tokens = ev.answer_tokens && typeof ev.answer_tokens === 'object' ? ev.answer_tokens : {};
@@ -1349,7 +1396,11 @@ async function answerPermissionRequest($, run, ev, answerDir) {
   const question = `AGY ${role} asks to use ${target}${where}${reason}.${rule} Allow it once?`;
   let decision = 'deny';
   try {
-    const choice = await $.ui.ask(question, { options: ['Allow once', 'Deny'], header: 'AGY approve' });
+    const choice = await askUntilDeadline($, question, ev.timeout_ms);
+    if (choice === null) {
+      $.ui.toast(`${runTitle(run)}: the permission question timed out and was denied. A later answer is ignored.`);
+      return 'deny';
+    }
     decision = choice === 'Allow once' ? 'allow' : 'deny';
   } catch {
     decision = 'deny';
@@ -1614,6 +1665,7 @@ export function register(on, options) {
       if (started && started.deny !== undefined) return started;
       const agentId = started?.agentId || e.resume?.agentId;
       if (!agentId) return started;
+      AGY_AGENT_IDS.set(agentId, true);
       const role = ROLE_BY_SUBAGENT[e.subagentType] || 'worker';
       try {
         const now = Date.now();
@@ -1652,6 +1704,7 @@ export function register(on, options) {
         });
       } catch {
         // The agent already started; state bookkeeping must not re-run next(e).
+        // Without a record, turn.step refuses the agent's steps.
       }
       return started;
     },
@@ -1693,6 +1746,9 @@ export function register(on, options) {
   on('turn.step', { agentId: /.+/ }, async function* ($, e, next) {
     const run = await getRunByAgentId($, e.agentId);
     if (!run) {
+      if (await isAgyAgent($, e.agentId)) {
+        return yield* deliverReport(e, 'AGY delegation refused: this session has no record of the run. No provider was launched. Start the agent again.', null);
+      }
       NEXTED_STEP_EVENTS.add(e);
       return yield* next(e);
     }
@@ -1896,7 +1952,7 @@ export function register(on, options) {
               yield { kind: 'thinking', index: 0, text: thinkingText };
             }
             // AGY waits on the answer, so the stream holds here until the
-            // person decides or the wrapper's own deadline denies it.
+            // person decides or the wrapper's deadline has passed.
             if (ev.event === 'permission_request' && isAutoRole(run.role)) {
               await answerPermissionRequest($, run, ev, answerDir);
             }

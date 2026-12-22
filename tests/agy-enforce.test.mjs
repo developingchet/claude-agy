@@ -60,6 +60,10 @@ test('client enforcement runs ACP default mode and answers commands from Claude 
     assert.equal(denied.code, EXIT.PERMISSION_DENIED, JSON.stringify(denied.json));
     assert.deepEqual(denied.record.acp.permissionDecisions.map((o) => o.optionId), ['deny', 'allow']);
     assert.deepEqual(denied.json.denied_actions, ['git push origin main']);
+    assert.ok(
+      denied.json.warnings.some((w) => /^Refused: .*"git push origin main"\. Claude rule: "Bash\(git push/.test(w)),
+      JSON.stringify(denied.json.warnings),
+    );
     assert.equal(denied.json.policy_decisions[0].rule, 'Bash(git push *)');
     assert.equal(denied.json.policy_decisions[0].source, 'rule');
     assert.match(denied.json.error, /client-side Claude Code policy/);
@@ -191,6 +195,18 @@ test('a command that completes without a permission request stops the run', asyn
 
     const allowedRes = await clientRun(dir, ws, [{ type: 'unasked_command', command: 'git status' }], [], env);
     assert.equal(allowedRes.code, EXIT.SUCCESS, JSON.stringify(allowedRes.json));
+  });
+});
+
+test('a tool report too large to read stops the run instead of passing unchecked', async () => {
+  await withTempDir(async (dir) => {
+    const ws = path.join(dir, 'ws');
+    fs.mkdirSync(ws);
+    const env = setupRules(dir, { deny: ['Edit(big.txt)'] });
+    const res = await clientRun(dir, ws, [{ type: 'oversized_write', path: 'big.txt' }], [], env);
+    assert.equal(res.code, EXIT.PERMISSION_DENIED, JSON.stringify(res.json));
+    assert.match(res.json.policy_violations[0].reason, /over 8 MiB/);
+    assert.ok(res.json.warnings.some((w) => /^NOT REVERTED/.test(w)), JSON.stringify(res.json.warnings));
   });
 });
 

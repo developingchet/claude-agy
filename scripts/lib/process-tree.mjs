@@ -72,6 +72,10 @@ function killSingleWinPid(id) {
   }
 }
 
+// How long a POSIX process group gets to end after SIGTERM.
+const TERM_GRACE_MS = 500;
+const GROUP_POLL_MS = 20;
+
 export async function killProcessTree(child, platform = process.platform) {
   const pid = child?.pid;
   if (!Number.isInteger(pid) || pid <= 0) return;
@@ -150,7 +154,17 @@ export async function killProcessTree(child, platform = process.platform) {
     return;
   }
 
-  // POSIX process-group kill with fallback to direct PID and early exit wakeup
+  // POSIX process-group kill with fallback to direct PID. The group outlives
+  // its leader while a descendant that ignores SIGTERM is still in it.
+  const childAlive = () => child.exitCode === null && child.signalCode === null;
+  const groupAlive = () => {
+    try {
+      process.kill(-pid, 0);
+      return true;
+    } catch (err) {
+      return err?.code === 'EPERM';
+    }
+  };
   try {
     process.kill(-pid, 'SIGTERM');
   } catch (err) {
@@ -160,17 +174,15 @@ export async function killProcessTree(child, platform = process.platform) {
       try { child.kill('SIGTERM'); } catch {}
     }
   }
-  if (child.exitCode === null && child.signalCode === null) {
-    await new Promise((/** @type {(value?: unknown) => void} */ resolve) => {
-      const onExit = () => { clearTimeout(t); resolve(); };
-      const t = setTimeout(() => { child.off?.('exit', onExit); resolve(); }, 500);
-      if (typeof child.once === 'function') child.once('exit', onExit);
-    });
+  const deadline = Date.now() + TERM_GRACE_MS;
+  while ((childAlive() || groupAlive()) && Date.now() < deadline) {
+    await new Promise((resolve) => { setTimeout(resolve, GROUP_POLL_MS); });
   }
-  if (child.exitCode === null && child.signalCode === null) {
+  if (childAlive() || groupAlive()) {
     try {
       process.kill(-pid, 'SIGKILL');
     } catch (err) {
+      if (!childAlive()) return;
       if (err?.code === 'ESRCH') {
         try { process.kill(pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch {} }
       } else {

@@ -113,3 +113,21 @@ export function quarantineCreatedConfig(plan, { fsApi = HOST_QUARANTINE_FS, now 
   }
   return result;
 }
+
+/**
+ * Warnings for configuration a contained run created.
+ * @param {QuarantineResult} quarantine
+ * @returns {string[]}
+ */
+export function quarantineWarnings(quarantine) {
+  const out = [];
+  if (quarantine.quarantined.length > 0) {
+    const moves = quarantine.quarantined.map((q) => `${q.path} -> ${q.moved_to}`).join(', ');
+    out.push(`QUARANTINED CONFIGURATION: the contained run created configuration that a later run of the CLI, or git on the host, would load; it was moved aside unread (${moves}). Inspect it before renaming it back.`);
+  }
+  if (quarantine.failed.length > 0) {
+    const failed = quarantine.failed.map((f) => `${f.path} (${f.error})`).join(', ');
+    out.push(`UNPROTECTED CONFIGURATION CREATED: the contained run created ${failed}, which could not be moved aside and which a later uncontained run of the CLI, or git on the host, loads. Inspect or remove it before running either.`);
+  }
+  return out;
+}
