@@ -38,6 +38,9 @@ const REQUIRED_FILES = [
   '.claude-plugin/marketplace.json',
   '.claude-plugin/icon.png',
   'docs/compatibility.md',
+  'docs/mcp-and-profiles.md',
+  'docs/models.md',
+  'docs/native-cli.md',
 ];
 
 function rel(target) {

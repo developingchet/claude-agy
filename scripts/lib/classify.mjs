@@ -29,7 +29,7 @@ export const QUOTA_RE = /(?:RESOURCE_EXHAUSTED|\b(?:http\s*429|status["']?[\s:=]
 // instead of an error event. Only short messages qualify, so a review that
 // quotes the phrase is not misclassified.
 const QUOTA_RESPONSE_RE = /(?:individual\s+)?quota\s+(?:reached|exceeded|exhausted)|upgrade your subscription|resets?\s+in\s+\d+\s*h/i;
-const MODEL_UNAVAILABLE_RE = /(?:model[^\n]*not found|model[^\n]*unavailable|Available models:)/i;
+const MODEL_UNAVAILABLE_RE = /(?:model[^\n]*not found|model[^\n]*unavailable|invalid model selection|Available models:)/i;
 export const CLI_FLAG_ERROR_RE = /(?:Usage of agy|flag provided but not defined|unknown flag|invalid value\b[^\n]*\bfor flag)/i;
 
 /**

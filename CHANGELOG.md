@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Reference pages for calling `agy` directly (`docs/native-cli.md`), model selection (`docs/models.md`) and MCP servers and profiles (`docs/mcp-and-profiles.md`).
+
+### Fixed
+
+- A model `agy` 1.6.4 refuses with `invalid model selection` exits `14` (`MODEL_UNAVAILABLE`) instead of `2`.
+- `doctor` lists stdio MCP servers marked `disabled` and warns about them, because `agy` 1.6.4 still starts them.
+
 ## 0.2.0
 
 ### Changed

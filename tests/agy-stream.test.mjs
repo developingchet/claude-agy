@@ -294,6 +294,7 @@ test('8b. AGY_ERROR taxonomy (quota, auth, model), host sandbox denial, and empt
       { scenario: 'agy_error_quota', code: EXIT.QUOTA_EXHAUSTED, status: 'QUOTA_EXHAUSTED', agyReason: 'RESOURCE_EXHAUSTED' },
       { scenario: 'agy_error_auth', code: EXIT.AUTH_REQUIRED, status: 'AUTH_REQUIRED', agyReason: 'UNAUTHENTICATED' },
       { scenario: 'agy_error_model', code: EXIT.MODEL_UNAVAILABLE, status: 'MODEL_UNAVAILABLE', agyReason: 'MODEL_NOT_FOUND' },
+      { scenario: 'invalid_model_selection', code: EXIT.MODEL_UNAVAILABLE, status: 'MODEL_UNAVAILABLE' },
       { scenario: 'host_sandbox_denied', code: EXIT.AGY_FAILED, status: 'AGY_FAILED', errMatch: /HOST_SANDBOX_DENIED/ },
       { scenario: 'empty_response', code: EXIT.EMPTY_RESPONSE, status: 'EMPTY_RESPONSE' },
     ];
