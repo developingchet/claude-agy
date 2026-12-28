@@ -1004,6 +1004,11 @@ async function runScenario() {
     process.exit(1);
   }
 
+  if (scenario === 'invalid_model_selection') {
+    process.stderr.write('error: invalid model selection (--model "nope" --effort ""): model nope is not recognized as a known model or custom model in settings\n');
+    process.exit(1);
+  }
+
   if (scenario === 'agy_error_secret') {
     process.stderr.write(`AGY_ERROR: {"code":500,"reason":"INTERNAL","message":"Upstream token ${FAKE_GH_TOKEN} failed"}\n`);
     process.exit(1);

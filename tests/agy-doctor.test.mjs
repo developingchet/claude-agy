@@ -121,7 +121,7 @@ test('26b. deeper doctor audits /config 1.5.19 auto_reason, stdio MCP servers, M
     fs.mkdirSync(pluginMcpDir, { recursive: true });
     fs.mkdirSync(agyDir, { recursive: true });
 
-    // Configure user stdio MCP + plugin stdio MCP (and a disabled one that should be ignored)
+    // Configure user stdio MCP + plugin stdio MCP (a disabled stdio server is still listed)
     fs.writeFileSync(
       path.join(cfgDir, 'mcp_config.json'),
       JSON.stringify({
@@ -187,7 +187,8 @@ test('26b. deeper doctor audits /config 1.5.19 auto_reason, stdio MCP servers, M
 
     // stdio MCP server discovery
     const mcpNames = (res.json?.stdio_mcp_servers ?? []).map((s) => `${s.source}:${s.name}`).sort();
-    assert.deepEqual(mcpNames, ['plugin:my-plugin:plug-stdio', 'user:local-tools']);
+    assert.deepEqual(mcpNames, ['plugin:my-plugin:plug-stdio', 'user:local-tools', 'user:off-server']);
+    assert.ok((res.json?.warnings ?? []).some((w) => /marked disabled.*: user:off-server$/.test(w)));
 
     // MDM admin_settings audit
     assert.equal(res.json?.admin_settings?.present, true);

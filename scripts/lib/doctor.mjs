@@ -40,9 +40,9 @@ function auditStdioMcpServers(homeDir) {
     if (!parsed) return;
     const map = (parsed.mcpServers && typeof parsed.mcpServers === 'object') ? parsed.mcpServers : parsed;
     for (const [name, cfg] of Object.entries(map)) {
-      if (!cfg || typeof cfg !== 'object' || cfg.disabled === true) continue;
+      if (!cfg || typeof cfg !== 'object') continue;
       if (typeof cfg.command === 'string' && cfg.command.trim()) {
-        servers.push({ name, source: sourceLabel, command: cfg.command.trim() });
+        servers.push({ name, source: sourceLabel, command: cfg.command.trim(), disabled: cfg.disabled === true });
       }
     }
   };
@@ -225,6 +225,13 @@ export async function cmdDoctor(rest = []) {
     }
     : auditUserSettingsPermissions(homeDir, /** @type {NodeJS.Platform} */ (effPlatform));
   warnings.push(...pluginCfg.warnings, ...adminSettings.warnings, ...permissionsAudit.warnings);
+
+  const disabledStdio = stdioMcpServers.filter((s) => s.disabled).map((s) => `${s.source}:${s.name}`);
+  if (disabledStdio.length > 0) {
+    warnings.push(
+      `agy 1.6.4 starts stdio MCP servers marked disabled; remove an entry to stop its server: ${disabledStdio.join(', ')}`,
+    );
+  }
   const containment = probeContainmentReadiness();
   if (pluginCfg.resolved?.containment === 'bwrap' && !containment.bwrap.available) {
     warnings.push(`containment is set to bwrap, so every run will be refused (exit 17): ${containment.bwrap.reason}`);
