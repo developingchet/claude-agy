@@ -38,6 +38,10 @@ jobs:
         # Each part runs half of the test files; Windows needs most of the
         # time limit for the whole suite.
         shard: [1/2, 2/2]
+        # macOS runners are the scarcest; Node 22 is covered on Linux and Windows.
+        exclude:
+          - os: macos-latest
+            node-version: 22
 
     steps:
       - name: Checkout repository
