@@ -2,7 +2,7 @@
  * Command-line parsing for the migration CLI and the --only category groups.
  */
 
-import { VALID_AGENTS_MODES, VALID_APPLY_PERMISSIONS } from './constants.mjs';
+import { VALID_AGENTS_MODES, VALID_APPLY_PERMISSIONS, VALID_LINK_MODES } from './constants.mjs';
 import { SCOPE_FLAGS } from './migration-options.mjs';
 import { validateCliPath } from './path-guard.mjs';
 
@@ -172,6 +172,11 @@ Options:
   --experimental-json-registry     Opt into skills.json / agents.json live pointers. Both the JSON
                                    manifests and directory discovery are documented; copying stays the
                                    default because it is portable across AGY builds.
+  --link-mode <copy|auto>          copy (default): copy assets into plugin folders. auto: use JSON
+                                   registry live pointers where available and copy the rest. Filesystem
+                                   junction/symlink link modes are not offered: on AGY 1.6.5 a
+                                   junctioned plugin skill folder was counted by validate but skipped
+                                   by plugin list and not loaded.
   --project <dir>                  Explicit project repo root (repeatable; otherwise reads
                                    recorded repos from ~/.claude.json when --include-repos is set)
   --register-project <dir>         Add a repository root to the recorded migration projects
@@ -215,6 +220,7 @@ Options:
  * @property {string} applyPermissions
  * @property {boolean} useNativeImport
  * @property {boolean} experimentalJsonRegistry
+ * @property {string} linkMode
  * @property {string[]} projects
  * @property {boolean} uninstall
  * @property {string | null} home
@@ -257,6 +263,7 @@ export function parseCliArgs(argv) {
     applyPermissions: 'off',
     useNativeImport: false,
     experimentalJsonRegistry: false,
+    linkMode: 'copy',
     projects: [],
     registerProjects: [],
     uninstall: false,
@@ -288,6 +295,7 @@ export function parseCliArgs(argv) {
     '--only',
     '--agents-mode',
     '--apply-permissions',
+    '--link-mode',
     '--project',
     '--register-project',
     '--sync-preset',
@@ -368,6 +376,17 @@ export function parseCliArgs(argv) {
       case '--experimental-json-registry':
         opts.experimentalJsonRegistry = true;
         break;
+      case '--link-mode': {
+        const val = takeValue().trim().toLowerCase();
+        if (val === 'junction' || val === 'symlink') {
+          throw new Error(`--link-mode ${val} is not offered: on AGY 1.6.5 a junctioned plugin skill folder was counted by plugin validate but omitted from plugin list and not loaded; file links could not be verified. Use --link-mode copy or --link-mode auto.`);
+        }
+        if (!VALID_LINK_MODES.includes(val)) {
+          throw new Error(`Invalid --link-mode value "${val}": expected "copy" or "auto" (filesystem junction and symlink links are not offered)`);
+        }
+        opts.linkMode = val;
+        break;
+      }
       case '--project':
         opts.projects.push(validateCliPath(takeValue(), '--project'));
         break;
@@ -455,6 +474,9 @@ export function parseCliArgs(argv) {
   // silently get a plan that omits the assets they named.
   if (opts.projects.length > 0) opts.includeRepos = true;
   if (opts.agentsModeExplicit) opts.includeAgents = true;
+  // `auto` uses the documented JSON registry pointers where available and
+  // copies everything else; filesystem links are not offered.
+  if (opts.linkMode === 'auto') opts.experimentalJsonRegistry = true;
 
   if (opts.sync && (opts.status || opts.uninstall || opts.restore)) {
     throw new Error('--sync cannot be combined with --status, --uninstall, or --restore');

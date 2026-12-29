@@ -2,7 +2,7 @@
 // hand-maintained notes. The output depends on nothing else (no clock, no
 // host), so `scripts/check-docs.mjs` can regenerate it and compare.
 
-import { CONTAINMENT_NOTE, KNOWN_ISSUES, SANDBOX_NOTE } from './notes.mjs';
+import { CONTAINMENT_NOTE, KNOWN_ISSUES, MIGRATION_FINDINGS, SANDBOX_NOTE } from './notes.mjs';
 
 /** @typedef {import('./drift.mjs').Baseline} Baseline */
 /** @typedef {import('./drift.mjs').BaselineEntry} BaselineEntry */
@@ -150,6 +150,12 @@ export function renderCompatibility(baseline) {
     '## Known issues',
     '',
     ...issuesLines(),
+    '## Migration findings',
+    '',
+    ...(MIGRATION_FINDINGS.length > 0
+      ? MIGRATION_FINDINGS.map((finding) => `- ${finding}`)
+      : ['None recorded.']),
+    '',
   ];
   return `${lines.join('\n').replace(/\n+$/, '')}\n`;
 }
