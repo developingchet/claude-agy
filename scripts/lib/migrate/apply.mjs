@@ -147,6 +147,7 @@ export function executeMigrationPlan(plan, options, hooks = {}) {
     paths.geminiConfigDir,
     path.dirname(paths.geminiCliSettingsPath),
     ...operations.files_to_write.map((f) => f.containment_root),
+    ...operations.copied_plugin_files.map((f) => f.containment_root),
     ...operations.agents_md_appends.map((a) => a.containment_root),
   ]);
   manifest.apply_state = 'in_progress';

@@ -16,6 +16,46 @@ import { isIgnoredByGit, recordedWorkspaceServers, workspaceServerHash } from '.
 const WORKSPACE_MCP_REL = '.agents/mcp_config.json';
 
 /**
+ * Project .mcp.json server approval, as Claude Code settings express it:
+ * disabledMcpjsonServers rejects a server in any settings file,
+ * enableAllProjectMcpServers approves every server when true and leaves them
+ * pending when explicitly false, and enabledMcpjsonServers approves the names
+ * it lists. Sources are applied from lowest to highest precedence.
+ */
+function projectMcpApproval(repoRoot, repoRootReal, ctx) {
+  const sources = [];
+  for (const sf of ctx.loadedSettings || []) sources.push(sf.data);
+  for (const relName of ['settings.json', 'settings.local.json']) {
+    const filePath = path.join(repoRoot, '.claude', relName);
+    if (!isRegularFile(filePath)) continue;
+    const contained = resolveContainedRealpath(repoRootReal, filePath);
+    if (!contained) continue;
+    const parsed = readJsonSafe(contained);
+    if (parsed.ok && parsed.data && typeof parsed.data === 'object' && !Array.isArray(parsed.data)) {
+      sources.push(parsed.data);
+    }
+  }
+  if (ctx.managedSettings && ctx.managedSettings.data) sources.push(ctx.managedSettings.data);
+  const disabled = new Set();
+  const enabled = new Set();
+  let approveAll = null;
+  for (const data of sources) {
+    if (Array.isArray(data.disabledMcpjsonServers)) {
+      for (const name of data.disabledMcpjsonServers) {
+        if (typeof name === 'string' && name.trim()) disabled.add(name.trim());
+      }
+    }
+    if (Array.isArray(data.enabledMcpjsonServers)) {
+      for (const name of data.enabledMcpjsonServers) {
+        if (typeof name === 'string' && name.trim()) enabled.add(name.trim());
+      }
+    }
+    if (typeof data.enableAllProjectMcpServers === 'boolean') approveAll = data.enableAllProjectMcpServers;
+  }
+  return { disabled, enabled, approveAll };
+}
+
+/**
  * A stager for one workspace server definition. Adding a server to a file is
  * safe whatever else the file holds, and one that is already there is replaced
  * only when it is still as migration wrote it. A server without a record is
@@ -98,7 +138,8 @@ function createWorkspaceServerStager({ mcpCtx, options, warnings, youCheck }) {
  */
 export function planMcpServers(ctx) {
   const { claudeJson, claudeUserPluginDir, existingAgyServerNames, filesToWrite, flags, options, parity,
-    paths, resolvedRepos, stageTextFile, unchangedItems, unreadableSources, warnings, youCheck } = ctx;
+    paths, resolvedRepos, stageTextFile, staysBehind, unchangedItems, unreadableSources, warnings,
+    youCheck } = ctx;
   const migratedMcpServers = {};
   const migratedMcpSources = new Map();
   const mcpCtx = { existingAgyServerNames, warnings, youCheck };
@@ -282,8 +323,36 @@ export function planMcpServers(ctx) {
         continue;
       }
       const parsed = readJsonSafe(containedMcpPath);
-      if (parsed.ok && parsed.data && parsed.data.mcpServers) {
-        stageWorkspaceMcpMap(repoRoot, parsed.data.mcpServers, containedMcpPath, isIgnoredByGit(repoRoot, '.mcp.json'));
+      if (parsed.ok && parsed.data && parsed.data.mcpServers
+        && typeof parsed.data.mcpServers === 'object' && !Array.isArray(parsed.data.mcpServers)) {
+        const approval = projectMcpApproval(repoRoot, repoRootReal, ctx);
+        const allowedServers = {};
+        for (const name of Object.keys(parsed.data.mcpServers)) {
+          if (approval.disabled.has(name)) {
+            parity.mcp_servers.discovered += 1;
+            staysBehind.push({
+              category: 'mcp_disabled',
+              name,
+              path: containedMcpPath,
+              reason: `MCP server "${name}" is listed in disabledMcpjsonServers, so Claude Code rejects it; it was not migrated.`,
+            });
+            continue;
+          }
+          if (approval.approveAll === false && !approval.enabled.has(name)) {
+            parity.mcp_servers.discovered += 1;
+            staysBehind.push({
+              category: 'mcp_not_approved',
+              name,
+              path: containedMcpPath,
+              reason: `enableAllProjectMcpServers is false and "${name}" is not in enabledMcpjsonServers, so Claude Code does not approve this project .mcp.json server; it was not migrated. Approve it in Claude Code or move it to another scope, then run the migration again.`,
+            });
+            continue;
+          }
+          allowedServers[name] = parsed.data.mcpServers[name];
+        }
+        if (Object.keys(allowedServers).length > 0) {
+          stageWorkspaceMcpMap(repoRoot, allowedServers, containedMcpPath, isIgnoredByGit(repoRoot, '.mcp.json'));
+        }
       } else if (!parsed.ok) {
         unreadableSources.push(containedMcpPath);
         warnings.push({

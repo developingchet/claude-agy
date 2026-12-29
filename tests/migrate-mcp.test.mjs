@@ -9,6 +9,8 @@ import test from 'node:test';
 import {
   REPO_ROOT,
   buildSyntheticFixture,
+  dryRunAndApply,
+  fixtureArgs,
   runMigrateCli,
   withTempDir,
   writeJson,
@@ -170,4 +172,41 @@ test('mcp-hidden propagates the exit code and reports a missing command', window
   const empty = runLauncher([]);
   assert.equal(empty.status, 1);
   assert.match(empty.stderr, /missing command/);
+});
+
+test('project .mcp.json servers follow disabledMcpjsonServers and enableAllProjectMcpServers', async () => {
+  await withTempDir(async (root) => {
+    const servers = {
+      alpha: { command: 'node', args: ['a.js'] },
+      beta: { command: 'node', args: ['b.js'] },
+      gamma: { command: 'node', args: ['c.js'] },
+    };
+    const fx = buildSyntheticFixture(path.join(root, 'all'));
+    writeJson(path.join(fx.repoNormal, '.mcp.json'), { mcpServers: servers });
+    const settingsPath = path.join(fx.claudeDir, 'settings.json');
+    const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    settings.disabledMcpjsonServers = ['alpha'];
+    settings.enableAllProjectMcpServers = true;
+    writeJson(settingsPath, settings);
+    const { dry } = dryRunAndApply(fixtureArgs(fx, '--include-repos'));
+    const workspace = JSON.parse(fs.readFileSync(path.join(fx.repoNormal, '.agents', 'mcp_config.json'), 'utf8'));
+    assert.deepEqual(Object.keys(workspace.mcpServers).sort(), ['beta', 'gamma']);
+    const disabled = (dry.stays_behind || []).find((s) => s.category === 'mcp_disabled');
+    assert.equal(disabled.name, 'alpha');
+
+    const fx2 = buildSyntheticFixture(path.join(root, 'gated'));
+    writeJson(path.join(fx2.repoNormal, '.mcp.json'), { mcpServers: servers });
+    const settings2Path = path.join(fx2.claudeDir, 'settings.json');
+    const settings2 = JSON.parse(fs.readFileSync(settings2Path, 'utf8'));
+    settings2.disabledMcpjsonServers = ['gamma'];
+    settings2.enabledMcpjsonServers = ['beta'];
+    settings2.enableAllProjectMcpServers = false;
+    writeJson(settings2Path, settings2);
+    const { dry: dry2 } = dryRunAndApply(fixtureArgs(fx2, '--include-repos'));
+    const workspace2 = JSON.parse(fs.readFileSync(path.join(fx2.repoNormal, '.agents', 'mcp_config.json'), 'utf8'));
+    assert.deepEqual(Object.keys(workspace2.mcpServers), ['beta']);
+    const behind2 = dry2.stays_behind || [];
+    assert.equal(behind2.find((s) => s.category === 'mcp_not_approved')?.name, 'alpha');
+    assert.equal(behind2.find((s) => s.category === 'mcp_disabled')?.name, 'gamma');
+  });
 });

@@ -6,8 +6,11 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { encodeClaudeProjectPath } from '../scripts/migrate.mjs';
+import { initGitRepo } from './helpers/agy-harness.mjs';
 import {
   buildSyntheticFixture,
+  dryRunAndApply,
+  fixtureArgs,
   runMigrateCli,
   walkFiles,
   withTempDir,
@@ -314,5 +317,74 @@ test('migrate 19: a .agents junction cannot redirect project writes outside the 
     assert.equal(apply.code, 0, `Apply failed: ${apply.stdout}`);
     const leaked = walkFiles(outside);
     assert.deepEqual(leaked, [], `No migration writes may land outside the repository: ${JSON.stringify(leaked)}`);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 30. Project skills, nested CLAUDE.md and CLAUDE.local.md
+// ---------------------------------------------------------------------------
+test('project skills copy into claude-project with denylist and containment, and nested CLAUDE.md becomes a glob rule', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    writeText(
+      path.join(fx.repoNormal, '.claude', 'skills', 'team-helper', 'SKILL.md'),
+      '---\nname: team-helper\ndescription: Team helper\nallowed-tools: Read\n---\nHelp.\n'
+    );
+    writeText(path.join(fx.repoNormal, '.claude', 'skills', 'team-helper', 'scripts', 'run.sh'), '#!/bin/sh\necho ok\n');
+    writeText(
+      path.join(fx.repoNormal, '.claude', 'skills', 'claude-agy', 'SKILL.md'),
+      '---\nname: claude-agy\ndescription: self\n---\n'
+    );
+    writeText(path.join(fx.repoNormal, 'packages', 'api', 'CLAUDE.md'), '# API instructions\nUse the API style.\n');
+    writeText(path.join(fx.repoNormal, 'CLAUDE.local.md'), '# Local notes\nOnly on this machine.\n');
+
+    const { dry } = dryRunAndApply(fixtureArgs(fx, '--include-repos'));
+    const projectDir = path.join(fx.repoNormal, '.agents', 'plugins', 'claude-project');
+    assert.equal(fs.existsSync(path.join(projectDir, 'plugin.json')), true);
+    assert.equal(fs.existsSync(path.join(projectDir, 'skills', 'team-helper', 'SKILL.md')), true);
+    assert.equal(
+      fs.readFileSync(path.join(projectDir, 'skills', 'team-helper', 'scripts', 'run.sh'), 'utf8'),
+      '#!/bin/sh\necho ok\n'
+    );
+    assert.equal(fs.existsSync(path.join(projectDir, 'skills', 'claude-agy')), false);
+    assert.ok((dry.skipped_denied || []).some((s) => s.category === 'project_skill' && s.name === 'claude-agy'));
+    assert.ok(
+      (dry.compatibility_warnings || []).some(
+        (w) => w.category === 'project_skill_frontmatter' && /allowed-tools/.test(w.message)
+      )
+    );
+
+    const ruleDir = path.join(projectDir, 'rules');
+    const ruleFiles = fs.readdirSync(ruleDir);
+    const nestedRule = ruleFiles.map((f) => fs.readFileSync(path.join(ruleDir, f), 'utf8'))
+      .find((text) => text.includes('@[packages/api/CLAUDE.md](packages/api/CLAUDE.md)'));
+    assert.ok(nestedRule, `Expected a nested CLAUDE.md rule in ${JSON.stringify(ruleFiles)}`);
+    assert.match(nestedRule, /trigger:\s*glob/);
+    assert.match(nestedRule, /globs:\s*"\*\*\/packages\/api\/\*\*"/);
+
+    // CLAUDE.local.md stays local: without a gitignored target it is a review item, not a rule.
+    assert.equal(
+      ruleFiles.some((f) => fs.readFileSync(path.join(ruleDir, f), 'utf8').includes('CLAUDE.local.md')),
+      false
+    );
+    assert.ok((dry.you_check || []).some((item) => item.category === 'claude_local_md'));
+  });
+});
+
+test('CLAUDE.local.md is wired only when the rule target is gitignored', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    fs.rmSync(path.join(fx.repoNormal, '.git'), { recursive: true });
+    initGitRepo(fx.repoNormal, {});
+    writeText(path.join(fx.repoNormal, '.gitignore'), '.agents/plugins/claude-project/rules/claude-local-md.md\n');
+    writeText(path.join(fx.repoNormal, 'CLAUDE.local.md'), '# Local notes\nOnly on this machine.\n');
+
+    const { dry } = dryRunAndApply(fixtureArgs(fx, '--include-repos'));
+    const rulePath = path.join(fx.repoNormal, '.agents', 'plugins', 'claude-project', 'rules', 'claude-local-md.md');
+    assert.equal(fs.existsSync(rulePath), true);
+    const rule = fs.readFileSync(rulePath, 'utf8');
+    assert.match(rule, /trigger:\s*always_on/);
+    assert.match(rule, /@\[CLAUDE\.local\.md\]\(CLAUDE\.local\.md\)/);
+    assert.equal((dry.you_check || []).some((item) => item.category === 'claude_local_md'), false);
   });
 });

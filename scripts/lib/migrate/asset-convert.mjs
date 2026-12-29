@@ -53,11 +53,11 @@ export function convertCommandMarkdownToSkill(slug, cmdName, rawContent) {
   return { skillMd, ignoredKeys, usesArguments };
 }
 
-export function convertRuleToAgyReference(label, targetRefPath, rawContent) {
+export function convertRuleToAgyReference(label, targetRefPath, rawContent, options = {}) {
   const normalized = stripBom(rawContent);
   const byteSize = Buffer.byteLength(normalized, 'utf8');
   const parsed = parseFrontmatter(normalized);
-  const globs = extractYamlStringList(parsed, 'paths');
+  const globs = Array.isArray(options.globs) ? options.globs : extractYamlStringList(parsed, 'paths');
   const isScoped = globs.length > 0;
   const hasCircularRef = hasCircularAgentsReference(normalized);
 
@@ -70,6 +70,53 @@ export function convertRuleToAgyReference(label, targetRefPath, rawContent) {
 }
 
 /**
+ * The skill name a Claude agent reference points at, lowercased: the last
+ * path or plugin-namespace segment of a plain name or `skills/<name>` path.
+ * @param {unknown} rawSkill
+ * @returns {string}
+ */
+export function normalizeSkillReferenceName(rawSkill) {
+  const text = String(rawSkill || '').trim().replace(/\\/g, '/');
+  if (!text) return '';
+  const withoutPrefix = text.startsWith('skills/') ? text.slice('skills/'.length) : text;
+  const segments = withoutPrefix.split('/').filter(Boolean);
+  let name = segments.length > 0 ? segments[segments.length - 1] : withoutPrefix;
+  if (name.includes(':')) name = name.slice(name.lastIndexOf(':') + 1);
+  return name.toLowerCase();
+}
+
+/**
+ * An AGY `skills:` entry for a Claude agent `skills:` reference.
+ * @param {unknown} rawSkill
+ * @returns {string | null}
+ */
+export function mapAgentSkillReference(rawSkill) {
+  const text = String(rawSkill || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!text) return null;
+  if (text.startsWith('skills/')) return text.replace(/\/+$/, '');
+  const name = normalizeSkillReferenceName(text);
+  return name ? `skills/${name}` : null;
+}
+
+/**
+ * Report agent skill references that match no skill discovered in the
+ * migrated Claude Code sources.
+ * @param {Array<{agentName: string, sourcePath: string, rawSkill: string, mappedRef: string, skillName: string}>} references
+ * @param {Set<string>} knownSkillNames
+ * @param {object[]} warnings
+ */
+export function resolveAgentSkillReferences(references, knownSkillNames, warnings) {
+  for (const ref of references) {
+    if (!ref || !ref.skillName || knownSkillNames.has(ref.skillName)) continue;
+    warnings.push({
+      category: 'agent_skill_unresolved',
+      target: ref.sourcePath,
+      message: `Custom agent "${ref.agentName}" preloads skill "${ref.rawSkill}", which matches no skill found in the migrated Claude Code sources; AGY will look for it at "${ref.mappedRef}".`,
+    });
+  }
+}
+
+/**
  * Translate a Claude Code agent into an AGY subagent, or return null when its
  * tool restriction cannot be carried over: AGY gives an agent without a
  * `tools` field its default tools, so an agent whose listed tools have no
@@ -79,8 +126,9 @@ export function convertRuleToAgyReference(label, targetRefPath, rawContent) {
  * @param {string} sourcePath
  * @param {object[]} warnings
  * @param {object[]} [youCheck]
+ * @param {{ skillReferences?: any[], knownSkills?: Set<string> }} [options]
  */
-export function convertCustomAgentMarkdown(slug, rawContent, sourcePath, warnings, youCheck = []) {
+export function convertCustomAgentMarkdown(slug, rawContent, sourcePath, warnings, youCheck = [], options = {}) {
   const normalized = stripBom(rawContent);
   const parsed = parseFrontmatter(normalized);
 
@@ -138,6 +186,29 @@ export function convertCustomAgentMarkdown(slug, rawContent, sourcePath, warning
     }
   }
 
+  // Map preloaded skills. Claude lists skill names; AGY lists skill paths.
+  const rawSkills = extractYamlStringList(parsed, 'skills');
+  const mappedSkills = [];
+  const seenSkillRefs = new Set();
+  for (const rawSkill of rawSkills) {
+    const mappedRef = mapAgentSkillReference(rawSkill);
+    if (!mappedRef) continue;
+    const skillName = normalizeSkillReferenceName(rawSkill);
+    if (Array.isArray(options.skillReferences)) {
+      options.skillReferences.push({ agentName, sourcePath, rawSkill, mappedRef, skillName });
+    } else if (options.knownSkills instanceof Set && !options.knownSkills.has(skillName)) {
+      warnings.push({
+        category: 'agent_skill_unresolved',
+        target: sourcePath,
+        message: `Custom agent "${agentName}" preloads skill "${rawSkill}", which matches no skill found in the migrated Claude Code sources; AGY will look for it at "${mappedRef}".`,
+      });
+    }
+    if (!seenSkillRefs.has(mappedRef)) {
+      seenSkillRefs.add(mappedRef);
+      mappedSkills.push(mappedRef);
+    }
+  }
+
   // Warn explicitly on every dropped Claude-only field
   const droppedLowerMap = new Map(AGENT_DROPPED_FIELDS.map((f) => [f.toLowerCase(), f]));
   const emittedDropped = new Set();
@@ -168,13 +239,19 @@ export function convertCustomAgentMarkdown(slug, rawContent, sourcePath, warning
       headerLines.push(`  - ${t}`);
     }
   }
+  if (mappedSkills.length > 0) {
+    headerLines.push('skills:');
+    for (const s of mappedSkills) {
+      headerLines.push(`  - ${s}`);
+    }
+  }
   headerLines.push('---');
 
   const body = parsed.hasFrontmatter ? parsed.body : normalized;
   const trimmedBody = body.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/^\n+/, '');
   const agentMd = `${headerLines.join('\n')}\n\n${trimmedBody}${trimmedBody.endsWith('\n') ? '' : '\n'}`;
 
-  return { agentName, agentMd, mappedTools, mappedModel };
+  return { agentName, agentMd, mappedTools, mappedModel, mappedSkills };
 }
 
 export function encodeClaudeProjectPath(dirPath) {

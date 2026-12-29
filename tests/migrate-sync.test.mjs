@@ -337,7 +337,7 @@ test('sync with permissions off writes no AGY settings and keeps hooks disabled'
     assert.equal(files.some((f) => path.basename(f) === 'hooks.json'), false);
     const proposed = fs.readFileSync(userPlugin(fx, 'hooks.proposed.json'), 'utf8');
     assert.match(proposed, /PostToolUse/);
-    assert.equal(JSON.parse(proposed).enabled, false);
+    assert.equal(JSON.parse(proposed)['claude-user'].enabled, false);
     assert.equal(/"enabled":\s*true/.test(proposed), false);
   });
 });

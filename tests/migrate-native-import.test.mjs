@@ -80,8 +80,9 @@ test('migrate 12: --use-native-import stages temp HOME, invokes AGY_BIN plugin i
     const proposedHooksPath = path.join(pluginsDir, 'claude-helper-mkt-a', 'hooks.proposed.json');
     assert.equal(fs.existsSync(proposedHooksPath), true);
     const proposedHooks = JSON.parse(fs.readFileSync(proposedHooksPath, 'utf8'));
-    assert.equal(proposedHooks.enabled, false);
-    assert.equal(proposedHooks.hooks.PreToolUse[0].enabled, false);
+    assert.equal(typeof proposedHooks._warning, 'string');
+    assert.equal(proposedHooks['claude-helper-mkt-a'].enabled, false);
+    assert.ok(Array.isArray(proposedHooks['claude-helper-mkt-a'].PreToolUse));
   });
 });
 
@@ -174,9 +175,9 @@ test('migrate 15: --use-native-import strips inline plugin.json hooks, backs up 
 
     // Both inline & extra hooks must be disabled in hooks.proposed.json
     const proposedHooks = JSON.parse(fs.readFileSync(path.join(destPlugDir, 'hooks.proposed.json'), 'utf8'));
-    assert.equal(proposedHooks.enabled, false);
-    assert.equal(proposedHooks.hooks.PreToolUse[0].enabled, false);
-    assert.equal(proposedHooks.hooks.PostToolUse[0].enabled, false);
+    assert.equal(proposedHooks['claude-helper-mkt-a'].enabled, false);
+    assert.ok(Array.isArray(proposedHooks['claude-helper-mkt-a'].PreToolUse));
+    assert.ok(Array.isArray(proposedHooks['claude-helper-mkt-a'].PostToolUse));
 
     // Pre-existing hooks.json and plugin.json must be backed up AND recorded in manifest.modified_files (NOT created_files)
     const manifest = JSON.parse(fs.readFileSync(apply.json.manifest_path, 'utf8'));
