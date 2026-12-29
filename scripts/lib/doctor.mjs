@@ -225,6 +225,64 @@ function probeMigrationSync(homeDir) {
   };
 }
 
+// Health of the migrated-hook bridge: its built-in self-test plus a
+// read-only preflight of each installed plugin's bridge command map.
+function probeHookBridge(homeDir, skipHostGeminiAudits) {
+  const bridgePath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'hook-bridge.mjs');
+  const failures = [];
+  let selfTestOk = false;
+  const self = spawnSync(process.execPath, [bridgePath, '--self-test', '--json'], {
+    shell: false,
+    windowsHide: true,
+    encoding: 'utf8',
+    timeout: 15000,
+  });
+  try {
+    const parsed = JSON.parse(String(self.stdout || '').trim());
+    selfTestOk = self.status === 0 && parsed.ok === true;
+    if (!selfTestOk) failures.push(parsed.error || `self-test exited ${self.status}`);
+  } catch {
+    failures.push(String(self.stderr || '').trim() || `self-test exited ${self.status}`);
+  }
+  let configsChecked = 0;
+  if (!skipHostGeminiAudits) {
+    const pluginsDir = path.join(homeDir, '.gemini', 'config', 'plugins');
+    let pluginDirs = [];
+    try {
+      pluginDirs = fs.readdirSync(pluginsDir, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => path.join(pluginsDir, entry.name));
+    } catch {}
+    for (const dir of pluginDirs) {
+      const configPath = path.join(dir, 'hook-bridge.json');
+      if (!fs.existsSync(configPath)) continue;
+      configsChecked += 1;
+      const preflight = spawnSync(process.execPath, [bridgePath, '--preflight', '--config', configPath, '--json'], {
+        shell: false,
+        windowsHide: true,
+        encoding: 'utf8',
+        timeout: 15000,
+      });
+      let ok = false;
+      let detail = '';
+      try {
+        const parsed = JSON.parse(String(preflight.stdout || '').trim());
+        ok = preflight.status === 0 && parsed.ok === true;
+        detail = parsed.error || '';
+      } catch {
+        detail = String(preflight.stderr || '').trim() || `preflight exited ${preflight.status}`;
+      }
+      if (!ok) failures.push(`${path.basename(dir)}/hook-bridge.json: ${detail || 'preflight failed'}`);
+    }
+  }
+  return {
+    ok: selfTestOk && failures.length === 0,
+    self_test_ok: selfTestOk,
+    configs_checked: configsChecked,
+    failures,
+  };
+}
+
 export async function cmdDoctor(rest = []) {
   const { args, pretty } = stripFormatFlags(rest, Boolean(process.stdout.isTTY));
   assertNoProviderFlag(args);
@@ -318,6 +376,7 @@ export async function cmdDoctor(rest = []) {
     permissions_audit: permissionsAudit,
     containment,
     migration_sync: probeMigrationSync(homeDir),
+    hook_bridge: probeHookBridge(homeDir, skipHostGeminiAudits),
     ambient_env_vars_scrubbed: detectAmbientEnvVars(),
     warnings,
   };
@@ -339,6 +398,7 @@ export async function cmdDoctor(rest = []) {
       config_ok: report.config_check?.ok ?? null,
       models_ok: report.models_check?.ok ?? null,
       migration_sync_status: report.migration_sync?.status ?? null,
+      hook_bridge_ok: report.hook_bridge?.ok ?? null,
     }, pretty);
   }
 

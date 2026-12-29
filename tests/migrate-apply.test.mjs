@@ -154,7 +154,10 @@ test('migrate 3: full --apply, asset transformations, isolated backups on re-run
     const plugAHookDef = plugAHooks['claude-helper-mkt-a'];
     assert.equal(plugAHookDef.enabled, false);
     assert.equal(plugAHookDef.PreToolUse[0].matcher, 'run_command');
-    assert.equal(plugAHookDef.PreToolUse[0].hooks[0].command, 'echo check');
+    assert.match(plugAHookDef.PreToolUse[0].hooks[0].command, /hook-bridge\.mjs --config \.\/hook-bridge\.json --id hook-1/);
+    const plugABridge = JSON.parse(fs.readFileSync(path.join(pluginsDir, 'claude-helper-mkt-a', 'hook-bridge.json'), 'utf8'));
+    assert.equal(plugABridge.hooks['hook-1'].event, 'PreToolUse');
+    assert.equal(plugABridge.hooks['hook-1'].command, 'echo check');
 
     assert.ok((applied.json?.stays_behind ?? []).some((s) => s.category === 'disabled_plugin' && s.name === 'disabled-plug@mkt-a'));
     assert.ok((applied.json?.skipped_denied ?? []).some((s) => s.category === 'claude_plugin' && s.name === 'claude-agy@mkt-a'));
@@ -167,7 +170,9 @@ test('migrate 3: full --apply, asset transformations, isolated backups on re-run
     const userHooks = JSON.parse(fs.readFileSync(userHooksPath, 'utf8'));
     assert.equal(userHooks['claude-user'].enabled, false);
     assert.equal(userHooks['claude-user'].PreToolUse[0].matcher, 'run_command');
-    assert.equal(userHooks['claude-user'].PreInvocation[0].command, 'echo submit');
+    assert.match(userHooks['claude-user'].PreInvocation[0].command, /hook-bridge\.mjs/);
+    const userBridge = JSON.parse(fs.readFileSync(path.join(pluginsDir, 'claude-user', 'hook-bridge.json'), 'utf8'));
+    assert.ok(Object.values(userBridge.hooks).some((entry) => entry.event === 'UserPromptSubmit' && entry.command === 'echo submit'));
     const userUnmappedHooksPath = path.join(pluginsDir, 'claude-user', 'hooks.unmapped.proposed.json');
     assert.equal(fs.existsSync(userUnmappedHooksPath), true);
     const userUnmappedHooks = JSON.parse(fs.readFileSync(userUnmappedHooksPath, 'utf8'));

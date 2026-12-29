@@ -682,6 +682,11 @@ function formatCommandOutput(subcmd, stdout, stderr, exitCode, wantsJson = false
               ? 'Migration sync: no completed migration'
               : `Migration sync: ${parsed.migration_sync.status}${parsed.migration_sync.error ? ` (${parsed.migration_sync.error})` : ''}`)
         : null,
+      parsed.hook_bridge
+        ? (parsed.hook_bridge.ok
+          ? `Hook bridge: OK (${parsed.hook_bridge.configs_checked || 0} plugin map(s), self-test passed)`
+          : `Hook bridge: FAILED (${(parsed.hook_bridge.failures || []).join('; ') || 'self-test failed'})`)
+        : null,
       activeCfg.length > 0 ? `Plugin config: ${activeCfg.join(', ')}` : 'Plugin defaults in use.',
       ...(parsed.plugin_config?.sources ?? []).map(source => `${source.kind} settings: ${source.keys.join(', ')}`),
       parsed.error ? `Error: ${parsed.error}` : null,

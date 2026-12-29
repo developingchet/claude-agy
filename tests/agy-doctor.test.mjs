@@ -40,6 +40,8 @@ test('15b. doctor returns structured JSON verifying version, Auto support, help 
   assert.ok(res.json?.ambient_env_vars_scrubbed?.includes('GEMINI_API_KEY'));
   assert.ok(res.json?.ambient_env_vars_scrubbed?.includes('GOOGLE_API_KEY'));
   assert.equal(res.json?.migration_sync?.status, 'skipped');
+  assert.equal(res.json?.hook_bridge?.ok, true);
+  assert.equal(res.json?.hook_bridge?.self_test_ok, true);
 });
 
 test('doctor migration_sync runs the read-only check against CLAUDE_AGY_HOME', async () => {
@@ -77,7 +79,7 @@ test('doctor --support exposes only shareable checks, including on failure', asy
       'support_report', 'ok', 'status', 'exit_code', 'plugin_version', 'node_version',
       'platform', 'agy_version', 'is_wsl', 'git_available', 'help_flags_ok',
       'platform_auto_supported', 'account_auto_available', 'config_ok', 'models_ok',
-      'migration_sync_status',
+      'migration_sync_status', 'hook_bridge_ok',
     ].sort());
   }
 });

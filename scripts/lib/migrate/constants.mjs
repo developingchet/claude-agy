@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 const SCRIPTS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const MIGRATE_SCRIPT_PATH = path.join(SCRIPTS_DIR, 'migrate.mjs');
 export const MCP_LAUNCHER_SOURCE_PATH = path.join(SCRIPTS_DIR, 'mcp-hidden.mjs');
+export const HOOK_BRIDGE_SCRIPT_PATH = path.join(SCRIPTS_DIR, 'hook-bridge.mjs');
 
 export const SELF_DELEGATION_DENYLIST = Object.freeze([
   'claude-agy',
