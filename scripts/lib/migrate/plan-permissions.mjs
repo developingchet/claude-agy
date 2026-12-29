@@ -5,6 +5,7 @@
 
 import path from 'node:path';
 
+import { buildDesktopPermissionsGuideMarkdown } from './desktop-guide.mjs';
 import { isRegularFile, pathExists, readJsonSafe, safeRealpath } from './fs-utils.mjs';
 import { convertHooksObject, createHookBridge, stageHookBridgeFiles } from './hooks.mjs';
 import { resolveContainedRealpath } from './path-guard.mjs';
@@ -350,7 +351,44 @@ export function planPermissions(ctx) {
       `Write human-reviewable MIGRATION_NOTES.md (${allowRules.length} allow, ${askRules.length} ask, ${denyRules.length} deny rules; apply_permissions=${applyPermissions})`
     );
 
-    if (stProposed === 'unchanged' && stNotes === 'unchanged') {
+    const settingsFileForGuide = path.resolve(paths.geminiCliSettingsPath);
+    const settingsPresentForGuide = isRegularFile(settingsFileForGuide);
+    /** @type {{ allow: string[], ask: string[], deny: string[] } | null} */
+    let existingPermissionsForGuide = null;
+    let existingSettingsPresent = false;
+    if (settingsPresentForGuide) {
+      const parsedGuideSettings = readJsonSafe(settingsFileForGuide, { allowEmptyObject: true });
+      if (parsedGuideSettings.ok && parsedGuideSettings.data && typeof parsedGuideSettings.data === 'object'
+        && !Array.isArray(parsedGuideSettings.data)) {
+        existingSettingsPresent = true;
+        const perms = parsedGuideSettings.data.permissions;
+        if (perms && typeof perms === 'object' && !Array.isArray(perms)) {
+          existingPermissionsForGuide = {
+            allow: Array.isArray(perms.allow) ? perms.allow.filter((r) => typeof r === 'string') : [],
+            ask: Array.isArray(perms.ask) ? perms.ask.filter((r) => typeof r === 'string') : [],
+            deny: Array.isArray(perms.deny) ? perms.deny.filter((r) => typeof r === 'string') : [],
+          };
+        } else {
+          existingPermissionsForGuide = { allow: [], ask: [], deny: [] };
+        }
+      }
+    }
+    const guidePath = path.join(claudeUserPluginDir, 'DESKTOP_PERMISSIONS_GUIDE.md');
+    const guideContent = buildDesktopPermissionsGuideMarkdown({
+      target: expectedPermissionRules,
+      proposed: proposedPermissions,
+      existing: existingPermissionsForGuide,
+      settingsPath: settingsFileForGuide,
+      existingSettingsPresent,
+    });
+    const stGuide = stageTextFile(
+      guidePath,
+      guideContent,
+      'permissions_guide',
+      'Write DESKTOP_PERMISSIONS_GUIDE.md with desktop copy-paste rules and the AGY settings sync diff'
+    );
+
+    if (stProposed === 'unchanged' && stNotes === 'unchanged' && stGuide === 'unchanged') {
       parity.permissions.unchanged += 1;
     } else {
       parity.permissions.planned += 1;
