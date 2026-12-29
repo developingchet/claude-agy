@@ -105,6 +105,12 @@ function formatHumanEnvelope(envelope, options) {
     return `${lines.join('\n')}\n`;
   }
   if (envelope.summary) lines.push(envelope.summary);
+  if (envelope.assist) {
+    lines.push(`Assist proposals: ${envelope.assist.proposals_dir}`);
+    const validation = envelope.assist.validation;
+    lines.push(`Assist validation: ${validation.ok ? 'ok' : `${validation.errors.length} error(s)`} (${validation.permissions_checked} permission(s), ${validation.hooks_checked} hook(s), ${validation.fixtures_run} fixture run(s))`);
+    for (const error of validation.errors || []) lines.push(`- ${error}`);
+  }
   const changes = Array.isArray(envelope.planned_changes) ? envelope.planned_changes : [];
   if (changes.length > 0) {
     lines.push(`Planned changes (${changes.length}):`);

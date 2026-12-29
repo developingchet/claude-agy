@@ -196,6 +196,10 @@ Options:
   --prune-allow-permissions        With --sync: also remove stale merged allow rules (tightening only)
   --prune-all-permissions          With --sync: also remove stale merged deny and ask rules
                                    (widens access; requires --plan-id confirmation)
+  --assist                         Dry-run only: write deterministic gaps and a drafting prompt to
+                                   <state-dir>/proposals/<plan-id>/ for an assistant to fill, and validate
+                                   any proposals already under proposed/ (permissions through the policy
+                                   translator, hook schema, and one fixture run per bridged hook)
   --take-source <path>             With --sync, replace one edited destination with the conversion of its
                                    changed source (repeatable; the edited file is backed up first)
   --original-flags                 With --sync, for a manifest that does not record its flags: the scope
@@ -243,6 +247,7 @@ Options:
  * @property {string | null} restore
  * @property {Set<string> | null} only
  * @property {boolean} human
+ * @property {boolean} assist
  * @property {boolean} json
  * @property {boolean} help
  */
@@ -285,6 +290,7 @@ export function parseCliArgs(argv) {
     status: false,
     restore: null,
     only: null,
+    assist: false,
     human: false,
     json: false,
     help: false,
@@ -456,6 +462,9 @@ export function parseCliArgs(argv) {
       case '--status':
         opts.status = true;
         break;
+      case '--assist':
+        opts.assist = true;
+        break;
       case '--human':
         opts.human = true;
         break;
@@ -490,6 +499,9 @@ export function parseCliArgs(argv) {
   }
   if (opts.check && opts.apply) {
     throw new Error('--check is read-only and cannot be combined with --apply');
+  }
+  if (opts.assist && (opts.apply || opts.sync || opts.status || opts.uninstall || opts.restore)) {
+    throw new Error('--assist is dry-run only and cannot be combined with --apply, --sync, --status, --uninstall, or --restore');
   }
   if (!opts.sync && (opts.syncPreset || opts.syncOnly || opts.syncExclude || opts.pruneAllowPermissions || opts.pruneAllPermissions)) {
     throw new Error('--sync-preset, --sync-only, --sync-exclude, --prune-allow-permissions and --prune-all-permissions apply only to --sync');
