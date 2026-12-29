@@ -14,6 +14,15 @@ export const CONTAINMENT_NOTE = 'bwrap (Linux/WSL2); docker refused';
  * @property {string} detail    What happens and what the wrapper does about it.
  */
 
+// What migration probes found on AGY 1.6.5 (see docs/compatibility.md).
+export const MIGRATION_FINDINGS = Object.freeze([
+  'Junctioned plugin skill folders are counted by `agy plugin validate` but omitted from `agy plugin list --json` and not loaded at runtime; a plugin directory reached through a junction does load. File links could not be created on this account for probing. Migration therefore copies skills and offers no filesystem junction or symlink link mode; `--link-mode auto` uses the documented JSON registry pointers and copies the rest.',
+  '`~/.gemini/config/agents.json` live pointers load in `agy agent` with absolute paths using forward slashes; `exclude` matches an item basename with or without `.md` and does not match frontmatter names. `skills.json` uses the same documented schema.',
+  '`agy plugin import claude` staged a fixture under `.gemini/config/plugins/<manifest-name>/`, kept `.claude-plugin/plugin.json`, wrote a root `plugin.json`, converted a command to a `<plugin>-cmd-<name>` skill, and copied its agent and `.mcp.json` to `mcp_config.json`. The fixture hooks file was not in the imported tree.',
+  'Headless print mode on 1.6.5 takes the prompt attached to the flag (`--print=<prompt>`); `--print --mode auto --prompt "..."` treats `--mode` as the prompt and exits 2.',
+  'Live hook capture on 1.6.5 saw `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse` and `Stop` payloads with camelCase common fields and `toolCall: { id, name, args }`. Captured tool arguments: `run_command` `CommandLine` (also `WaitMsBeforeAsync`, `toolSummary`), `read_file` `Path`, `write_file` `Path`/`Content`/`Overwrite`, `edit_file` `Path`/`Target`/`Replacement`; `PostToolUse` adds `result` and `error`. The remaining tools and the full decision contract were not probed because the account reached its individual quota during the capture.',
+]);
+
 /** @type {readonly KnownIssue[]} */
 export const KNOWN_ISSUES = Object.freeze([
   {

@@ -21,6 +21,7 @@ export const SCOPE_FLAGS = Object.freeze([
   '--apply-permissions',
   '--use-native-import',
   '--experimental-json-registry',
+  '--link-mode',
   '--project',
   '--register-project',
   '--exclude',

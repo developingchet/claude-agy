@@ -91,6 +91,10 @@ export const HOOK_EVENT_MAP = Object.freeze({
 });
 
 export const VALID_AGENTS_MODES = Object.freeze(['convert', 'link']);
+// Filesystem links were probed on AGY 1.6.5: a junctioned skill folder in a
+// plugin was counted by `plugin validate` but omitted from `plugin list` and
+// not loaded. Only copy and JSON-pointer registry modes are offered.
+export const VALID_LINK_MODES = Object.freeze(['copy', 'auto']);
 export const VALID_APPLY_PERMISSIONS = Object.freeze(['off', 'deny-ask', 'all']);
 export const SCRUB_ENV_KEYS = Object.freeze([
   'GEMINI_API_KEY',
