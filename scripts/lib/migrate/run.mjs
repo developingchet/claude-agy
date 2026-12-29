@@ -3,6 +3,7 @@
  */
 
 import { applyMigrationPlan } from './apply.mjs';
+import { validateAssistProposals, writeAssistWorkspace } from './assist.mjs';
 import { buildMigrationPlan } from './build-plan.mjs';
 import { USAGE_TEXT, parseCliArgs } from './cli-args.mjs';
 import {
@@ -161,6 +162,23 @@ function canApply(plan) {
 
 function runMigrateDryRun(options) {
   const plan = buildMigrationPlan(options);
+  /** @type {Record<string, any> | null} */
+  let assist = null;
+  if (options.assist) {
+    const workspace = writeAssistWorkspace(plan);
+    const validation = validateAssistProposals(workspace.dir);
+    assist = {
+      proposals_dir: workspace.dir,
+      gaps_path: workspace.gaps_path,
+      prompt_path: workspace.prompt_path,
+      gaps: {
+        hooks: workspace.gaps.hooks.length,
+        permissions: workspace.gaps.permissions.length,
+        agents: workspace.gaps.agents.length,
+      },
+      validation,
+    };
+  }
   const envelope = {
     ok: true,
     mode: 'dry-run',
@@ -180,6 +198,7 @@ function runMigrateDryRun(options) {
     manifest_path: plan.paths.manifestPath,
     next_command: canApply(plan) ? buildNextCommand(options, plan.plan_id, false) : null,
   };
+  if (assist) envelope.assist = assist;
   if (options.json) {
     envelope.operations = publicPlanOperations(plan.operations);
     envelope.exclude_list = plan.exclude_list;
