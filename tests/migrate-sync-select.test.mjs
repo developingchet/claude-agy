@@ -45,6 +45,20 @@ function readManifest(fx) {
 }
 
 const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
+
+function canonicalPath(file) {
+  try {
+    return fs.realpathSync.native(file);
+  } catch {
+    return path.resolve(file);
+  }
+}
+
+function samePath(a, b) {
+  const left = canonicalPath(a);
+  const right = canonicalPath(b);
+  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
 const userPlugin = (fx, ...parts) => path.join(fx.geminiConfigDir, 'plugins', 'claude-user', ...parts);
 const skillSource = (fx, name = 'good-skill') => path.join(fx.claudeDir, 'skills', name, 'SKILL.md');
 const plugMktB = (fx) => path.join(fx.claudeDir, 'plugins', 'cache', 'mkt-b', 'helper', '2.0.0');
@@ -138,7 +152,7 @@ test('an excluded group keeps its created files even when their source is gone',
     assert.equal(res.code, 0, res.stdout);
     assert.equal(fs.existsSync(pluginFile), true, 'excluded plugin file must not be removed');
     assert.deepEqual(res.json.sync.removed, []);
-    assert.ok((res.json.sync.skipped_by_selection || []).some((item) => path.resolve(item.target) === path.resolve(pluginFile)));
+    assert.ok((res.json.sync.skipped_by_selection || []).some((item) => samePath(item.target, pluginFile)));
   });
 });
 
@@ -160,7 +174,7 @@ test('sync prunes workspace MCP servers whose source is gone and keeps an edited
     const dry = sync(fx);
     assert.equal(dry.code, 0, dry.stdout);
     assert.deepEqual(dry.json.sync.pruned.workspace_mcp_servers.map((p) => p.servers), [['alpha']]);
-    assert.ok(dry.json.planned_changes.some((c) => c.type === 'update_file' && path.resolve(c.target) === path.resolve(workspaceFile)));
+    assert.ok(dry.json.planned_changes.some((c) => c.type === 'update_file' && samePath(c.target, workspaceFile)));
     const applied = syncApply(fx, dry.json.plan_id);
     assert.equal(applied.code, 0, applied.stdout);
     assert.deepEqual(Object.keys(readJson(workspaceFile).mcpServers), ['beta']);
