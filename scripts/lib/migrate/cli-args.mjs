@@ -48,7 +48,7 @@ export const ONLY_GROUPS = Object.freeze({
     'hooks_handler_type', 'hook_bridge', 'hook_bridge_config',
   ],
   permissions: [
-    'permissions', 'permissions_proposed', 'permissions_notes', 'permissions_merge', 'permissions_widening',
+    'permissions', 'permissions_proposed', 'permissions_notes', 'permissions_guide', 'permissions_merge', 'permissions_widening',
     'permissions_unenforced', 'permissions_project_allow', 'permissions_managed',
   ],
   memory: ['user_memory', 'user_memory_chunked', 'user_memory_collision', 'user_memory_symlink', 'private_auto_memory'],

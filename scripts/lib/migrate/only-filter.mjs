@@ -66,6 +66,7 @@ const PARITY_KEYS_BY_CATEGORY = Object.freeze({
   permissions: ['permissions'],
   permissions_proposed: ['permissions'],
   permissions_notes: ['permissions'],
+  permissions_guide: ['permissions'],
   permissions_merge: ['permissions'],
   permissions_widening: ['permissions'],
   user_memory: ['user_memory'],
