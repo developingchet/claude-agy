@@ -143,6 +143,8 @@ export function planMcpServers(ctx) {
   const migratedMcpServers = {};
   const migratedMcpSources = new Map();
   const mcpCtx = { existingAgyServerNames, warnings, youCheck };
+  /** @type {Map<string, Set<string>>} */
+  const workspaceMcpProduced = new Map();
 
   const ingestMcpMap = (serverMap, sourceLabel) => {
     if (!serverMap || typeof serverMap !== 'object' || Array.isArray(serverMap)) return;
@@ -218,8 +220,11 @@ export function planMcpServers(ctx) {
       };
       workspaceMcpDrafts.set(targetPath, draft);
     }
+    const produced = workspaceMcpProduced.get(targetPath) || new Set();
+    workspaceMcpProduced.set(targetPath, produced);
     for (const name of Object.keys(serverMap).sort()) {
       parity.mcp_servers.discovered += 1;
+      produced.add(name);
       stageWorkspaceServer(draft, { name, config: serverMap[name], repoRoot, sourceLabel, privateSource, targetPath });
     }
   };
@@ -412,5 +417,10 @@ export function planMcpServers(ctx) {
     if (st === 'unchanged') parity.mcp_servers.unchanged += serverCount;
     else parity.mcp_servers.planned += serverCount;
   }
-  return { mcpCtx };
+  return {
+    mcpCtx,
+    workspaceMcpProduced: [...workspaceMcpProduced.entries()]
+      .map(([filePath, set]) => ({ path: filePath, servers: [...set].sort() }))
+      .sort((a, b) => a.path.localeCompare(b.path)),
+  };
 }

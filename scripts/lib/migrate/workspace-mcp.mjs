@@ -92,6 +92,19 @@ export function recordWorkspaceServers(manifest, file, servers) {
 }
 
 /**
+ * Drop the records of servers a sync pruned from a workspace file.
+ * @param {Record<string, any>} manifest
+ * @param {string} file
+ * @param {string[]} names
+ */
+export function removeWorkspaceServers(manifest, file, names) {
+  const norm = normalizePathForCompare(file);
+  const removed = new Set(names);
+  manifest.workspace_mcp_servers = manifest.workspace_mcp_servers.filter((rec) => !(isServerRecord(rec)
+    && normalizePathForCompare(rec.file) === norm && removed.has(rec.name)));
+}
+
+/**
  * Whether git leaves a file of a repository out of `git add`. False for a
  * tracked file and when git cannot tell.
  * @param {string} repoRoot

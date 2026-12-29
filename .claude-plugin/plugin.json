@@ -153,6 +153,12 @@
       "title": "Minimum remaining quota (percent)",
       "description": "Refuse to start an AGY run when the cached quota of the model's group (from /agy-quota or route, at most an hour old) is below this percentage (0 disables, max 100). Without a model, every quota group in the cost table is checked. Unknown quota (no cache, a stale cache, or a model without a quota group) refuses the run; refresh it with /agy-quota. --min-quota and project settings can only raise it.",
       "default": 0
+    },
+    "migration_sync_hint": {
+      "type": "boolean",
+      "title": "Migration sync hint on session start",
+      "description": "When true, each Claude Code session start runs the read-only migration check (migrate.mjs --sync --check) and shows a short toast when migrated Claude Code assets have drifted. Off by default; never writes or changes files.",
+      "default": false
     }
   }
 }

@@ -673,6 +673,15 @@ function formatCommandOutput(subcmd, stdout, stderr, exitCode, wantsJson = false
         ? `Git check: ${parsed.git_check.ok ? `OK${parsed.git_check.version ? ` (${parsed.git_check.version})` : ''}` : `unavailable (${parsed.git_check.error || 'not found'})`}`
         : null,
       parsed.models_check ? `Models check: ${parsed.models_check.ok ? `${parsed.models_check.count} model(s)` : parsed.models_check.error}` : null,
+      parsed.migration_sync
+        ? (parsed.migration_sync.status === 'in_sync'
+          ? 'Migration sync: in sync'
+          : parsed.migration_sync.status === 'drift'
+            ? `Migration sync: drift (${parsed.migration_sync.planned_changes || 0} pending change(s))`
+            : parsed.migration_sync.status === 'not_applicable'
+              ? 'Migration sync: no completed migration'
+              : `Migration sync: ${parsed.migration_sync.status}${parsed.migration_sync.error ? ` (${parsed.migration_sync.error})` : ''}`)
+        : null,
       activeCfg.length > 0 ? `Plugin config: ${activeCfg.join(', ')}` : 'Plugin defaults in use.',
       ...(parsed.plugin_config?.sources ?? []).map(source => `${source.kind} settings: ${source.keys.join(', ')}`),
       parsed.error ? `Error: ${parsed.error}` : null,
@@ -827,6 +836,29 @@ async function probeProcessSupport($) {
     return Boolean(res && res.exitCode === 0);
   } catch {
     return false;
+  }
+}
+
+// Optional session-start hint: run the read-only migration check and toast
+// when migrated assets drifted. Never writes files; off unless configured.
+async function showMigrationSyncHint($, cwd) {
+  try {
+    const scriptPath = joinPath($.plugin.root, 'scripts/migrate.mjs');
+    const res = await $.process.run(['node', scriptPath, '--sync', '--check', '--json'], {
+      cwd,
+      timeoutMs: 15000,
+    });
+    if (!res || res.exitCode !== 2) return;
+    /** @type {any} */
+    let parsed = null;
+    try { parsed = JSON.parse(String(res.stdout || '')); } catch {}
+    const count = parsed && Array.isArray(parsed.planned_changes) ? parsed.planned_changes.length : 0;
+    const detail = count > 0
+      ? `${count} pending migration change${count === 1 ? '' : 's'}`
+      : 'drift detected';
+    $.ui.toast(`AGY migration sync: ${detail}. Run /agy:migrate --sync to review.`, { key: 'agy-migration-sync' });
+  } catch {
+    // The hint must never block or fail a session start.
   }
 }
 
@@ -1643,6 +1675,9 @@ export function register(on, options) {
     const hasProcess = await probeProcessSupport($);
     if (hasProcess) {
       await registerAgyCapabilities($);
+      if (pluginOptions.migration_sync_hint === true) {
+        await showMigrationSyncHint($, e.cwd);
+      }
     }
     return next(e);
   });

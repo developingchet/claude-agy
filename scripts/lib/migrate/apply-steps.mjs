@@ -1,7 +1,8 @@
 /**
- * The write steps of an apply: registry JSON merges, AGY permission merges,
- * generated text files, copied plugin files and AGENTS.md appends. Each step
- * records what it wrote in the manifest before moving on.
+ * The write steps of an apply: registry JSON merges and removals, AGY
+ * permission merges and removals, generated text files, copied plugin files
+ * and AGENTS.md appends and line removals. Each step records what it wrote in
+ * the manifest before moving on.
  *
  * A step context carries:
  *   operations          the plan's operation lists
@@ -31,7 +32,7 @@ import {
 import { assertSafeDestination } from './destination-guard.mjs';
 import { ensureDirTracked } from './manifest.mjs';
 import { resolveContainedDestination } from './path-guard.mjs';
-import { recordWorkspaceServers } from './workspace-mcp.mjs';
+import { recordWorkspaceServers, removeWorkspaceServers } from './workspace-mcp.mjs';
 
 function readJsonObjectForMerge(filePath, what) {
   const parsed = readJsonSafe(filePath, { allowEmptyObject: true });
@@ -49,49 +50,90 @@ function assertContained(op, verb) {
   }
 }
 
-// skills.json / agents.json pointer entries. Pre-existing status is captured
-// before any write so several entries merged into a brand-new file all record
-// created_file: true, which lets uninstall delete the file again.
+// skills.json / agents.json pointer entries and entry removals. Pre-existing
+// status is captured before any write so several entries merged into a
+// brand-new file all record created_file: true, which lets uninstall delete
+// the file again.
 export function applyJsonMerges(ctx) {
   const { operations, manifest, paths, appliedChanges, checkpointManifest, assertUnchanged } = ctx;
-  const preExistingJsonFiles = new Map();
-  for (const merge of operations.json_merges) {
-    const norm = normalizePathForCompare(merge.path);
-    if (!preExistingJsonFiles.has(norm)) {
-      assertSafeDestination(merge.path, paths, 'merge into');
-      preExistingJsonFiles.set(norm, isRegularFile(merge.path));
-      assertUnchanged(merge.path);
+  const groups = new Map();
+  const groupFor = (filePath) => {
+    const key = normalizePathForCompare(filePath);
+    if (!groups.has(key)) groups.set(key, { file: path.resolve(filePath), merges: [], removals: [] });
+    return groups.get(key);
+  };
+  for (const merge of operations.json_merges || []) groupFor(merge.path).merges.push(merge);
+  for (const removal of operations.json_entry_removals || []) groupFor(removal.file).removals.push(removal);
+
+  for (const group of groups.values()) {
+    assertSafeDestination(group.file, paths, 'merge into');
+    const fileExistedBeforeRun = isRegularFile(group.file);
+    assertUnchanged(group.file);
+    ensureDirTracked(path.dirname(group.file), manifest, paths.manifestPath);
+
+    const doc = fileExistedBeforeRun ? readJsonObjectForMerge(group.file, 'JSON') : {};
+    let fileChanged = false;
+    const removalResults = [];
+    for (const removal of group.removals) {
+      let removedCount = 0;
+      if (Array.isArray(doc[removal.path_key])) {
+        const arr = doc[removal.path_key];
+        for (const entry of removal.entries || []) {
+          const idx = arr.findIndex((candidate) => deepEqual(candidate, entry));
+          if (idx !== -1) {
+            arr.splice(idx, 1);
+            removedCount += 1;
+            fileChanged = true;
+          }
+        }
+      }
+      removalResults.push({ removal, removedCount });
+      // The manifest records of the requested entries are no longer needed,
+      // whether the entry was still in the file or already gone.
+      manifest.modified_json_entries = manifest.modified_json_entries.filter((e) => !(e
+        && normalizePathForCompare(e.file) === normalizePathForCompare(group.file)
+        && e.path_key === removal.path_key
+        && (removal.entries || []).some((entry) => deepEqual(e.entry, entry))));
     }
-  }
 
-  for (const merge of operations.json_merges) {
-    const normPath = normalizePathForCompare(merge.path);
-    const fileExistedBeforeRun = preExistingJsonFiles.get(normPath) === true;
-    ensureDirTracked(path.dirname(merge.path), manifest, paths.manifestPath);
-
-    const doc = isRegularFile(merge.path) ? readJsonObjectForMerge(merge.path, 'JSON') : {};
-    if (!Array.isArray(doc[merge.path_key])) {
-      doc[merge.path_key] = [];
+    const mergedResults = [];
+    for (const merge of group.merges) {
+      if (!Array.isArray(doc[merge.path_key])) doc[merge.path_key] = [];
+      doc[merge.path_key].push(merge.entry);
+      fileChanged = true;
+      mergedResults.push(merge);
+      const alreadyTracked = manifest.modified_json_entries.some(
+        (e) =>
+          normalizePathForCompare(e.file) === normalizePathForCompare(group.file) &&
+          e.path_key === merge.path_key &&
+          deepEqual(e.entry, merge.entry)
+      );
+      if (!alreadyTracked) {
+        manifest.modified_json_entries.push({
+          file: group.file,
+          path_key: merge.path_key,
+          entry: merge.entry,
+          created_file: !fileExistedBeforeRun,
+          category: merge.category || null,
+        });
+      }
     }
-    doc[merge.path_key].push(merge.entry);
-    atomicWriteFileSync(merge.path, `${JSON.stringify(doc, null, 2)}\n`);
 
-    const alreadyTracked = manifest.modified_json_entries.some(
-      (e) =>
-        normalizePathForCompare(e.file) === normPath &&
-        e.path_key === merge.path_key &&
-        deepEqual(e.entry, merge.entry)
-    );
-    if (!alreadyTracked) {
-      manifest.modified_json_entries.push({
-        file: merge.path,
-        path_key: merge.path_key,
-        entry: merge.entry,
-        created_file: !fileExistedBeforeRun,
+    if (fileChanged) {
+      atomicWriteFileSync(group.file, `${JSON.stringify(doc, null, 2)}\n`);
+    }
+    for (const merge of mergedResults) {
+      appliedChanges.push({ type: 'json_merge', target: group.file, detail: merge.detail });
+    }
+    for (const { removal, removedCount } of removalResults) {
+      appliedChanges.push({
+        type: 'remove_json_entry',
+        target: group.file,
+        removed_count: removedCount,
+        detail: removal.detail || `Remove ${removedCount} stale registry entry(ies)`,
       });
     }
     checkpointManifest();
-    appliedChanges.push({ type: 'json_merge', target: merge.path, detail: merge.detail });
   }
   checkpointManifest(true);
 }
@@ -117,49 +159,107 @@ function recordPermissionRules(manifest, pm, fileExisted, addedBuckets) {
   }
 }
 
-// AGY settings.json permission merges (--apply-permissions deny-ask | all).
+// AGY settings.json permission merges and stale-rule removals.
 export function applyPermissionMerges(ctx) {
   const { operations, manifest, paths, appliedChanges, checkpointManifest, assertUnchanged } = ctx;
-  for (const pm of operations.permission_merges) {
-    assertSafeDestination(pm.path, paths, 'merge permissions into');
-    assertUnchanged(pm.path);
-    const fileExisted = isRegularFile(pm.path);
-    ensureDirTracked(path.dirname(pm.path), manifest, paths.manifestPath);
+  const groups = new Map();
+  const groupFor = (filePath) => {
+    const key = normalizePathForCompare(filePath);
+    if (!groups.has(key)) groups.set(key, { file: path.resolve(filePath), merges: [], removals: [] });
+    return groups.get(key);
+  };
+  for (const pm of operations.permission_merges || []) groupFor(pm.path).merges.push(pm);
+  for (const pr of operations.permission_rule_removals || []) groupFor(pr.path).removals.push(pr);
 
-    const doc = fileExisted ? readJsonObjectForMerge(pm.path, 'permissions') : {};
+  for (const group of groups.values()) {
+    assertSafeDestination(group.file, paths, 'merge permissions into');
+    assertUnchanged(group.file);
+    const fileExisted = isRegularFile(group.file);
+    ensureDirTracked(path.dirname(group.file), manifest, paths.manifestPath);
+
+    const doc = fileExisted ? readJsonObjectForMerge(group.file, 'permissions') : {};
     if (!doc.permissions || typeof doc.permissions !== 'object' || Array.isArray(doc.permissions)) {
       doc.permissions = {};
     }
+    let fileChanged = false;
+    const removalResults = [];
 
-    const addedBuckets = { allow: [], ask: [], deny: [] };
-    for (const bucket of ['allow', 'ask', 'deny']) {
-      const rulesToAdd = Array.isArray(pm[bucket]) ? pm[bucket] : [];
-      if (rulesToAdd.length === 0) continue;
-      if (!Array.isArray(doc.permissions[bucket])) {
-        doc.permissions[bucket] = [];
+    for (const removal of group.removals) {
+      const removedBuckets = { allow: [], ask: [], deny: [] };
+      for (const bucket of ['allow', 'ask', 'deny']) {
+        const rules = Array.isArray(removal[bucket]) ? [...new Set(removal[bucket])] : [];
+        for (const r of rules) {
+          if (Array.isArray(doc.permissions[bucket])) {
+            const idx = doc.permissions[bucket].indexOf(r);
+            if (idx !== -1) {
+              doc.permissions[bucket].splice(idx, 1);
+              fileChanged = true;
+            }
+          }
+          removedBuckets[bucket].push(r);
+        }
+        if (Array.isArray(doc.permissions[bucket]) && doc.permissions[bucket].length === 0) {
+          delete doc.permissions[bucket];
+        }
       }
-      const existingSet = new Set(doc.permissions[bucket]);
-      for (const r of rulesToAdd) {
-        if (!existingSet.has(r)) {
-          doc.permissions[bucket].push(r);
-          existingSet.add(r);
-          addedBuckets[bucket].push(r);
+      removalResults.push({ removal, removedBuckets });
+      const normTarget = normalizePathForCompare(group.file);
+      for (const rec of manifest.modified_permission_rules) {
+        if (!rec || normalizePathForCompare(rec.file) !== normTarget) continue;
+        for (const bucket of ['allow', 'ask', 'deny']) {
+          const dropped = new Set(removedBuckets[bucket]);
+          if (Array.isArray(rec[bucket])) rec[bucket] = rec[bucket].filter((r) => !dropped.has(r));
         }
       }
     }
 
-    atomicWriteFileSync(pm.path, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
-    recordPermissionRules(manifest, pm, fileExisted, addedBuckets);
+    const mergedResults = [];
+    for (const pm of group.merges) {
+      const addedBuckets = { allow: [], ask: [], deny: [] };
+      for (const bucket of ['allow', 'ask', 'deny']) {
+        const rulesToAdd = Array.isArray(pm[bucket]) ? pm[bucket] : [];
+        if (rulesToAdd.length === 0) continue;
+        if (!Array.isArray(doc.permissions[bucket])) {
+          doc.permissions[bucket] = [];
+        }
+        const existingSet = new Set(doc.permissions[bucket]);
+        for (const r of rulesToAdd) {
+          if (!existingSet.has(r)) {
+            doc.permissions[bucket].push(r);
+            existingSet.add(r);
+            addedBuckets[bucket].push(r);
+            fileChanged = true;
+          }
+        }
+      }
+      recordPermissionRules(manifest, { ...pm, path: group.file }, fileExisted, addedBuckets);
+      mergedResults.push({ pm, addedBuckets });
+    }
+    if (Object.keys(doc.permissions).length === 0) delete doc.permissions;
+
+    if (fileChanged) atomicWriteFileSync(group.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    for (const { pm, addedBuckets } of mergedResults) {
+      appliedChanges.push({
+        type: 'permission_merge',
+        target: group.file,
+        mode: pm.mode,
+        allow_added: addedBuckets.allow.length,
+        ask_added: addedBuckets.ask.length,
+        deny_added: addedBuckets.deny.length,
+        detail: pm.detail,
+      });
+    }
+    for (const { removal, removedBuckets } of removalResults) {
+      appliedChanges.push({
+        type: 'remove_permission_rules',
+        target: group.file,
+        allow_removed: removedBuckets.allow.length,
+        ask_removed: removedBuckets.ask.length,
+        deny_removed: removedBuckets.deny.length,
+        detail: removal.detail || `Remove ${removedBuckets.allow.length + removedBuckets.ask.length + removedBuckets.deny.length} stale permission rule(s)`,
+      });
+    }
     checkpointManifest();
-    appliedChanges.push({
-      type: 'permission_merge',
-      target: pm.path,
-      mode: pm.mode,
-      allow_added: addedBuckets.allow.length,
-      ask_added: addedBuckets.ask.length,
-      deny_added: addedBuckets.deny.length,
-      detail: pm.detail,
-    });
   }
   checkpointManifest(true);
 }
@@ -175,8 +275,11 @@ export function writeTextFiles(ctx) {
     ensureDirTracked(path.dirname(fileOp.path), manifest, paths.manifestPath);
     const writeOpts = path.basename(fileOp.path).toLowerCase() === 'mcp_config.json' ? { mode: 0o600 } : {};
     atomicWriteFileSync(fileOp.path, fileOp.content, writeOpts);
-    recordWrite(fileOp.path, sha256Hex(Buffer.from(fileOp.content, 'utf8')));
+    recordWrite(fileOp.path, sha256Hex(Buffer.from(fileOp.content, 'utf8')), fileOp.category || null);
     if (fileOp.workspace_servers) recordWorkspaceServers(manifest, fileOp.path, fileOp.workspace_servers);
+    if (Array.isArray(fileOp.workspace_server_removals) && fileOp.workspace_server_removals.length > 0) {
+      removeWorkspaceServers(manifest, fileOp.path, fileOp.workspace_server_removals);
+    }
     checkpointManifest();
     appliedChanges.push({
       type: fileOp.action === 'create' ? 'create_file' : 'update_file',
@@ -201,7 +304,7 @@ export function copyPluginFiles(ctx) {
     }
     ensureDirTracked(path.dirname(copyOp.target), manifest, paths.manifestPath);
     atomicWriteFileSync(copyOp.target, buf, { executeBits: copyOp.execute_bits });
-    recordWrite(copyOp.target, hash);
+    recordWrite(copyOp.target, hash, copyOp.category || null);
     checkpointManifest();
     appliedChanges.push({
       type: 'copy_file',
@@ -213,43 +316,115 @@ export function copyPluginFiles(ctx) {
   checkpointManifest(true);
 }
 
-// Project AGENTS.md reference lines (zero symlinks).
+// Project AGENTS.md reference lines: appends and stale-line removals, combined
+// per file so one write leaves the user's other content and EOL style alone.
 export function appendAgentsMd(ctx) {
   const { operations, manifest, paths, appliedChanges, checkpointManifest, assertUnchanged } = ctx;
-  for (const appendOp of operations.agents_md_appends) {
-    assertContained(appendOp, 'update');
-    assertSafeDestination(appendOp.path, paths, 'update');
-    assertUnchanged(appendOp.path);
-    const fileExisted = isRegularFile(appendOp.path);
-    ensureDirTracked(path.dirname(appendOp.path), manifest, paths.manifestPath);
+  const files = new Map();
+  const fileFor = (filePath) => {
+    const key = normalizePathForCompare(filePath);
+    if (!files.has(key)) files.set(key, { path: path.resolve(filePath), appends: [], removals: [] });
+    return files.get(key);
+  };
+  for (const append of operations.agents_md_appends || []) fileFor(append.path).appends.push(append);
+  for (const removal of operations.agents_line_removals || []) fileFor(removal.file).removals.push(removal);
 
-    let nextContent;
-    if (fileExisted) {
-      const existing = fs.readFileSync(appendOp.path, 'utf8');
-      const eol = existing.includes('\r\n') ? '\r\n' : '\n';
-      const separator = existing.length === 0 || existing.endsWith('\n') ? '' : eol;
-      nextContent = `${existing}${separator}${appendOp.lines.join(eol)}${eol}`;
-    } else {
-      nextContent = `${appendOp.lines.join('\n')}\n`;
+  for (const group of files.values()) {
+    const appendOp = group.appends[0] || null;
+    const containment = appendOp || group.removals[0];
+    assertContained({ path: group.path, containment_root: containment?.containment_root }, 'update');
+    assertSafeDestination(group.path, paths, 'update');
+    assertUnchanged(group.path);
+    const fileExisted = isRegularFile(group.path);
+    ensureDirTracked(path.dirname(group.path), manifest, paths.manifestPath);
+
+    const original = fileExisted ? fs.readFileSync(group.path, 'utf8') : '';
+    const hasBom = original.charCodeAt(0) === 0xfeff;
+    const originalBody = hasBom ? original.slice(1) : original;
+    const eol = fileExisted ? (original.includes('\r\n') ? '\r\n' : '\n') : '\n';
+
+    const removalLines = [];
+    let body = originalBody;
+    if (group.removals.length > 0 && fileExisted) {
+      const targets = [];
+      for (const removal of group.removals) {
+        for (const line of removal.lines || []) targets.push(String(line));
+      }
+      const split = body.split(/\r?\n/);
+      const kept = [];
+      let removedCount = 0;
+      for (const line of split) {
+        const idx = targets.findIndex((target) => target.trim() === line.trim());
+        if (idx !== -1) {
+          removalLines.push(targets[idx]);
+          targets.splice(idx, 1);
+          removedCount += 1;
+        } else {
+          kept.push(line);
+        }
+      }
+      if (removedCount > 0) body = kept.join(eol);
     }
 
-    atomicWriteFileSync(appendOp.path, nextContent);
+    let nextContent = body;
+    const appendedLines = [];
+    if (appendOp) {
+      const lines = appendOp.lines || [];
+      if (!fileExisted) {
+        nextContent = `${lines.join('\n')}\n`;
+      } else {
+        const separator = nextContent.length === 0 || nextContent.endsWith('\n') ? '' : eol;
+        nextContent = `${nextContent}${separator}${lines.join(eol)}${eol}`;
+      }
+      if (hasBom || !fileExisted) nextContent = `${hasBom ? '\uFEFF' : ''}${nextContent}`;
+      for (const line of lines) appendedLines.push(line);
+    } else if (hasBom && fileExisted) {
+      nextContent = `\uFEFF${nextContent}`;
+    }
 
-    for (const line of appendOp.lines) {
-      const existsInManifest = manifest.appended_lines.some(
-        (a) => normalizePathForCompare(a.file) === normalizePathForCompare(appendOp.path) && a.line === line
-      );
-      if (!existsInManifest) {
-        manifest.appended_lines.push({ file: appendOp.path, line, created_file: !fileExisted });
+    if (nextContent !== original) atomicWriteFileSync(group.path, nextContent);
+
+    // Manifest: drop the records of lines pruned, add the lines appended.
+    if (removalLines.length > 0) {
+      const normFile = normalizePathForCompare(group.path);
+      let drop = removalLines.map((line) => line.trim());
+      for (let i = manifest.appended_lines.length - 1; i >= 0; i -= 1) {
+        const rec = manifest.appended_lines[i];
+        if (!rec || normalizePathForCompare(rec.file) !== normFile) continue;
+        const idx = drop.indexOf(String(rec.line).trim());
+        if (idx !== -1) {
+          manifest.appended_lines.splice(i, 1);
+          drop.splice(idx, 1);
+          if (drop.length === 0) break;
+        }
       }
     }
-    checkpointManifest();
-    appliedChanges.push({
-      type: fileExisted ? 'append_agents_md' : 'create_agents_md',
-      target: appendOp.path,
-      lines: appendOp.lines,
-      detail: appendOp.detail,
+    const lineCategories = Array.isArray(appendOp?.line_categories) ? appendOp.line_categories : null;
+    appendedLines.forEach((line, index) => {
+      const existsInManifest = manifest.appended_lines.some(
+        (a) => normalizePathForCompare(a.file) === normalizePathForCompare(group.path) && a.line === line
+      );
+      if (!existsInManifest) {
+        manifest.appended_lines.push({
+          file: group.path,
+          line,
+          created_file: !fileExisted,
+          category: lineCategories ? lineCategories[index] : (appendOp?.category || null),
+        });
+      }
     });
+    checkpointManifest();
+    if (removalLines.length > 0) {
+      appliedChanges.push({ type: 'remove_agents_lines', target: group.path, lines: removalLines });
+    }
+    if (appendOp) {
+      appliedChanges.push({
+        type: fileExisted ? 'append_agents_md' : 'create_agents_md',
+        target: group.path,
+        lines: appendedLines,
+        detail: appendOp.detail,
+      });
+    }
   }
   checkpointManifest(true);
 }

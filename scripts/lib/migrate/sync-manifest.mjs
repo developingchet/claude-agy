@@ -18,7 +18,7 @@ import { isDangerousRecordPath } from './path-guard.mjs';
 const SHA256_RE = /^[0-9a-f]{64}$/;
 
 /**
- * @typedef {{ path: string, sha256: string, kind: 'created' | 'modified', trusted: boolean, action?: string }} TrackedFile
+ * @typedef {{ path: string, sha256: string, kind: 'created' | 'modified', trusted: boolean, action?: string, category?: string }} TrackedFile
  * @typedef {{ ok: true, tracked: Map<string, TrackedFile>, created: TrackedFile[], modified: TrackedFile[] }
  *   | { ok: false, error: string }} ManifestIndex
  */
@@ -43,6 +43,7 @@ function indexList(records, kind, index, listName) {
     /** @type {TrackedFile} */
     const entry = { path: path.resolve(rec.path), sha256: rec.sha256, kind, trusted: rec.unverified !== true };
     if (typeof rec.action === 'string') entry.action = rec.action;
+    if (typeof rec.category === 'string') entry.category = rec.category;
     index.set(key, entry);
     list.push(entry);
   }

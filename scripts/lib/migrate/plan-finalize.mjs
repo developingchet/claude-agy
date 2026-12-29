@@ -33,12 +33,24 @@ function refusalWarnings(refused) {
   }));
 }
 
+// Intersect the recorded --only category set with an internal sync selection
+// (already expanded to categories); either may be absent.
+function combineCategorySets(recordedOnly, syncCategories) {
+  if (!recordedOnly) return syncCategories || null;
+  if (!syncCategories) return recordedOnly;
+  return new Set([...recordedOnly].filter((category) => syncCategories.has(category)));
+}
+
 export function finalizeMigrationPlan(ctx) {
   const { agentsMdAppends, applyPermissions, copiedPluginFiles, effectiveAgentsMode, excludeList,
-    filesToWrite, jsonMerges, nativePluginImports, options, parity, parityMatrix, paths,
-    permissionMerges, resolvedRepos, skippedDenied, staysBehind, unchangedItems, unreadableSources,
-    useNativeImport, warnings, youCheck } = ctx;
-  const onlyCategories = onlyCategorySet(options.only);
+    expectedAgentsMdLines, expectedJsonEntries, expectedPermissionRules, filesToWrite, jsonMerges,
+    nativePluginImports, options, parity, parityMatrix, paths, permissionMerges, resolvedRepos,
+    skippedDenied, staysBehind, unchangedItems, unreadableSources, useNativeImport, warnings,
+    workspaceMcpProduced, youCheck } = ctx;
+  const onlyCategories = combineCategorySets(
+    onlyCategorySet(options.only),
+    options.syncCategories instanceof Set ? options.syncCategories : null,
+  );
   const retainedTargets = filterPlanByOnly({
     onlyCategories,
     filesToWrite,
@@ -191,5 +203,14 @@ export function finalizeMigrationPlan(ctx) {
     parity_matrix: parityMatrix,
     exclude_list: excludeList,
     resolved_repos: resolvedRepos,
+    expected_agents_md_lines: expectedAgentsMdLines
+      ? [...expectedAgentsMdLines.entries()].map(([agentsPath, lines]) => ({
+        path: agentsPath,
+        lines: [...lines].sort(),
+      }))
+      : [],
+    expected_json_entries: expectedJsonEntries || [],
+    expected_permission_rules: expectedPermissionRules || null,
+    workspace_mcp_produced: workspaceMcpProduced || [],
   };
 }

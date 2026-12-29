@@ -76,16 +76,22 @@ export function applyMigrationPlan(options = {}) {
       plan,
     };
   }
-  return executeMigrationPlan(plan, options, { recordOptions: pickMigrationOptions(options) });
+  return executeMigrationPlan(plan, options, {
+    recordOptions: pickMigrationOptions(options),
+    registerProjects: options.registerProjects || [],
+  });
 }
 
 function backupTargets(operations, extraBackupTargets) {
   return [
     ...operations.json_merges.map((m) => m.path),
+    ...(operations.json_entry_removals || []).map((j) => j.file),
     ...operations.permission_merges.map((pm) => pm.path),
+    ...(operations.permission_rule_removals || []).map((pr) => pr.path),
     ...operations.files_to_write.map((f) => f.path),
     ...operations.copied_plugin_files.map((f) => f.target),
     ...operations.agents_md_appends.map((a) => a.path),
+    ...(operations.agents_line_removals || []).map((a) => a.file),
     ...extraBackupTargets,
   ];
 }
@@ -115,12 +121,12 @@ function createWriteRecorder(operations, manifest) {
   };
   const created = index(manifest.created_files);
   const modified = index(manifest.modified_files);
-  return (target, hash) => {
+  return (target, hash, category = null) => {
     const key = normalizePathForCompare(target);
     if (created.has(key) || !preExistingWriteTargets.has(key)) {
-      recordCreatedFile(manifest, target, hash, created);
+      recordCreatedFile(manifest, target, hash, created, category);
     } else {
-      recordModifiedFile(manifest, target, hash, 'overwritten', modified);
+      recordModifiedFile(manifest, target, hash, 'overwritten', modified, category);
     }
   };
 }
@@ -133,6 +139,7 @@ function createWriteRecorder(operations, manifest) {
  * @param {Record<string, any>} options  parsed CLI options
  * @param {{
  *   recordOptions?: import('./migration-options.mjs').RecordedMigrationOptions,
+ *   registerProjects?: string[],
  *   extraBackupTargets?: string[],
  *   assertUnchanged?: (target: string) => void,
  *   afterSteps?: (manifest: Record<string, any>, appliedChanges: object[]) => void,
@@ -149,6 +156,7 @@ export function executeMigrationPlan(plan, options, hooks = {}) {
     ...operations.files_to_write.map((f) => f.containment_root),
     ...operations.copied_plugin_files.map((f) => f.containment_root),
     ...operations.agents_md_appends.map((a) => a.containment_root),
+    ...(operations.agents_line_removals || []).map((a) => a.containment_root),
   ]);
   manifest.apply_state = 'in_progress';
   if (backupRecord) {
@@ -203,7 +211,16 @@ export function executeMigrationPlan(plan, options, hooks = {}) {
     if (hooks.afterSteps) hooks.afterSteps(manifest, appliedChanges);
     manifest.last_plan_id = plan.plan_id;
     manifest.apply_state = 'complete';
-    if (hooks.recordOptions) recordMigrationOptions(manifest, hooks.recordOptions);
+    if (hooks.recordOptions) {
+      const recorded = { ...hooks.recordOptions };
+      if (Array.isArray(hooks.registerProjects) && hooks.registerProjects.length > 0) {
+        const previous = manifest.migration_options && Array.isArray(manifest.migration_options.projects)
+          ? manifest.migration_options.projects.filter((p) => typeof p === 'string')
+          : [];
+        recorded.projects = [...new Set([...previous, ...(recorded.projects || [])])];
+      }
+      recordMigrationOptions(manifest, recorded);
+    }
     saveManifest(paths.manifestPath, manifest);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

@@ -637,6 +637,24 @@ test('Mod 2. session.start skips all agent/command registration when $.process i
   });
 });
 
+test('Mod 2b. optional session-start migration sync hint runs the read-only check only when enabled', async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = path.join(dir, 'home');
+    fs.mkdirSync(homeDir, { recursive: true });
+    const env = { USERPROFILE: homeDir, HOME: homeDir };
+    const enabled = createModHarness({ cwd: dir, tempDir: dir, options: { migration_sync_hint: true }, extraEnv: env });
+    await enabled.dispatch('session.start', { cwd: dir, surface: 'terminal', isInteractive: true }, async (e) => ({ cwd: e.cwd }));
+    const migrateCalls = enabled.processRuns.filter((r) => r.argv.some((a) => String(a).endsWith('migrate.mjs')));
+    assert.equal(migrateCalls.length, 1);
+    assert.deepEqual(migrateCalls[0].argv.slice(-3), ['--sync', '--check', '--json']);
+    assert.equal(enabled.toasts.length, 0, 'no manifest means no drift toast');
+
+    const disabled = createModHarness({ cwd: dir, tempDir: dir, options: {}, extraEnv: env });
+    await disabled.dispatch('session.start', { cwd: dir, surface: 'terminal', isInteractive: true }, async (e) => ({ cwd: e.cwd }));
+    assert.equal(disabled.processRuns.some((r) => r.argv.some((a) => String(a).endsWith('migrate.mjs'))), false);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // 3. Dynamic Zero-Haiku subagents + instant zero-token slash commands
 // ---------------------------------------------------------------------------

@@ -15,7 +15,7 @@ import {
 } from './output.mjs';
 import { applyRestorePlan, buildRestorePlan } from './restore.mjs';
 import { buildStatusReport } from './status.mjs';
-import { runSyncApply, runSyncDryRun } from './sync-run.mjs';
+import { runSyncApply, runSyncCheck, runSyncDryRun } from './sync-run.mjs';
 import { applyUninstallPlan } from './uninstall-apply.mjs';
 import { buildUninstallPlan } from './uninstall-plan.mjs';
 
@@ -255,6 +255,7 @@ function dispatch(options) {
     return options.apply ? runUninstallApply(options) : runUninstallDryRun(options);
   }
   if (options.sync) {
+    if (options.check) return runSyncCheck(options);
     return options.apply ? runSyncApply(options) : runSyncDryRun(options);
   }
   // Standard migrate flow (dry-run by default)
