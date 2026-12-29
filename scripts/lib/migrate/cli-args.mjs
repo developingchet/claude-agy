@@ -7,7 +7,7 @@ import { SCOPE_FLAGS } from './migration-options.mjs';
 import { validateCliPath } from './path-guard.mjs';
 
 // Friendly --only groups mapped to the category names plan operations carry.
-const ONLY_GROUPS = Object.freeze({
+export const ONLY_GROUPS = Object.freeze({
   skills: [
     'standalone_skill', 'skill_frontmatter', 'skill_missing_manifest', 'skill_symlink',
     'plugin_skill', 'plugin_skill_frontmatter', 'standalone_skills', 'plugin_skills_link',
@@ -53,6 +53,48 @@ const ONLY_GROUPS = Object.freeze({
   memory: ['user_memory', 'user_memory_chunked', 'user_memory_collision', 'user_memory_symlink', 'private_auto_memory'],
   settings: ['settings', 'claude_settings', 'claude_json', 'agy_settings'],
 });
+
+const ALL_ASSET_GROUPS = Object.freeze(Object.keys(ONLY_GROUPS));
+
+/** Presets a --sync selection can start from. */
+export const SYNC_PRESETS = Object.freeze({
+  all: Object.freeze({ description: 'Every asset group.', groups: ALL_ASSET_GROUPS }),
+  'no-plugins': Object.freeze({
+    description: 'Every asset group except plugins.',
+    groups: Object.freeze(ALL_ASSET_GROUPS.filter((group) => group !== 'plugins')),
+  }),
+  'no-mcp': Object.freeze({
+    description: 'Every asset group except mcp servers.',
+    groups: Object.freeze(ALL_ASSET_GROUPS.filter((group) => group !== 'mcp')),
+  }),
+  'no-mcp-plugins': Object.freeze({
+    description: 'Every asset group except mcp servers and plugins.',
+    groups: Object.freeze(ALL_ASSET_GROUPS.filter((group) => group !== 'mcp' && group !== 'plugins')),
+  }),
+});
+
+/**
+ * @param {unknown} value  comma-separated asset group names for --sync-only / --sync-exclude
+ * @returns {Set<string>}
+ */
+export function parseSyncGroupSet(value) {
+  const names = String(value || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (names.length === 0) throw new Error('Sync asset group selection requires at least one group');
+  const groups = new Set();
+  for (const name of names) {
+    const group = name === 'instructions' ? 'claude_md' : name;
+    if (!Object.prototype.hasOwnProperty.call(ONLY_GROUPS, group)) {
+      throw new Error(
+        `Invalid sync asset group "${name}": expected one of ${Object.keys(ONLY_GROUPS).join(', ')}, instructions`,
+      );
+    }
+    groups.add(group);
+  }
+  return groups;
+}
 
 /**
  * @param {unknown} value  comma-separated --only categories
@@ -132,11 +174,22 @@ Options:
                                    default because it is portable across AGY builds.
   --project <dir>                  Explicit project repo root (repeatable; otherwise reads
                                    recorded repos from ~/.claude.json when --include-repos is set)
+  --register-project <dir>         Add a repository root to the recorded migration projects
+                                   (repeatable; implies --include-repos; not allowed with --sync)
   --uninstall                      Plan (or with --apply, execute) surgical rollback using manifest.json
   --sync                           Plan (or with --apply, execute) an update of an applied migration with
                                    only what changed in Claude Code since then, reusing the flags the
                                    manifest recorded. Destinations edited after migration are never
                                    overwritten; they are reported under you_check.
+  --check                          With --sync: report drift without writing. Exits 0 in sync, 2 when
+                                   drift or a conflict exists, 1 on error
+  --sync-preset <name>             Asset groups a --sync manages: all, no-plugins, no-mcp,
+                                   no-mcp-plugins (remembered in the manifest after apply)
+  --sync-only <groups>             Granular --sync selection: comma-separated asset groups to manage
+  --sync-exclude <groups>          Granular --sync selection: comma-separated asset groups to leave untouched
+  --prune-allow-permissions        With --sync: also remove stale merged allow rules (tightening only)
+  --prune-all-permissions          With --sync: also remove stale merged deny and ask rules
+                                   (widens access; requires --plan-id confirmation)
   --take-source <path>             With --sync, replace one edited destination with the conversion of its
                                    changed source (repeatable; the edited file is backed up first)
   --original-flags                 With --sync, for a manifest that does not record its flags: the scope
@@ -170,6 +223,13 @@ Options:
  * @property {string[]} excludes
  * @property {string[]} scopeFlags
  * @property {boolean} sync
+ * @property {boolean} check
+ * @property {string | null} syncPreset
+ * @property {Set<string> | null} syncOnly
+ * @property {Set<string> | null} syncExclude
+ * @property {boolean} pruneAllowPermissions
+ * @property {boolean} pruneAllPermissions
+ * @property {string[]} registerProjects
  * @property {boolean} originalFlags
  * @property {string[]} takeSource
  * @property {boolean} status
@@ -198,6 +258,7 @@ export function parseCliArgs(argv) {
     useNativeImport: false,
     experimentalJsonRegistry: false,
     projects: [],
+    registerProjects: [],
     uninstall: false,
     home: null,
     geminiConfig: null,
@@ -205,6 +266,12 @@ export function parseCliArgs(argv) {
     excludes: [],
     scopeFlags: [],
     sync: false,
+    check: false,
+    syncPreset: null,
+    syncOnly: null,
+    syncExclude: null,
+    pruneAllowPermissions: false,
+    pruneAllPermissions: false,
     originalFlags: false,
     takeSource: [],
     status: false,
@@ -222,6 +289,10 @@ export function parseCliArgs(argv) {
     '--agents-mode',
     '--apply-permissions',
     '--project',
+    '--register-project',
+    '--sync-preset',
+    '--sync-only',
+    '--sync-exclude',
     '--home',
     '--gemini-config',
     '--gemini-settings',
@@ -300,11 +371,40 @@ export function parseCliArgs(argv) {
       case '--project':
         opts.projects.push(validateCliPath(takeValue(), '--project'));
         break;
+      case '--register-project': {
+        const value = validateCliPath(takeValue(), '--register-project');
+        opts.registerProjects.push(value);
+        if (!opts.projects.includes(value)) opts.projects.push(value);
+        break;
+      }
       case '--uninstall':
         opts.uninstall = true;
         break;
       case '--sync':
         opts.sync = true;
+        break;
+      case '--check':
+        opts.check = true;
+        break;
+      case '--sync-preset': {
+        const val = takeValue().trim().toLowerCase();
+        if (!Object.prototype.hasOwnProperty.call(SYNC_PRESETS, val)) {
+          throw new Error(`Invalid --sync-preset value "${val}": expected one of ${Object.keys(SYNC_PRESETS).join(', ')}`);
+        }
+        opts.syncPreset = val;
+        break;
+      }
+      case '--sync-only':
+        opts.syncOnly = parseSyncGroupSet(takeValue());
+        break;
+      case '--sync-exclude':
+        opts.syncExclude = parseSyncGroupSet(takeValue());
+        break;
+      case '--prune-allow-permissions':
+        opts.pruneAllowPermissions = true;
+        break;
+      case '--prune-all-permissions':
+        opts.pruneAllPermissions = true;
         break;
       case '--original-flags':
         opts.originalFlags = true;
@@ -361,6 +461,18 @@ export function parseCliArgs(argv) {
   }
   if (!opts.sync && (opts.originalFlags || opts.takeSource.length > 0)) {
     throw new Error('--original-flags and --take-source apply only to --sync');
+  }
+  if (opts.check && !opts.sync) {
+    throw new Error('--check applies only to --sync');
+  }
+  if (opts.check && opts.apply) {
+    throw new Error('--check is read-only and cannot be combined with --apply');
+  }
+  if (!opts.sync && (opts.syncPreset || opts.syncOnly || opts.syncExclude || opts.pruneAllowPermissions || opts.pruneAllPermissions)) {
+    throw new Error('--sync-preset, --sync-only, --sync-exclude, --prune-allow-permissions and --prune-all-permissions apply only to --sync');
+  }
+  if (opts.syncPreset && opts.syncOnly) {
+    throw new Error('Use either --sync-preset or --sync-only, not both');
   }
   if (opts.status && (opts.apply || opts.uninstall || opts.restore)) {
     throw new Error('--status is read-only and cannot be combined with --apply, --uninstall, or --restore');

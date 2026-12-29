@@ -39,6 +39,31 @@ test('15b. doctor returns structured JSON verifying version, Auto support, help 
   assert.equal(res.json?.models_check?.count, 3);
   assert.ok(res.json?.ambient_env_vars_scrubbed?.includes('GEMINI_API_KEY'));
   assert.ok(res.json?.ambient_env_vars_scrubbed?.includes('GOOGLE_API_KEY'));
+  assert.equal(res.json?.migration_sync?.status, 'skipped');
+});
+
+test('doctor migration_sync runs the read-only check against CLAUDE_AGY_HOME', async () => {
+  await withTempDir(async (dir) => {
+    const emptyHome = path.join(dir, 'empty-home');
+    fs.mkdirSync(emptyHome, { recursive: true });
+    const none = await runWrapperAsync(['doctor'], { env: { CLAUDE_AGY_HOME: emptyHome } });
+    assert.equal(none.code, EXIT.SUCCESS, none.stderr);
+    assert.equal(none.json?.migration_sync?.status, 'not_applicable');
+
+    const { buildSyntheticFixture } = await import('./helpers/migrate-fixtures.mjs');
+    const { runMigrateCli } = await import('./helpers/migrate-fixtures.mjs');
+    const fx = buildSyntheticFixture(path.join(dir, 'fx'));
+    const args = ['--home', fx.homeDir];
+    const dry = runMigrateCli(args);
+    assert.equal(dry.code, 0, dry.stdout);
+    const applied = runMigrateCli([...args, '--apply', '--plan-id', dry.json.plan_id]);
+    assert.equal(applied.code, 0, applied.stdout);
+
+    const inSync = await runWrapperAsync(['doctor'], { env: { CLAUDE_AGY_HOME: fx.homeDir } });
+    assert.equal(inSync.code, EXIT.SUCCESS, inSync.stderr);
+    assert.equal(inSync.json?.migration_sync?.status, 'in_sync');
+    assert.equal(inSync.json?.migration_sync?.in_sync, true);
+  });
 });
 
 test('doctor --support exposes only shareable checks, including on failure', async () => {
@@ -52,6 +77,7 @@ test('doctor --support exposes only shareable checks, including on failure', asy
       'support_report', 'ok', 'status', 'exit_code', 'plugin_version', 'node_version',
       'platform', 'agy_version', 'is_wsl', 'git_available', 'help_flags_ok',
       'platform_auto_supported', 'account_auto_available', 'config_ok', 'models_ok',
+      'migration_sync_status',
     ].sort());
   }
 });

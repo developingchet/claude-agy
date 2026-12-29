@@ -61,6 +61,7 @@ function emptyManifest() {
     backups: [],
     migration_options: null,
     migration_options_mixed: false,
+    sync_selection: null,
   };
 }
 
@@ -115,6 +116,11 @@ export function loadManifest(paths) {
       ? parsed.data.migration_options
       : null,
     migration_options_mixed: parsed.data.migration_options_mixed === true,
+    // The asset groups the last --sync managed, or null for every group in
+    // the migration's recorded scope.
+    sync_selection: Array.isArray(parsed.data.sync_selection)
+      ? parsed.data.sync_selection.filter((group) => typeof group === 'string')
+      : null,
   };
   manifestContext.set(manifest, { paths, key, integrity });
   return manifest;
@@ -289,15 +295,17 @@ export function createBackupSnapshot(backupsRoot, targetPaths, roots = []) {
 }
 
 /** @param {Map<string, any> | null} [index] */
-export function recordCreatedFile(manifest, filePath, hash, index = null) {
+export function recordCreatedFile(manifest, filePath, hash, index = null, category = null) {
   const resolved = path.resolve(filePath);
   const norm = normalizePathForCompare(resolved);
   const existing = index ? index.get(norm) : manifest.created_files.find((f) => normalizePathForCompare(f.path) === norm);
   if (existing) {
     existing.sha256 = hash;
     delete existing.unverified;
+    if (category) existing.category = category;
   } else {
     const record = { path: resolved, sha256: hash };
+    if (category) record.category = category;
     manifest.created_files.push(record);
     index?.set(norm, record);
   }
@@ -320,7 +328,7 @@ export function reverifyRecord(manifest, filePath, hash) {
 }
 
 /** @param {Map<string, any> | null} [index] */
-export function recordModifiedFile(manifest, filePath, hash, action = 'overwritten', index = null) {
+export function recordModifiedFile(manifest, filePath, hash, action = 'overwritten', index = null, category = null) {
   if (!Array.isArray(manifest.modified_files)) {
     manifest.modified_files = [];
   }
@@ -331,8 +339,10 @@ export function recordModifiedFile(manifest, filePath, hash, action = 'overwritt
     existing.sha256 = hash;
     existing.action = action;
     delete existing.unverified;
+    if (category) existing.category = category;
   } else {
     const record = { path: resolved, sha256: hash, action };
+    if (category) record.category = category;
     manifest.modified_files.push(record);
     index?.set(norm, record);
   }

@@ -10,7 +10,7 @@
  */
 
 import { buildMigrationPlan } from './build-plan.mjs';
-import { parseOnlyGroups } from './cli-args.mjs';
+import { onlyCategorySet, parseOnlyGroups } from './cli-args.mjs';
 import { computePlanId, isRegularFile, normalizePathForCompare } from './fs-utils.mjs';
 import { countUnverifiedRecords, loadManifest, manifestIntegrity, manifestTrustProblem } from './manifest.mjs';
 import { unsafeDestinationReason } from './destination-guard.mjs';
@@ -24,6 +24,8 @@ import {
   stateFingerprint,
 } from './sync-classify.mjs';
 import { indexManifestFiles } from './sync-manifest.mjs';
+import { planSyncPruning } from './sync-prune.mjs';
+import { ASSET_GROUPS, buildSyncSelectionReport, resolveSyncSelection } from './sync-selection.mjs';
 
 /** @param {string} error */
 function refuse(error) {
@@ -93,49 +95,79 @@ function producedTargets(base) {
   ].map((target) => normalizePathForCompare(target)));
 }
 
-// Registry, settings and AGENTS.md targets come from the fresh plan; each must
-// still be a fixed migration destination before sync writes to it.
-function unsafeEntryTarget(entries, paths) {
-  for (const target of [
+// Registry, settings and AGENTS.md targets come from the fresh plan and the
+// pruning lists; each must still be a fixed migration destination before sync
+// writes to it.
+/**
+ * @param {Record<string, any>} entries
+ * @param {any} [pruneOperations]
+ */
+function entryTargets(entries, pruneOperations = null) {
+  return [
     ...entries.jsonMerges.map((m) => m.path),
     ...entries.permissionMerges.map((pm) => pm.path),
     ...entries.agentsMdAppends.map((a) => a.path),
-  ]) {
+    ...((pruneOperations && pruneOperations.json_entry_removals) || []).map((j) => j.file),
+    ...((pruneOperations && pruneOperations.permission_rule_removals) || []).map((p) => p.path),
+    ...((pruneOperations && pruneOperations.agents_line_removals) || []).map((a) => a.file),
+  ];
+}
+
+/**
+ * @param {Record<string, any>} entries
+ * @param {any} paths
+ * @param {any} [pruneOperations]
+ */
+function unsafeEntryTarget(entries, paths, pruneOperations = null) {
+  for (const target of entryTargets(entries, pruneOperations)) {
     const reason = unsafeDestinationReason(target, paths);
     if (reason) return `${target}: ${reason}`;
   }
   return null;
 }
 
-function bindEntryTargets(expected, entries) {
-  for (const target of [
-    ...entries.jsonMerges.map((m) => m.path),
-    ...entries.permissionMerges.map((pm) => pm.path),
-    ...entries.agentsMdAppends.map((a) => a.path),
-  ]) {
+/**
+ * @param {Map<string, any>} expected
+ * @param {Record<string, any>} entries
+ * @param {any} [pruneOperations]
+ */
+function bindEntryTargets(expected, entries, pruneOperations = null) {
+  for (const target of entryTargets(entries, pruneOperations)) {
     expected.set(normalizePathForCompare(target), { path: target, sha256: stateFingerprint(destinationState(target)) });
   }
 }
 
-function syncHashPayload(recorded, operations, expected, trust) {
+function syncHashPayload(recorded, operations, expected, trust, selectedGroups) {
   return {
     mode: 'sync',
     manifest_integrity: trust.status,
     unverified_records: trust.unverifiedRecords,
     migration_options: recorded,
+    sync_selection: selectedGroups,
     files_to_write: operations.files_to_write.map((f) => ({
       path: f.path, action: f.action, content: f.content, containment_root: f.containment_root || null,
       workspace_servers: f.workspace_servers || null,
+      workspace_server_removals: f.workspace_server_removals || null,
     })),
     copied_plugin_files: operations.copied_plugin_files.map((f) => ({
       source: f.source, target: f.target, sha256: f.sha256, execute_bits: f.execute_bits,
     })),
     json_merges: operations.json_merges.map((m) => ({ path: m.path, path_key: m.path_key, entry: m.entry })),
+    json_entry_removals: (operations.json_entry_removals || []).map((j) => ({
+      file: j.file, path_key: j.path_key, entries: j.entries,
+    })),
     permission_merges: operations.permission_merges.map((pm) => ({
       path: pm.path, mode: pm.mode, allow: pm.allow, ask: pm.ask, deny: pm.deny,
     })),
+    permission_rule_removals: (operations.permission_rule_removals || []).map((pr) => ({
+      path: pr.path, allow: pr.allow, ask: pr.ask, deny: pr.deny,
+    })),
     agents_md_appends: operations.agents_md_appends.map((a) => ({
       path: a.path, lines: a.lines, containment_root: a.containment_root || null,
+      line_categories: a.line_categories || null,
+    })),
+    agents_line_removals: (operations.agents_line_removals || []).map((a) => ({
+      file: a.file, lines: a.lines,
     })),
     removals: operations.removals.map((r) => ({ path: r.path, sha256: r.sha256 })),
     forgotten: operations.forgotten.map((f) => f.path),
@@ -157,6 +189,29 @@ function digestNote(op) {
 function plannedChanges(operations) {
   return [
     ...operations.json_merges.map((m) => ({ type: 'json_merge', target: m.path, sync_status: 'added', detail: m.detail })),
+    ...(operations.json_entry_removals || []).map((j) => ({
+      type: 'remove_json_entry',
+      target: j.file,
+      sync_status: 'removed',
+      entries: j.entries.map((entry) => entry.path),
+      detail: j.detail,
+    })),
+    ...(operations.permission_rule_removals || []).map((pr) => ({
+      type: 'remove_permission_rules',
+      target: pr.path,
+      sync_status: 'removed',
+      allow_count: pr.allow.length,
+      ask_count: pr.ask.length,
+      deny_count: pr.deny.length,
+      detail: pr.detail,
+    })),
+    ...(operations.agents_line_removals || []).map((a) => ({
+      type: 'remove_agents_lines',
+      target: a.file,
+      sync_status: 'removed',
+      lines: a.lines,
+      detail: a.detail,
+    })),
     ...operations.permission_merges.map((pm) => ({
       type: 'permission_merge',
       target: pm.path,
@@ -217,6 +272,43 @@ function integrityNotes(manifest, paths) {
   }];
 }
 
+const ASSET_BY_GROUP = Object.freeze({
+  skills: 'skills',
+  commands: 'commands',
+  rules: 'rules',
+  claude_md: 'claude_md',
+  agents: 'agents',
+  mcp: 'mcp_servers',
+  plugins: 'plugins',
+  hooks: 'hooks',
+  permissions: 'permissions',
+  memory: 'user_memory',
+  settings: null,
+});
+
+// Per-group counts for the sync selection summary: discovered from the full
+// plan, planned from the selected plan plus the pruning operations.
+function selectionRows(fullPlan, selectedPlan, prune) {
+  const fullRows = new Map((fullPlan.parity_matrix || []).map((row) => [row.asset, row]));
+  const selRows = new Map((selectedPlan.parity_matrix || []).map((row) => [row.asset, row]));
+  const extra = new Map();
+  const add = (group, amount) => {
+    if (amount) extra.set(group, (extra.get(group) || 0) + amount);
+  };
+  add('mcp', (prune.workspace_mcp_servers || []).length);
+  add('skills', (prune.registry_entries || []).length);
+  add('claude_md', (prune.agents_lines || []).reduce((sum, item) => sum + item.lines.length, 0));
+  const permissionRemoved = prune.permission_rules || { allow: [], ask: [], deny: [] };
+  add('permissions', permissionRemoved.allow.length + permissionRemoved.ask.length + permissionRemoved.deny.length);
+  return ASSET_GROUPS.map((group) => {
+    const asset = ASSET_BY_GROUP[group];
+    const discovered = asset ? (fullRows.get(asset)?.discovered ?? 0)
+      : ((fullPlan.stays_behind || []).some((item) => item.category === 'claude_settings') ? 1 : 0);
+    const planned = (asset ? (selRows.get(asset)?.planned ?? 0) : 0) + (extra.get(group) || 0);
+    return { group, discovered, planned };
+  });
+}
+
 /**
  * @param {Record<string, any>} options  parsed CLI options with sync: true
  */
@@ -236,12 +328,49 @@ export function buildSyncPlan(options = {}) {
   const trustNotes = integrityNotes(manifest, paths);
   const resolved = resolveSyncOptions(options, manifest, paths);
   if (!resolved.ok) return resolved;
+  /** @type {any} */
   const syncOptions = resolved.options;
   if (syncOptions.useNativeImport) {
     return refuse('--sync does not cover migrations applied with --use-native-import, whose plugin files AGY writes itself; run a normal migration instead.');
   }
 
-  const base = buildMigrationPlan(syncOptions);
+  const selection = resolveSyncSelection({
+    preset: options.syncPreset || null,
+    only: options.syncOnly || null,
+    exclude: options.syncExclude || null,
+    recorded: manifest.sync_selection || null,
+  });
+  if (selection.selectedGroups.length === 0) {
+    return refuse('The --sync selection keeps no asset groups; name at least one group or use --sync-preset all.');
+  }
+  const selectedCategories = onlyCategorySet(new Set(selection.selectedGroups)) || new Set();
+  if (!selection.selectedGroups.includes('plugins')) {
+    // Plugin-bundled assets belong to the plugin bundle: leaving plugins out
+    // excludes them even when their skill, command or agent kind is selected.
+    for (const category of [...selectedCategories]) {
+      if (category.startsWith('plugin_') || category === 'claude_plugin' || category === 'native_plugin_import') {
+        selectedCategories.delete(category);
+      }
+    }
+  }
+  const allSelected = selection.selectedGroups.length === ASSET_GROUPS.length;
+
+  const fullBase = buildMigrationPlan(syncOptions);
+  const base = allSelected ? fullBase : buildMigrationPlan({ ...syncOptions, syncCategories: selectedCategories });
+
+  const pruneYouCheck = [];
+  const pruneWarnings = [];
+  const prune = planSyncPruning({
+    manifest,
+    paths,
+    selectedPlan: base,
+    options: syncOptions,
+    selectedCategories,
+    allSelected,
+    youCheck: pruneYouCheck,
+    warnings: pruneWarnings,
+  });
+
   const takeSource = new Set((options.takeSource || []).map((p) => normalizePathForCompare(p)));
   const files = classifyFileWrites(base.operations, index.tracked, takeSource, base.paths);
   const unusedTake = (options.takeSource || []).filter((p) => !files.takenSources.has(normalizePathForCompare(p)));
@@ -249,11 +378,29 @@ export function buildSyncPlan(options = {}) {
     return refuse(`--take-source names no destination that --sync reports as an edited or foreign file: ${unusedTake.join(', ')}`);
   }
   const entries = filterEntryOperations(base.operations, manifest);
-  const unsafeEntry = unsafeEntryTarget(entries, base.paths);
+  const pruneOps = {
+    json_entry_removals: prune.json_entry_removals,
+    permission_rule_removals: prune.permission_rule_removals,
+    agents_line_removals: prune.agents_line_removals,
+  };
+  const unsafeEntry = unsafeEntryTarget(entries, base.paths, pruneOps);
   if (unsafeEntry) return refuse(`--sync would write outside the migration destinations: ${unsafeEntry}`);
+
+  const skippedBySelection = [];
+  const allowedRecord = (rec) => {
+    if (allSelected) return true;
+    if (typeof rec.category === 'string') return selectedCategories.has(rec.category);
+    return false;
+  };
+  const createdForRemoval = index.created.filter((rec) => {
+    if (allowedRecord(rec)) return true;
+    skippedBySelection.push({ target: rec.path, reason: 'asset group is excluded from this --sync selection' });
+    return false;
+  });
+  const modifiedForRemoval = index.modified.filter((rec) => allowedRecord(rec));
   const removed = classifyRemovals({
-    created: index.created,
-    modified: index.modified,
+    created: createdForRemoval,
+    modified: modifiedForRemoval,
     produced: producedTargets(base),
     paths: base.paths,
     planRepos: base.resolved_repos || [],
@@ -262,7 +409,7 @@ export function buildSyncPlan(options = {}) {
   });
 
   const expected = files.expected;
-  bindEntryTargets(expected, entries);
+  bindEntryTargets(expected, entries, pruneOps);
   for (const removal of removed.removals) {
     expected.set(normalizePathForCompare(removal.path), { path: removal.path, sha256: removal.sha256 });
   }
@@ -271,15 +418,18 @@ export function buildSyncPlan(options = {}) {
     files_to_write: files.filesToWrite,
     copied_plugin_files: files.copiedFiles,
     json_merges: entries.jsonMerges,
+    json_entry_removals: prune.json_entry_removals,
     permission_merges: entries.permissionMerges,
+    permission_rule_removals: prune.permission_rule_removals,
     native_plugin_imports: [],
     agents_md_appends: entries.agentsMdAppends,
+    agents_line_removals: prune.agents_line_removals,
     removals: removed.removals,
     forgotten: removed.forgotten,
     reverified: files.reverified,
   };
   const recorded = pickMigrationOptions(syncOptions);
-  const planId = computePlanId(syncHashPayload(recorded, operations, expected, trust));
+  const planId = computePlanId(syncHashPayload(recorded, operations, expected, trust, selection.selectedGroups));
   const report = {
     ...files.report,
     added: [
@@ -292,7 +442,16 @@ export function buildSyncPlan(options = {}) {
     source_removed_kept: removed.report.source_removed_kept,
     forgotten: removed.report.forgotten,
     user_removed_entries: entries.userRemoved,
+    skipped_by_selection: skippedBySelection,
+    pruned: {
+      workspace_mcp_servers: prune.workspace_mcp_servers,
+      registry_entries: prune.registry_entries,
+      permission_rules: prune.permission_rules,
+      agents_lines: prune.agents_lines,
+    },
+    permission_stale: prune.permission_stale,
   };
+  const selectionReport = buildSyncSelectionReport(selection, selectionRows(fullBase, base, prune));
 
   return {
     ok: /** @type {const} */ (true),
@@ -301,6 +460,8 @@ export function buildSyncPlan(options = {}) {
     manifest_integrity: trust.status,
     unverified_records: trust.unverifiedRecords,
     options: syncOptions,
+    selection,
+    sync_selection: selectionReport,
     flags_source: resolved.source,
     migration_flags: recorded,
     record_options: resolved.record,
@@ -309,8 +470,8 @@ export function buildSyncPlan(options = {}) {
     expected_hashes: expected,
     planned_changes: plannedChanges(operations),
     sync: report,
-    compatibility_warnings: [...trustNotes, ...resolved.notes, ...base.compatibility_warnings],
-    you_check: [...trustNotes, ...resolved.notes, ...files.youCheck, ...removed.youCheck, ...base.you_check],
+    compatibility_warnings: [...trustNotes, ...resolved.notes, ...pruneWarnings, ...base.compatibility_warnings],
+    you_check: [...trustNotes, ...resolved.notes, ...pruneYouCheck, ...files.youCheck, ...removed.youCheck, ...base.you_check],
     stays_behind: base.stays_behind,
     skipped_denied: base.skipped_denied,
   };

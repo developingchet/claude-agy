@@ -14,7 +14,7 @@ import {
   rmdirWithRetrySync,
   unlinkWithRetrySync,
 } from './fs-utils.mjs';
-import { reverifyRecord, saveManifest } from './manifest.mjs';
+import { loadManifest, reverifyRecord, saveManifest } from './manifest.mjs';
 import { isInsideRoot } from './path-guard.mjs';
 import { destinationState, stateFingerprint } from './sync-classify.mjs';
 import { buildSyncPlan } from './sync-plan.mjs';
@@ -91,6 +91,7 @@ function createRemovalStep(plan, assertUnchanged) {
       reverifyRecord(manifest, record.path, record.sha256);
       appliedChanges.push({ type: 'reverify_record', target: record.path });
     }
+    if (plan.selection) manifest.sync_selection = plan.selection.stored;
     saveManifest(manifestPath, manifest);
   };
 }
@@ -107,7 +108,14 @@ export function applySyncPlan(options = {}) {
   });
   if (refusal) return refusal;
   if (plan.planned_changes.length === 0) {
-    return { ok: true, exitCode: 0, plan, backup_dir: null, applied_changes: [] };
+    let selectionRecorded = false;
+    if (plan.selection && plan.selection.changed) {
+      const manifest = loadManifest(plan.paths);
+      manifest.sync_selection = plan.selection.stored;
+      saveManifest(plan.paths.manifestPath, manifest);
+      selectionRecorded = true;
+    }
+    return { ok: true, exitCode: 0, plan, backup_dir: null, applied_changes: [], selection_recorded: selectionRecorded };
   }
 
   // The plan was rebuilt from live state a moment ago; check once more right
@@ -123,9 +131,14 @@ export function applySyncPlan(options = {}) {
   }
 
   const assertUnchanged = createUnchangedAssertion(plan.expected_hashes);
+  const pruneTargets = [
+    ...(plan.operations.json_entry_removals || []).map((j) => j.file),
+    ...(plan.operations.permission_rule_removals || []).map((p) => p.path),
+    ...(plan.operations.agents_line_removals || []).map((a) => a.file),
+  ];
   return executeMigrationPlan(plan, plan.options, {
     recordOptions: plan.record_options,
-    extraBackupTargets: plan.operations.removals.map((r) => r.path),
+    extraBackupTargets: [...plan.operations.removals.map((r) => r.path), ...pruneTargets],
     assertUnchanged,
     afterSteps: createRemovalStep(plan, assertUnchanged),
   });

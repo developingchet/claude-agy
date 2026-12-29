@@ -168,8 +168,8 @@ function isSameFile(a, b) {
  */
 export function planProjectAssets(ctx) {
   const { agentsMdAppends, claudeJson, copiedPluginFiles, deferredRepoStayAgents, denySetLower,
-    knownSkillNames, options, parity, paths, skillReferences, skippedDenied, stageTextFile,
-    unchangedItems, warnings, youCheck } = ctx;
+    expectedAgentsMdLines, knownSkillNames, options, parity, paths, skillReferences, skippedDenied,
+    stageTextFile, unchangedItems, warnings, youCheck } = ctx;
   const resolvedRepos = [];
   if (options.includeRepos) {
     const rawRepoCandidates = [];
@@ -473,6 +473,12 @@ export function planProjectAssets(ctx) {
             message: `Skipped AGENTS.md updates because AGENTS.md is a link, which migration does not write through. Add ${linesToEnsure.map((item) => item.refLine).join(', ')} by hand where AGY should read it.`,
           });
         } else {
+        if (expectedAgentsMdLines) {
+          const normAgentsMd = normalizePathForCompare(agentsMdPath);
+          const set = expectedAgentsMdLines.get(normAgentsMd) || new Set();
+          for (const item of linesToEnsure) set.add(item.refLine.trim());
+          expectedAgentsMdLines.set(normAgentsMd, set);
+        }
         const agentsExists = isRegularFile(agentsMdPath);
         const existingLines = new Set();
         if (agentsExists) {

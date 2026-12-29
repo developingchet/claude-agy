@@ -30,6 +30,15 @@ export function buildSyncCommand(options, flagsSource, planId) {
     // Only an explicit --apply-permissions makes a sync merge permissions.
     parts.push('--apply-permissions', options.applyPermissions);
   }
+  if (options.syncPreset) parts.push('--sync-preset', options.syncPreset);
+  if (options.syncOnly && options.syncOnly.size > 0) {
+    parts.push('--sync-only', shellQuote([...options.syncOnly].sort().join(',')));
+  }
+  if (options.syncExclude && options.syncExclude.size > 0) {
+    parts.push('--sync-exclude', shellQuote([...options.syncExclude].sort().join(',')));
+  }
+  if (options.pruneAllowPermissions) parts.push('--prune-allow-permissions');
+  if (options.pruneAllPermissions) parts.push('--prune-all-permissions');
   for (const target of options.takeSource || []) parts.push('--take-source', shellQuote(target));
   if (options.home) parts.push('--home', shellQuote(options.home));
   if (options.geminiConfig) parts.push('--gemini-config', shellQuote(options.geminiConfig));
@@ -96,6 +105,7 @@ export function runSyncDryRun(options) {
     summary: formatSyncSummary('sync-dry-run', plan, null, plan.options),
     planned_changes: plan.planned_changes,
     sync: plan.sync,
+    sync_selection: plan.sync_selection,
     compatibility_warnings: plan.compatibility_warnings,
     you_check: plan.you_check,
     stays_behind: plan.stays_behind,
@@ -105,6 +115,47 @@ export function runSyncDryRun(options) {
   };
   if (options.json) envelope.operations = publicPlanOperations(plan.operations);
   return { exitCode: 0, stdout: renderMigrationOutput(envelope, options) };
+}
+
+/**
+ * `--sync --check`: report whether the migration is in sync without writing.
+ * Exit 0 in sync, 2 when drift or a conflict exists, 1 on error.
+ * @param {Record<string, any>} options
+ */
+export function runSyncCheck(options) {
+  const plan = buildSyncPlan(options);
+  if (!plan.ok) {
+    return {
+      exitCode: plan.exitCode,
+      stdout: renderMigrationOutput({ ok: false, mode: 'sync-check', error: plan.error, summary: plan.error }, options),
+    };
+  }
+  const syncReport = /** @type {any} */ (plan.sync);
+  const inSync = plan.planned_changes.length === 0 && syncReport.conflicts.length === 0;
+  const envelope = {
+    ok: true,
+    mode: 'sync-check',
+    in_sync: inSync,
+    plan_id: plan.plan_id,
+    manifest_integrity: plan.manifest_integrity,
+    unverified_records: plan.unverified_records,
+    flags_source: plan.flags_source,
+    migration_flags: plan.migration_flags,
+    summary: inSync
+      ? 'Sync check: in sync (no changes).'
+      : `Sync check: drift detected (${countLine(plan.sync)}); ${plan.planned_changes.length} planned change(s).`,
+    planned_changes: plan.planned_changes,
+    sync: plan.sync,
+    sync_selection: plan.sync_selection,
+    compatibility_warnings: plan.compatibility_warnings,
+    you_check: plan.you_check,
+    stays_behind: plan.stays_behind,
+    skipped_denied: plan.skipped_denied,
+    manifest_path: plan.paths.manifestPath,
+    next_command: inSync ? null : buildSyncCommand(plan.options, plan.flags_source, plan.plan_id),
+  };
+  if (options.json) envelope.operations = publicPlanOperations(plan.operations);
+  return { exitCode: inSync ? 0 : 2, stdout: renderMigrationOutput(envelope, options) };
 }
 
 function syncApplyFailure(result, options) {
@@ -143,6 +194,7 @@ export function runSyncApply(options) {
     summary: formatSyncSummary('sync-apply', plan, result, plan.options),
     applied_changes: result.applied_changes,
     sync: plan.sync,
+    sync_selection: plan.sync_selection,
     compatibility_warnings: plan.compatibility_warnings,
     you_check: plan.you_check,
     backup_dir: result.backup_dir,

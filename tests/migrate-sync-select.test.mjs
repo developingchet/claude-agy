@@ -1,0 +1,328 @@
+// Sync selection, drift checks, pruning and project registration.
+
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+
+import {
+  buildSyntheticFixture,
+  runMigrateCli,
+  withTempDir,
+  writeJson,
+  writeText,
+} from './helpers/migrate-fixtures.mjs';
+
+process.env.CLAUDE_AGY_TEST_ISOLATED = '1';
+
+function baseArgs(fx) {
+  return ['--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir];
+}
+
+function migrate(fx, flags = [], settingsPath = null) {
+  const args = settingsPath ? [...baseArgs(fx), '--gemini-settings', settingsPath, ...flags] : [...baseArgs(fx), ...flags];
+  const dry = runMigrateCli(args);
+  assert.equal(dry.code, 0, dry.stdout);
+  const applied = runMigrateCli([...args, '--apply', '--plan-id', dry.json.plan_id]);
+  assert.equal(applied.code, 0, applied.stdout);
+  return applied.json;
+}
+
+function sync(fx, extra = [], settingsPath = null) {
+  const args = settingsPath ? [...baseArgs(fx), '--gemini-settings', settingsPath, '--sync', ...extra] : [...baseArgs(fx), '--sync', ...extra];
+  return runMigrateCli(args);
+}
+
+function syncApply(fx, planId, extra = [], settingsPath = null) {
+  const args = settingsPath
+    ? [...baseArgs(fx), '--gemini-settings', settingsPath, '--sync', ...extra, '--apply', '--plan-id', planId]
+    : [...baseArgs(fx), '--sync', ...extra, '--apply', '--plan-id', planId];
+  return runMigrateCli(args);
+}
+
+function readManifest(fx) {
+  return JSON.parse(fs.readFileSync(path.join(fx.geminiRoot, '.claude-agy-migrate', 'manifest.json'), 'utf8'));
+}
+
+const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
+
+function canonicalPath(file) {
+  try {
+    return fs.realpathSync.native(file);
+  } catch {
+    return path.resolve(file);
+  }
+}
+
+function samePath(a, b) {
+  const left = canonicalPath(a);
+  const right = canonicalPath(b);
+  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+const userPlugin = (fx, ...parts) => path.join(fx.geminiConfigDir, 'plugins', 'claude-user', ...parts);
+const skillSource = (fx, name = 'good-skill') => path.join(fx.claudeDir, 'skills', name, 'SKILL.md');
+const plugMktB = (fx) => path.join(fx.claudeDir, 'plugins', 'cache', 'mkt-b', 'helper', '2.0.0');
+
+test('--sync --check reports drift with exit 2 without writing, and exit 0 when in sync', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    migrate(fx);
+    const checkClean = sync(fx, ['--check']);
+    assert.equal(checkClean.code, 0, checkClean.stdout);
+    assert.equal(checkClean.json.mode, 'sync-check');
+    assert.equal(checkClean.json.in_sync, true);
+    assert.equal(checkClean.json.next_command, null);
+
+    const before = fs.readFileSync(userPlugin(fx, 'skills', 'good-skill', 'SKILL.md'), 'utf8');
+    writeText(skillSource(fx), '---\nname: good-skill\ndescription: Changed skill.\n---\n');
+    const drifted = sync(fx, ['--check']);
+    assert.equal(drifted.code, 2, drifted.stdout);
+    assert.equal(drifted.json.mode, 'sync-check');
+    assert.equal(drifted.json.in_sync, false);
+    assert.ok(drifted.json.planned_changes.length > 0);
+    assert.match(drifted.json.next_command, /--sync .*--apply --plan-id [0-9a-f]{8}/);
+    assert.equal(fs.readFileSync(userPlugin(fx, 'skills', 'good-skill', 'SKILL.md'), 'utf8'), before, 'check writes nothing');
+
+    const applied = syncApply(fx, drifted.json.plan_id);
+    assert.equal(applied.code, 0, applied.stdout);
+    const after = sync(fx, ['--check']);
+    assert.equal(after.code, 0, after.stdout);
+    assert.equal(after.json.in_sync, true);
+  });
+});
+
+test('sync selection excludes groups, persists in the manifest, and resets with --sync-preset all', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    migrate(fx);
+    const clean = sync(fx);
+    assert.equal(clean.code, 0, clean.stdout);
+    assert.equal(clean.json.sync_selection.source, 'all');
+    assert.deepEqual(clean.json.sync_selection.excluded, []);
+    assert.ok(clean.json.sync_selection.presets.some((p) => p.name === 'no-plugins'));
+    assert.ok(clean.json.sync_selection.groups.some((g) => g.group === 'skills' && g.selected));
+
+    writeText(skillSource(fx), '---\nname: good-skill\ndescription: Updated standalone skill.\n---\n');
+    const pluginSkill = path.join(fx.plugMktA, 'skills', 'lint', 'SKILL.md');
+    writeText(pluginSkill, '---\nname: lint\ndescription: Updated plugin skill.\n---\n');
+    const claudeJsonPath = path.join(fx.homeDir, '.claude.json');
+    const claudeJson = readJson(claudeJsonPath);
+    claudeJson.mcpServers['stdio-srv'].args = ['mcp-v2.js'];
+    writeJson(claudeJsonPath, claudeJson);
+
+    const excluded = sync(fx, ['--sync-exclude', 'plugins,mcp']);
+    assert.equal(excluded.code, 0, excluded.stdout);
+    assert.deepEqual(excluded.json.sync_selection.excluded.sort(), ['mcp', 'plugins']);
+    assert.equal(excluded.json.sync_selection.selected.includes('plugins'), false);
+    const plannedTargets = excluded.json.planned_changes.map((c) => String(c.target).replace(/\\/g, '/'));
+    assert.ok(plannedTargets.some((t) => t.endsWith('claude-user/skills/good-skill/SKILL.md')));
+    assert.equal(plannedTargets.some((t) => t.includes('claude-helper-mkt-a/skills/lint')), false);
+    assert.equal(plannedTargets.some((t) => t.endsWith('claude-user/mcp_config.json')), false);
+
+    const applied = syncApply(fx, excluded.json.plan_id, ['--sync-exclude', 'plugins,mcp']);
+    assert.equal(applied.code, 0, applied.stdout);
+    const recorded = readManifest(fx).sync_selection;
+    assert.equal(Array.isArray(recorded), true);
+    assert.equal(recorded.includes('plugins'), false);
+    assert.equal(recorded.includes('mcp'), false);
+
+    const remembered = sync(fx);
+    assert.equal(remembered.json.sync_selection.source, 'manifest');
+    assert.deepEqual([...remembered.json.sync_selection.excluded].sort(), ['mcp', 'plugins']);
+
+    const reset = sync(fx, ['--sync-preset', 'all']);
+    assert.equal(reset.code, 0, reset.stdout);
+    assert.equal(reset.json.sync_selection.changed_from_manifest, true);
+    const resetTargets = reset.json.planned_changes.map((c) => String(c.target).replace(/\\/g, '/'));
+    assert.ok(resetTargets.some((t) => t.includes('claude-helper-mkt-a/skills/lint')));
+    assert.ok(resetTargets.some((t) => t.endsWith('claude-user/mcp_config.json')));
+    const resetApply = syncApply(fx, reset.json.plan_id, ['--sync-preset', 'all']);
+    assert.equal(resetApply.code, 0, resetApply.stdout);
+    assert.equal(readManifest(fx).sync_selection, null);
+  });
+});
+
+test('an excluded group keeps its created files even when their source is gone', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    migrate(fx);
+    fs.rmSync(path.join(plugMktB(fx), 'skills', 'format'), { recursive: true, force: true });
+    const pluginFile = path.join(fx.geminiConfigDir, 'plugins', 'claude-helper-mkt-b', 'skills', 'format', 'SKILL.md');
+    const res = sync(fx, ['--sync-exclude', 'plugins']);
+    assert.equal(res.code, 0, res.stdout);
+    assert.equal(fs.existsSync(pluginFile), true, 'excluded plugin file must not be removed');
+    assert.deepEqual(res.json.sync.removed, []);
+    assert.ok((res.json.sync.skipped_by_selection || []).some((item) => samePath(item.target, pluginFile)));
+  });
+});
+
+test('sync prunes workspace MCP servers whose source is gone and keeps an edited definition', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(path.join(root, 'a'));
+    const mcpSource = path.join(fx.repoNormal, '.mcp.json');
+    writeJson(mcpSource, {
+      mcpServers: {
+        alpha: { command: 'node', args: ['alpha.js'] },
+        beta: { command: 'node', args: ['beta.js'] },
+      },
+    });
+    migrate(fx, ['--include-repos']);
+    const workspaceFile = path.join(fx.repoNormal, '.agents', 'mcp_config.json');
+    assert.deepEqual(Object.keys(readJson(workspaceFile).mcpServers).sort(), ['alpha', 'beta']);
+
+    writeJson(mcpSource, { mcpServers: { beta: { command: 'node', args: ['beta.js'] } } });
+    const dry = sync(fx);
+    assert.equal(dry.code, 0, dry.stdout);
+    assert.deepEqual(dry.json.sync.pruned.workspace_mcp_servers.map((p) => p.servers), [['alpha']]);
+    assert.ok(dry.json.planned_changes.some((c) => c.type === 'update_file' && samePath(c.target, workspaceFile)));
+    const applied = syncApply(fx, dry.json.plan_id);
+    assert.equal(applied.code, 0, applied.stdout);
+    assert.deepEqual(Object.keys(readJson(workspaceFile).mcpServers), ['beta']);
+    assert.deepEqual(readManifest(fx).workspace_mcp_servers.map((rec) => rec.name), ['beta']);
+
+    const fx2 = buildSyntheticFixture(path.join(root, 'b'));
+    const source2 = path.join(fx2.repoNormal, '.mcp.json');
+    writeJson(source2, { mcpServers: { alpha: { command: 'node', args: ['alpha.js'] }, beta: { command: 'node', args: ['beta.js'] } } });
+    migrate(fx2, ['--include-repos']);
+    const workspaceFile2 = path.join(fx2.repoNormal, '.agents', 'mcp_config.json');
+    const edited = readJson(workspaceFile2);
+    edited.mcpServers.alpha.args = ['by-hand.js'];
+    writeJson(workspaceFile2, edited);
+    writeJson(source2, { mcpServers: { beta: { command: 'node', args: ['beta.js'] } } });
+    const kept = sync(fx2);
+    assert.equal(kept.code, 0, kept.stdout);
+    assert.ok((kept.json.you_check || []).some((item) => item.category === 'sync_prune_kept' && /alpha/.test(item.message)));
+    assert.deepEqual(kept.json.planned_changes, []);
+    assert.equal(readJson(workspaceFile2).mcpServers.alpha.args[0], 'by-hand.js');
+  });
+});
+
+test('sync prunes stale registry entries and keeps an edited one', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    migrate(fx, ['--experimental-json-registry']);
+    const skillsJson = path.join(fx.geminiConfigDir, 'skills.json');
+    assert.ok(readJson(skillsJson).entries.some((e) => e.path.endsWith('/mkt-b/helper/2.0.0/skills')));
+
+    fs.rmSync(path.join(plugMktB(fx), 'skills'), { recursive: true, force: true });
+    const dry = sync(fx);
+    assert.equal(dry.code, 0, dry.stdout);
+    const removal = dry.json.planned_changes.find((c) => c.type === 'remove_json_entry');
+    assert.ok(removal, JSON.stringify(dry.json.planned_changes));
+    assert.equal(removal.entries.some((p) => p.includes('mkt-b')), true);
+    const applied = syncApply(fx, dry.json.plan_id);
+    assert.equal(applied.code, 0, applied.stdout);
+    const entries = readJson(skillsJson).entries;
+    assert.equal(entries.some((e) => e.path.endsWith('/mkt-b/helper/2.0.0/skills')), false);
+    assert.ok(entries.some((e) => e.path === '/foreign/custom/skills'));
+    assert.ok(entries.some((e) => e.path.endsWith('/.claude/skills')));
+    assert.equal(
+      readManifest(fx).modified_json_entries.some((e) => e.entry?.path?.includes('mkt-b')),
+      false
+    );
+
+    const fx2 = buildSyntheticFixture(path.join(root, 'edited'));
+    migrate(fx2, ['--experimental-json-registry']);
+    const skillsJson2 = path.join(fx2.geminiConfigDir, 'skills.json');
+    const doc = readJson(skillsJson2);
+    doc.entries.find((e) => e.path.endsWith('/mkt-b/helper/2.0.0/skills')).exclude.push('by-hand');
+    writeJson(skillsJson2, doc);
+    fs.rmSync(path.join(plugMktB(fx2), 'skills'), { recursive: true, force: true });
+    const kept = sync(fx2);
+    assert.equal(kept.code, 0, kept.stdout);
+    assert.ok((kept.json.you_check || []).some((item) => item.category === 'sync_prune_kept' && /mkt-b/.test(item.message)));
+    assert.equal(readJson(skillsJson2).entries.some((e) => e.path.endsWith('/mkt-b/helper/2.0.0/skills')), true);
+  });
+});
+
+test('sync removes AGENTS.md reference lines whose Claude source is gone and keeps user lines', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    migrate(fx, ['--include-repos']);
+    const agentsMd = path.join(fx.repoNormal, 'AGENTS.md');
+    const before = fs.readFileSync(agentsMd, 'utf8');
+    assert.match(before, /@\[CLAUDE\.md\]\(CLAUDE\.md\)/);
+    fs.rmSync(path.join(fx.repoNormal, 'CLAUDE.md'));
+    fs.rmSync(path.join(fx.repoNormal, '.claude', 'CLAUDE.md'));
+    const dry = sync(fx);
+    assert.equal(dry.code, 0, dry.stdout);
+    const removal = dry.json.planned_changes.find((c) => c.type === 'remove_agents_lines');
+    assert.ok(removal, JSON.stringify(dry.json.planned_changes));
+    assert.ok(removal.lines.includes('@[CLAUDE.md](CLAUDE.md)'));
+    const applied = syncApply(fx, dry.json.plan_id);
+    assert.equal(applied.code, 0, applied.stdout);
+    const after = fs.readFileSync(agentsMd, 'utf8');
+    assert.match(after, /Keep this line\./);
+    assert.doesNotMatch(after, /@\[CLAUDE\.md\]/);
+    assert.doesNotMatch(after, /@\[\.claude\/CLAUDE\.md\]/);
+  });
+});
+
+test('stale merged permission rules are reported, and pruning them needs the widening flag for deny and ask', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    const settingsPath = path.join(root, 'agy-settings.json');
+    writeJson(settingsPath, { theme: 'dark' });
+    writeJson(path.join(fx.claudeDir, 'settings.json'), {
+      permissions: { allow: ['Bash(git status:*)'], deny: ['Bash(rm -rf:*)'] },
+    });
+    writeJson(path.join(fx.claudeDir, 'settings.local.json'), {});
+    migrate(fx, ['--apply-permissions', 'all'], settingsPath);
+    const merged = readJson(settingsPath);
+    assert.ok(merged.permissions.allow.some((r) => r.startsWith('command(regex:^git status')));
+    assert.ok(merged.permissions.deny.some((r) => r.startsWith('command(rm -rf')));
+
+    writeJson(path.join(fx.claudeDir, 'settings.json'), {});
+    const reportOnly = sync(fx, [], settingsPath);
+    assert.equal(reportOnly.code, 0, reportOnly.stdout);
+    assert.ok((reportOnly.json.you_check || []).some((item) => item.category === 'sync_permission_stale'));
+    assert.equal(reportOnly.json.planned_changes.some((c) => c.type === 'remove_permission_rules'), false);
+
+    const allowDry = sync(fx, ['--prune-allow-permissions'], settingsPath);
+    assert.equal(allowDry.code, 0, allowDry.stdout);
+    const allowRemoval = allowDry.json.planned_changes.find((c) => c.type === 'remove_permission_rules');
+    assert.ok(allowRemoval && allowRemoval.allow_count > 0);
+    assert.equal(allowRemoval.deny_count, 0);
+    const allowApplied = syncApply(fx, allowDry.json.plan_id, ['--prune-allow-permissions'], settingsPath);
+    assert.equal(allowApplied.code, 0, allowApplied.stdout);
+    const afterAllow = readJson(settingsPath);
+    assert.equal(afterAllow.theme, 'dark');
+    assert.equal((afterAllow.permissions.allow || []).some((r) => r.startsWith('command(regex:^git status')), false);
+    assert.ok(afterAllow.permissions.deny.some((r) => r.startsWith('command(rm -rf')));
+
+    const allDry = sync(fx, ['--prune-all-permissions'], settingsPath);
+    assert.equal(allDry.code, 0, allDry.stdout);
+    assert.ok(
+      (allDry.json.compatibility_warnings || []).some((w) => w.category === 'permissions_pruning_widening'),
+      JSON.stringify(allDry.json.compatibility_warnings)
+    );
+    const denyRemoval = allDry.json.planned_changes.find((c) => c.type === 'remove_permission_rules');
+    assert.ok(denyRemoval && denyRemoval.deny_count > 0);
+    const allApplied = syncApply(fx, allDry.json.plan_id, ['--prune-all-permissions'], settingsPath);
+    assert.equal(allApplied.code, 0, allApplied.stdout);
+    const afterAll = readJson(settingsPath);
+    assert.equal(afterAll.theme, 'dark');
+    assert.equal(afterAll.permissions, undefined);
+  });
+});
+
+test('--register-project records extra projects in the manifest and --sync keeps its scope lock', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    migrate(fx, ['--register-project', fx.repoNormal]);
+    const recorded = readManifest(fx).migration_options.projects.map((p) => path.resolve(p).toLowerCase());
+    assert.ok(recorded.includes(path.resolve(fx.repoNormal).toLowerCase()));
+
+    const secondRepo = path.join(root, 'repos', 'second');
+    fs.mkdirSync(path.join(secondRepo, '.git'), { recursive: true });
+    writeText(path.join(secondRepo, 'CLAUDE.md'), '# Second repo rules\n');
+    migrate(fx, ['--register-project', secondRepo]);
+    const both = readManifest(fx).migration_options.projects.map((p) => path.resolve(p).toLowerCase());
+    assert.ok(both.includes(path.resolve(fx.repoNormal).toLowerCase()));
+    assert.ok(both.includes(path.resolve(secondRepo).toLowerCase()));
+
+    const refused = sync(fx, ['--register-project', secondRepo]);
+    assert.equal(refused.code, 1);
+    assert.match(refused.json.error, /remove --register-project/);
+  });
+});

@@ -81,6 +81,8 @@ export function planPermissions(ctx) {
   const { applyPermissions, claudeUserPluginDir, flags, loadedSettings, managedSettings, options,
     parity, paths, permissionMerges, resolvedRepos, stageTextFile, staysBehind, unchangedItems,
     unreadableSources, warnings, youCheck } = ctx;
+  /** @type {{ path: string, allow: string[], ask: string[], deny: string[] } | null} */
+  let expectedPermissionRules = null;
   const permSources = [...loadedSettings];
   if (options.includeRepos) {
     for (const repoRoot of resolvedRepos) {
@@ -297,6 +299,12 @@ export function planPermissions(ctx) {
     });
     const translatedAllowUserSet = new Set(translatedAllowUser);
     const translatedAllowProjectOnly = translatedAllow.filter((r) => !translatedAllowUserSet.has(r));
+    expectedPermissionRules = {
+      path: path.resolve(paths.geminiCliSettingsPath),
+      allow: translatedAllowUser,
+      ask: translatedAsk,
+      deny: translatedDeny,
+    };
 
     const proposedPermissions = {
       allow: translatedAllow,
@@ -432,4 +440,5 @@ export function planPermissions(ctx) {
       }
     }
   }
+  return { expectedPermissionRules };
 }

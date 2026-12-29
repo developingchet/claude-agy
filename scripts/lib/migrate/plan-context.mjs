@@ -148,7 +148,7 @@ function findRegisteredEntry(entries, targetNorm) {
 
 // Stage a live pointer entry in skills.json or agents.json, deduplicating
 // existing and already staged entries.
-function createJsonPointerStager({ excludeList, warnings, unchangedItems, jsonMerges }) {
+function createJsonPointerStager({ excludeList, warnings, unchangedItems, jsonMerges, expectedJsonEntries }) {
   const jsonRegistryCache = new Map(); // normFile -> { ok, entries, warnedMalformed }
   const stagedPointerPaths = new Map(); // normFile -> Set<normDir>
 
@@ -157,6 +157,15 @@ function createJsonPointerStager({ excludeList, warnings, unchangedItems, jsonMe
     const jsonKey = normalizePathForCompare(resolvedJson);
     const posixDir = toPosixPath(dirToRegister);
     const targetNorm = normalizePathForCompare(dirToRegister);
+    if (!expectedJsonEntries.some((item) => normalizePathForCompare(item.file) === jsonKey
+      && item.path_key === 'entries' && normalizePathForCompare(item.entry.path) === targetNorm)) {
+      expectedJsonEntries.push({
+        file: resolvedJson,
+        path_key: 'entries',
+        entry: { path: posixDir, exclude: [...excludeList] },
+        category,
+      });
+    }
 
     const cached = loadRegistryEntries(jsonRegistryCache, resolvedJson, jsonKey, warnings, warnCategory);
     if (!cached.ok) {
@@ -300,6 +309,7 @@ export function createPlanContext(options) {
   const unchangedItems = [];
   const filesToWrite = []; // { path, content, action: 'create'|'update', category, detail }
   const jsonMerges = []; // { path, path_key: 'entries', entry, category, detail }
+  const expectedJsonEntries = []; // every pointer the sources ask for, present or not
   const effectiveAgentsMode = resolveAgentsMode(options, useJsonRegistry, paths, warnings);
   const unreadableSources = []; // Claude Code files that name other sources and could not be parsed
   const claudeJson = readClaudeJson(paths, warnings, unreadableSources);
@@ -335,8 +345,14 @@ export function createPlanContext(options) {
     usedUserAgentSlugs: new Set(),
     deferredRepoStayAgents: [],
     parity: createParityCounters(),
+    expectedAgentsMdLines: new Map(),
+    expectedJsonEntries,
+    expectedPermissionRules: null,
+    workspaceMcpProduced: [],
     stageTextFile: createTextFileStager({ filesToWrite, unchangedItems }),
-    stageJsonArrayPointer: createJsonPointerStager({ excludeList, warnings, unchangedItems, jsonMerges }),
+    stageJsonArrayPointer: createJsonPointerStager({
+      excludeList, warnings, unchangedItems, jsonMerges, expectedJsonEntries,
+    }),
     claudeJson,
     loadedSettings,
     managedSettings,

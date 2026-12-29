@@ -1,6 +1,8 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   REQUIRED_HELP_FLAGS,
   evaluateAutoSupport,
@@ -176,6 +178,53 @@ function checkGitAvailability(cwd = process.cwd(), env = process.env) {
  * @property {string | null} error
  */
 
+// Read-only migration drift check: runs `migrate.mjs --sync --check --json`
+// as a subprocess. It never writes; a missing or incomplete migration is
+// reported as not_applicable rather than an error.
+function probeMigrationSync(homeDir) {
+  if (isTestIsolation(process.env) && !process.env.CLAUDE_AGY_HOME?.trim()) {
+    return { status: 'skipped', exit_code: null, in_sync: null, planned_changes: null, next_command: null, error: null };
+  }
+  const scriptPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'migrate.mjs');
+  const res = spawnSync(process.execPath, [scriptPath, '--sync', '--check', '--json', '--home', homeDir], {
+    shell: false,
+    windowsHide: true,
+    encoding: 'utf8',
+    timeout: 15000,
+  });
+  if (res.error) {
+    return { status: 'error', exit_code: null, in_sync: null, planned_changes: null, next_command: null, error: res.error.message };
+  }
+  /** @type {any} */
+  let parsed = null;
+  try {
+    parsed = JSON.parse(String(res.stdout || '').trim());
+  } catch {}
+  if (parsed && parsed.ok === true) {
+    return {
+      status: parsed.in_sync === true ? 'in_sync' : 'drift',
+      exit_code: res.status,
+      in_sync: parsed.in_sync === true,
+      planned_changes: Array.isArray(parsed.planned_changes) ? parsed.planned_changes.length : 0,
+      next_command: typeof parsed.next_command === 'string' ? parsed.next_command : null,
+      error: null,
+    };
+  }
+  const message = parsed && typeof parsed.error === 'string'
+    ? parsed.error
+    : (String(res.stderr || '').trim() || `migrate exited ${res.status}`);
+  const notReady = /No migration manifest|could not be read|not complete|never applied|--sync needs a completed/i.test(message)
+    || (parsed && parsed.ok === false && res.status === 1 && /manifest/i.test(message));
+  return {
+    status: notReady ? 'not_applicable' : 'error',
+    exit_code: res.status,
+    in_sync: null,
+    planned_changes: null,
+    next_command: null,
+    error: message,
+  };
+}
+
 export async function cmdDoctor(rest = []) {
   const { args, pretty } = stripFormatFlags(rest, Boolean(process.stdout.isTTY));
   assertNoProviderFlag(args);
@@ -268,6 +317,7 @@ export async function cmdDoctor(rest = []) {
     admin_settings: adminSettings,
     permissions_audit: permissionsAudit,
     containment,
+    migration_sync: probeMigrationSync(homeDir),
     ambient_env_vars_scrubbed: detectAmbientEnvVars(),
     warnings,
   };
@@ -288,6 +338,7 @@ export async function cmdDoctor(rest = []) {
       account_auto_available: report.config_check?.auto_available ?? null,
       config_ok: report.config_check?.ok ?? null,
       models_ok: report.models_check?.ok ?? null,
+      migration_sync_status: report.migration_sync?.status ?? null,
     }, pretty);
   }
 

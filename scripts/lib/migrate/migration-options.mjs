@@ -22,6 +22,7 @@ export const SCOPE_FLAGS = Object.freeze([
   '--use-native-import',
   '--experimental-json-registry',
   '--project',
+  '--register-project',
   '--exclude',
   '--only',
 ]);
