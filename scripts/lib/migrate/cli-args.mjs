@@ -39,12 +39,13 @@ export const ONLY_GROUPS = Object.freeze({
     'plugins', 'claude_plugin', 'native_plugin_import', 'plugin_skill', 'plugin_skills_link',
     'plugin_command', 'plugin_hooks', 'plugin_hooks_unmapped', 'plugin_agent', 'plugin_mcp',
     'plugin_mcp_entry', 'plugin_mcp_support', 'plugin_symlink', 'disabled_plugin', 'plugin_scope',
+    'hook_bridge', 'hook_bridge_config',
   ],
   hooks: [
     'hooks', 'user_hooks', 'user_hooks_unmapped', 'hooks_unmapped', 'plugin_hooks',
     'plugin_hooks_unmapped', 'project_hooks', 'project_hooks_unmapped', 'project_hooks_local',
     'hooks_matcher_mcp', 'hooks_matcher_regex', 'hooks_matcher_unknown', 'hooks_matcher_dropped',
-    'hooks_handler_type',
+    'hooks_handler_type', 'hook_bridge', 'hook_bridge_config',
   ],
   permissions: [
     'permissions', 'permissions_proposed', 'permissions_notes', 'permissions_merge', 'permissions_widening',

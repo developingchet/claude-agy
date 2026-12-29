@@ -6,7 +6,7 @@
 import path from 'node:path';
 
 import { isRegularFile, pathExists, readJsonSafe, safeRealpath } from './fs-utils.mjs';
-import { convertHooksObject } from './hooks.mjs';
+import { convertHooksObject, createHookBridge, stageHookBridgeFiles } from './hooks.mjs';
 import { resolveContainedRealpath } from './path-guard.mjs';
 import {
   buildPermissionsNotesMarkdown,
@@ -39,15 +39,20 @@ export function planUserHooks(ctx) {
   }
 
   if (userHookSources.length > 0) {
+    const bridge = createHookBridge();
     const converted = convertHooksObject(
       userHookSources,
       warnings,
       path.join(claudeUserPluginDir, 'hooks.proposed.json'),
-      { hookId: 'claude-user' }
+      { hookId: 'claude-user', bridge }
     );
     if (converted.mapped || converted.unmapped) {
       parity.hooks.discovered += 1;
       flags.needsClaudeUserPlugin = true;
+      if (converted.mapped) {
+        const stagedBridge = stageHookBridgeFiles({ stageTextFile }, claudeUserPluginDir, bridge, 'claude-user hooks');
+        if (stagedBridge.changed) parity.hooks.planned += 1;
+      }
       let changed = false;
       if (converted.mapped) {
         const st = stageTextFile(

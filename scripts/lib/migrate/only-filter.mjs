@@ -59,6 +59,8 @@ const PARITY_KEYS_BY_CATEGORY = Object.freeze({
   hooks_unmapped: ['hooks'],
   plugin_hooks: ['hooks', 'plugins'],
   plugin_hooks_unmapped: ['hooks', 'plugins'],
+  hook_bridge: ['hooks', 'plugins'],
+  hook_bridge_config: ['hooks', 'plugins'],
   project_hooks: ['hooks'],
   project_hooks_unmapped: ['hooks'],
   permissions: ['permissions'],

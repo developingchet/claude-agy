@@ -27,7 +27,12 @@ import {
   sha256Hex,
   toPosixPath,
 } from './fs-utils.mjs';
-import { convertHooksObject, findPreExistingActiveHookFiles } from './hooks.mjs';
+import {
+  convertHooksObject,
+  createHookBridge,
+  findPreExistingActiveHookFiles,
+  stageHookBridgeFiles,
+} from './hooks.mjs';
 import { transformMcpServer } from './mcp-transform.mjs';
 import { isDeniedName, isInsideRoot, resolveContainedDestination, resolveContainedRealpath } from './path-guard.mjs';
 import {
@@ -641,16 +646,22 @@ export function planInstalledPlugins(ctx) {
     }
 
     if (pluginHookSources.length > 0) {
+      const bridge = createHookBridge();
       const proposedPluginHooks = convertHooksObject(
         pluginHookSources,
         warnings,
         path.join(targetPluginDir, 'hooks.proposed.json'),
-        { hookId: agyPluginName }
+        { hookId: agyPluginName, bridge }
       );
       if (proposedPluginHooks.mapped || proposedPluginHooks.unmapped) {
         parity.hooks.discovered += 1;
         let hooksChanged = false;
         if (proposedPluginHooks.mapped) {
+          const stagedBridge = stageHookBridgeFiles({ stageTextFile }, targetPluginDir, bridge, plugin.fullKey);
+          if (stagedBridge.files > 0) {
+            pluginArtifactCount += stagedBridge.files;
+            if (stagedBridge.changed) pluginPlannedCount += 1;
+          }
           const st = stageTextFile(
             path.join(targetPluginDir, 'hooks.proposed.json'),
             `${JSON.stringify(proposedPluginHooks.mapped, null, 2)}\n`,

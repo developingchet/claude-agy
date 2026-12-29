@@ -19,6 +19,9 @@ import {
 
 const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
 const messages = (list, category) => list.filter((item) => item.category === category).map((item) => item.message).join('\n');
+const bridgeId = (bridge, event, command) => Object.entries(bridge.hooks)
+  .find(([, entry]) => entry.event === event && entry.command === command)?.[0];
+const bridgedCommand = (id) => `node ./hook-bridge.mjs --config ./hook-bridge.json --id ${id}`;
 
 test('hook matchers translate to AGY tool names and warn about MCP and regex forms', () => {
   let warnings = [];
@@ -89,15 +92,23 @@ test('user hooks are proposed in AGY hook shape with unmapped events in their ow
     const hookDef = mapped['claude-user'];
     assert.equal(typeof mapped._warning, 'string');
     assert.equal(hookDef.enabled, false);
+    const userBridge = readJson(path.join(userPlugin, 'hook-bridge.json'));
+    assert.equal(userBridge.version, 1);
+    assert.equal(fs.existsSync(path.join(userPlugin, 'hook-bridge.mjs')), true);
+    const gateId = bridgeId(userBridge, 'PreToolUse', 'echo gate');
+    assert.ok(gateId);
     assert.deepEqual(hookDef.PreToolUse[0], {
       matcher: 'read_file|find_by_name',
-      hooks: [{ type: 'command', command: 'echo gate' }],
+      hooks: [{ type: 'command', command: bridgedCommand(gateId) }],
     });
     assert.equal(hookDef.PreToolUse[1].matcher, '(?:call_mcp_tool|mcp_github_list_issues)');
+    assert.equal(bridgeId(userBridge, 'SessionStart', 'echo start') !== undefined, true);
+    assert.equal(bridgeId(userBridge, 'PostToolUse', 'echo post') !== undefined, true);
+    assert.equal(bridgeId(userBridge, 'UserPromptSubmit', 'echo prompt') !== undefined, true);
     assert.equal(hookDef.PostToolUse[0].matcher, 'write_file');
-    assert.deepEqual(hookDef.SessionStart, [{ type: 'command', command: 'echo start' }]);
-    assert.deepEqual(hookDef.Stop, [{ type: 'command', command: 'echo stop' }]);
-    assert.deepEqual(hookDef.PreInvocation, [{ type: 'command', command: 'echo prompt' }]);
+    assert.match(hookDef.SessionStart[0].command, /hook-bridge\.mjs/);
+    assert.match(hookDef.Stop[0].command, /hook-bridge\.mjs/);
+    assert.match(hookDef.PreInvocation[0].command, /hook-bridge\.mjs/);
     assert.equal('Notification' in hookDef, false);
     assert.equal('UserPromptSubmit' in hookDef, false);
 
@@ -128,6 +139,9 @@ test('plugin hooks use the plugin name as the hook id, and unmapped plugin event
     const mapped = readJson(path.join(pluginDir, 'hooks.proposed.json'));
     assert.equal(mapped['claude-helper-mkt-a'].enabled, false);
     assert.equal(mapped['claude-helper-mkt-a'].PreToolUse[0].matcher, 'run_command');
+    const pluginBridge = readJson(path.join(pluginDir, 'hook-bridge.json'));
+    assert.ok(bridgeId(pluginBridge, 'PreToolUse', 'echo check'));
+    assert.match(mapped['claude-helper-mkt-a'].PreToolUse[0].hooks[0].command, /hook-bridge\.mjs/);
     assert.equal('Notification' in mapped['claude-helper-mkt-a'], false);
     const unmapped = readJson(path.join(pluginDir, 'hooks.unmapped.proposed.json'));
     assert.equal(unmapped['claude-helper-mkt-a'].Notification.length, 1);
@@ -146,9 +160,12 @@ test('repository settings hooks go to claude-project, and gitignored local setti
     dryRunAndApply(fixtureArgs(fx, '--include-repos'));
     const projectDir = path.join(fx.repoNormal, '.agents', 'plugins', 'claude-project');
     const repoHooks = readJson(path.join(projectDir, 'hooks.proposed.json'));
+    const repoBridge = readJson(path.join(projectDir, 'hook-bridge.json'));
     assert.equal(repoHooks['claude-project'].enabled, false);
     assert.equal(repoHooks['claude-project'].PreToolUse[0].matcher, 'edit_file');
-    assert.deepEqual(repoHooks['claude-project'].Stop, [{ type: 'command', command: 'echo local' }]);
+    assert.match(repoHooks['claude-project'].Stop[0].command, /hook-bridge\.mjs/);
+    assert.ok(bridgeId(repoBridge, 'PreToolUse', 'echo repo'));
+    assert.ok(bridgeId(repoBridge, 'Stop', 'echo local'));
     assert.equal(fs.existsSync(path.join(projectDir, 'hooks.json')), false);
 
     const ignored = buildSyntheticFixture(path.join(root, 'ignored'));
@@ -164,8 +181,11 @@ test('repository settings hooks go to claude-project, and gitignored local setti
     const { dry } = dryRunAndApply(fixtureArgs(ignored, '--include-repos'));
     const ignoredProjectDir = path.join(ignored.repoNormal, '.agents', 'plugins', 'claude-project');
     const ignoredHooks = readJson(path.join(ignoredProjectDir, 'hooks.proposed.json'));
+    const ignoredBridge = readJson(path.join(ignoredProjectDir, 'hook-bridge.json'));
     assert.equal(ignoredHooks['claude-project'].PreToolUse[0].matcher, 'edit_file');
     assert.equal('Stop' in ignoredHooks['claude-project'], false);
+    assert.ok(bridgeId(ignoredBridge, 'PreToolUse', 'echo repo'));
+    assert.equal(bridgeId(ignoredBridge, 'Stop', 'echo private-local'), undefined);
     assert.match(messages(dry.you_check, 'project_hooks_local'), /settings\.local\.json/);
   });
 });

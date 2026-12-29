@@ -31,7 +31,7 @@ import {
   safeSlug,
   sha256Hex,
 } from './fs-utils.mjs';
-import { convertHooksObject } from './hooks.mjs';
+import { convertHooksObject, createHookBridge, stageHookBridgeFiles } from './hooks.mjs';
 import {
   isDangerousRecordPath,
   isDeniedName,
@@ -772,16 +772,19 @@ export function planProjectAssets(ctx) {
       // Project hooks (<repo>/.claude/settings*.json) -> <repo>/.agents/plugins/claude-project/hooks.proposed.json (disabled)
       const repoSettingsHookSources = collectRepoHookSources(repoRoot, repoRootReal, warnings, youCheck);
       if (repoSettingsHookSources.length > 0) {
+        const bridge = createHookBridge();
         const convertedHooks = convertHooksObject(
           repoSettingsHookSources,
           warnings,
           path.join(repoProjectPluginDir, 'hooks.proposed.json'),
-          { hookId: 'claude-project' }
+          { hookId: 'claude-project', bridge }
         );
         parity.hooks.discovered += 1;
         let hooksChanged = false;
         if (convertedHooks.mapped) {
           needsRepoProjectPlugin = true;
+          const stagedBridge = stageHookBridgeFiles({ stageTextFile }, repoProjectPluginDir, bridge, 'claude-project hooks');
+          if (stagedBridge.changed) hooksChanged = true;
           const st = stageTextFile(
             path.join(repoProjectPluginDir, 'hooks.proposed.json'),
             `${JSON.stringify(convertedHooks.mapped, null, 2)}\n`,
