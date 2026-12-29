@@ -73,7 +73,7 @@ export function buildParityMatrix(ctx) {
       discovered: parity.claude_md.discovered,
       planned: parity.claude_md.planned,
       opt_in_flag: '--include-repos',
-      note: 'Live @[...] pointer referencing ~/.claude/CLAUDE.md via always_on rule in claude-user. Pass --include-repos to append @[CLAUDE.md](CLAUDE.md) pointers to <repo>/AGENTS.md (zero symlinks).',
+      note: 'Live @[...] pointer referencing ~/.claude/CLAUDE.md via always_on rule in claude-user. Pass --include-repos to append @[CLAUDE.md](CLAUDE.md) pointers to <repo>/AGENTS.md (zero symlinks), turn nested CLAUDE.md files into glob-scoped rules, and wire CLAUDE.local.md only into a gitignored rule target.',
     },
     {
       asset: 'mcp_servers',
@@ -99,7 +99,7 @@ export function buildParityMatrix(ctx) {
         ? 'Native import (--use-native-import): stages enabled non-denied plugins in isolated temp HOME, runs official `agy plugin import claude`, enforces denylist, and disables any imported hooks.json -> hooks.proposed.json.'
         : useJsonRegistry
           ? 'Experimental live pointers (--experimental-json-registry): registers <plugin>/skills directly in ~/.gemini/config/skills.json (zero copy) and emits adapters in plugins/claude-<slug>/ for commands, MCP, and disabled hooks.'
-          : 'Copies plugin skills, converted commands, MCP (${PLUGIN_ROOT}), and disabled hooks.proposed.json into ~/.gemini/config/plugins/claude-<slug>/ (documented AGY directory discovery).',
+          : 'Copies plugin skills, converted commands, converted agents, MCP (${PLUGIN_ROOT}), and disabled hooks.proposed.json into ~/.gemini/config/plugins/claude-<slug>/ (documented AGY directory discovery). With --include-repos, a project- or local-scoped plugin is mapped into its own repository\'s .agents/plugins/claude-<slug>/ instead of the global directory.',
     },
     {
       asset: 'agents',
@@ -113,10 +113,12 @@ export function buildParityMatrix(ctx) {
       planned: parity.agents.planned,
       opt_in_flag: '--include-agents [--agents-mode convert|link]',
       note: !options.includeAgents
-        ? 'Stays behind by default due to Claude-only fields (disallowedTools, permissionMode, hooks, mcpServers). Pass --include-agents (--agents-mode convert or link) to opt in.'
+        ? (parity.agents.planned + parity.agents.unchanged > 0
+          ? 'Plugin agents migrate with their plugin (best-effort translation with warnings for dropped fields). User and repository agents stay behind due to Claude-only fields (disallowedTools, permissionMode, hooks, mcpServers); pass --include-agents (--agents-mode convert or link) to opt in.'
+          : 'Stays behind by default due to Claude-only fields (disallowedTools, permissionMode, hooks, mcpServers). Pass --include-agents (--agents-mode convert or link) to opt in; plugin agents migrate with their plugin.')
         : effectiveAgentsMode === 'link'
-          ? 'Live-linked (--include-agents --agents-mode link): registers ~/.claude/agents directly in ~/.gemini/config/agents.json (zero duplication; Claude-only frontmatter keys are ignored by AGY).'
-          : 'Best-effort translation (--include-agents --agents-mode convert): sets subagent: true, maps tools/models, and emits warnings for every dropped Claude-only field.',
+          ? 'Live-linked (--include-agents --agents-mode link): registers ~/.claude/agents directly in ~/.gemini/config/agents.json (zero duplication; Claude-only frontmatter keys are ignored by AGY), while plugin and repository agents convert.'
+          : 'Best-effort translation (--include-agents --agents-mode convert): sets subagent: true, maps tools/models/skills, and emits warnings for every dropped Claude-only field.',
     },
     {
       asset: 'user_memory',
@@ -144,7 +146,7 @@ export function buildParityMatrix(ctx) {
       discovered: parity.hooks.discovered,
       planned: parity.hooks.planned,
       opt_in_flag: null,
-      note: 'Never auto-enabled. Exported strictly disabled ("enabled": false) to hooks.proposed.json for manual porting from Claude snake_case/exit-2 to AGY camelCase/exit-0 JSON.',
+      note: 'Never auto-enabled. Exported strictly disabled ("enabled": false) to hooks.proposed.json in AGY hooks.json shape (named hook definitions; matcher groups for PreToolUse and PostToolUse, flat handlers for SessionStart, PreInvocation, PostInvocation and Stop). Events without an AGY counterpart go to hooks.unmapped.proposed.json for manual review. Tool matchers translate to AGY tool names; MCP matchers and regex matchers are translated with a warning. Repository settings hooks go to claude-project/hooks.proposed.json; gitignored settings.local.json hooks stay behind.',
     },
     {
       asset: 'permissions',

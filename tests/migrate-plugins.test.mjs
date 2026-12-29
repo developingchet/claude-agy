@@ -8,6 +8,8 @@ import test from 'node:test';
 import { SELF_DELEGATION_DENYLIST, buildMigrationPlan } from '../scripts/migrate.mjs';
 import {
   buildSyntheticFixture,
+  dryRunAndApply,
+  fixtureArgs,
   runMigrateCli,
   withTempDir,
   writeJson,
@@ -333,6 +335,41 @@ test('migrate 20: project-scoped plugins are skipped with a scope warning', asyn
       fs.existsSync(path.join(fx.geminiConfigDir, 'plugins', 'claude-projplug-mkt')),
       false,
       'Project-scoped plugin must not be copied into the global plugin directory',
+    );
+  });
+});
+
+test('project and local scoped plugins map into their selected repository, not the global plugin directory', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    const projPlugin = path.join(fx.repoNormal, '.claude', 'plugins', 'projplug');
+    writeJson(path.join(projPlugin, '.claude-plugin', 'plugin.json'), { name: 'projplug' });
+    writeText(path.join(projPlugin, 'skills', 'proj-skill', 'SKILL.md'), '---\nname: proj-skill\ndescription: Project skill\n---\n');
+    const localPlugin = path.join(fx.repoNormal, '.claude', 'plugins', 'localplug');
+    writeJson(path.join(localPlugin, '.claude-plugin', 'plugin.json'), { name: 'localplug' });
+    writeText(path.join(localPlugin, 'skills', 'local-skill', 'SKILL.md'), '---\nname: local-skill\ndescription: Local skill\n---\n');
+
+    const installedPath = path.join(fx.claudeDir, 'plugins', 'installed_plugins.json');
+    const installed = JSON.parse(fs.readFileSync(installedPath, 'utf8'));
+    installed.plugins['projplug@mkt'] = [{ scope: 'project', installPath: projPlugin, projectPath: fx.repoNormal }];
+    installed.plugins['localplug@mkt'] = [{ scope: 'local', installPath: localPlugin }];
+    writeJson(installedPath, installed);
+    const settingsPath = path.join(fx.claudeDir, 'settings.json');
+    const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    settings.enabledPlugins['projplug@mkt'] = true;
+    settings.enabledPlugins['localplug@mkt'] = true;
+    writeJson(settingsPath, settings);
+
+    const { dry } = dryRunAndApply(fixtureArgs(fx, '--include-repos'));
+    const repoPlugins = path.join(fx.repoNormal, '.agents', 'plugins');
+    assert.equal(fs.existsSync(path.join(repoPlugins, 'claude-projplug-mkt', 'skills', 'proj-skill', 'SKILL.md')), true);
+    assert.equal(fs.existsSync(path.join(repoPlugins, 'claude-localplug-mkt', 'skills', 'local-skill', 'SKILL.md')), true);
+    const globalPlugins = path.join(fx.geminiConfigDir, 'plugins');
+    assert.equal(fs.existsSync(path.join(globalPlugins, 'claude-projplug-mkt')), false);
+    assert.equal(fs.existsSync(path.join(globalPlugins, 'claude-localplug-mkt')), false);
+    assert.equal(
+      (dry.compatibility_warnings || []).some((w) => w.category === 'plugin_scope' && /projplug|localplug/.test(w.target)),
+      false
     );
   });
 });

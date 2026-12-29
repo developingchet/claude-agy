@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
-import { translateClaudePermissionRule } from '../scripts/migrate.mjs';
+import { buildMigrationPlan, translateClaudePermissionRule } from '../scripts/migrate.mjs';
+import { managedSettingsPathFor } from '../scripts/lib/migrate/plan-context.mjs';
 import {
   buildSyntheticFixture,
   runMigrateCli,
@@ -425,4 +426,53 @@ test('migrate 26: allow path rules that climb above their base are refused', () 
   assert.equal(translateClaudePermissionRule('Edit(../sibling/**)', 'deny', REPO_LINUX).rule, 'write_file(/home/u/sibling)');
   assert.equal(translateClaudePermissionRule('Edit(src/..config/*)', 'allow', USER_LINUX).rule, 'write_file(src/..config/*)');
   assert.equal(translateClaudePermissionRule('Edit(src/../lib/x.ts)', 'allow', USER_LINUX).rule, 'write_file(lib/x.ts)');
+});
+
+test('managed settings are read-only: translated for review, never merged', async () => {
+  assert.equal(
+    managedSettingsPathFor({ ProgramData: 'C:\\ProgramData' }, 'win32'),
+    'C:\\ProgramData\\ClaudeCode\\managed-settings.json'
+  );
+  assert.equal(managedSettingsPathFor({}, 'darwin'), '/Library/Application Support/ClaudeCode/managed-settings.json');
+  assert.equal(managedSettingsPathFor({}, 'linux'), '/etc/claude-code/managed-settings.json');
+
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    writeJson(path.join(fx.claudeDir, 'settings.json'), {});
+    writeJson(path.join(fx.claudeDir, 'settings.local.json'), {});
+    const managedPath = path.join(root, 'managed-settings.json');
+    writeJson(managedPath, {
+      permissions: {
+        allow: ['Bash(git log:*)'],
+        ask: ['Read(//vault/**)'],
+        deny: ['Bash(shutdown:*)'],
+      },
+      hooks: { Stop: [{ hooks: [{ type: 'command', command: 'echo enforce' }] }] },
+    });
+    const plan = buildMigrationPlan({
+      home: fx.homeDir,
+      geminiConfig: fx.geminiConfigDir,
+      managedSettingsPath: managedPath,
+      applyPermissions: 'off',
+    });
+    const proposedFile = plan.operations.files_to_write.find((f) => path.basename(f.path) === 'proposed-permissions.json');
+    const proposed = JSON.parse(proposedFile.content);
+    assert.ok(proposed.managed_read_only.allow.some((r) => r.startsWith('command(regex:^git log')));
+    assert.ok(proposed.managed_read_only.ask.some((r) => r.startsWith('read_file(')));
+    assert.ok(proposed.managed_read_only.deny.some((r) => r.startsWith('command(shutdown')));
+    assert.deepEqual(proposed.deny, [], 'managed deny rules do not enter the user permission set');
+    assert.deepEqual(proposed.allow, []);
+    assert.ok(plan.you_check.some((item) => item.category === 'permissions_managed' && /read-only/i.test(item.message)));
+    assert.ok(plan.stays_behind.some((s) => s.category === 'managed_settings_hooks'));
+    const notesFile = plan.operations.files_to_write.find((f) => path.basename(f.path) === 'MIGRATION_NOTES.md');
+    assert.match(notesFile.content, /Managed Settings Rules \(Read-Only\)/);
+
+    const mergePlan = buildMigrationPlan({
+      home: fx.homeDir,
+      geminiConfig: fx.geminiConfigDir,
+      managedSettingsPath: managedPath,
+      applyPermissions: 'deny-ask',
+    });
+    assert.deepEqual(mergePlan.operations.permission_merges, [], 'managed rules are never merged into AGY settings');
+  });
 });

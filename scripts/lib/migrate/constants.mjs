@@ -73,7 +73,6 @@ export const AGENT_DROPPED_FIELDS = Object.freeze([
   'maxTurns',
   'isolation',
   'omitClaudeMd',
-  'skills',
   'memory',
 ]);
 
@@ -84,22 +83,12 @@ export const AGY_PLUGIN_ROOT_TOKEN = '${PLUGIN_ROOT}';
 export const PLAN_ID_PATTERN = /^[0-9a-f]{8}$/i;
 
 export const HOOK_EVENT_MAP = Object.freeze({
+  SessionStart: 'SessionStart',
   PreToolUse: 'PreToolUse',
   PostToolUse: 'PostToolUse',
   Stop: 'Stop',
   UserPromptSubmit: 'PreInvocation',
 });
-
-/** @type {ReadonlyArray<[RegExp, string]>} */
-export const TOOL_MATCHER_REPLACEMENTS = Object.freeze([
-  [/\bBash\b/g, 'run_command'],
-  [/\bRead\b/g, 'view_file'],
-  [/\bWrite\b/g, 'write_file'],
-  [/\bEdit\b/g, 'edit_file'],
-  [/\bMultiEdit\b/g, 'edit_file'],
-  [/\bGrep\b/g, 'grep_search'],
-  [/\bGlob\b/g, 'find'],
-]);
 
 export const VALID_AGENTS_MODES = Object.freeze(['convert', 'link']);
 export const VALID_APPLY_PERMISSIONS = Object.freeze(['off', 'deny-ask', 'all']);

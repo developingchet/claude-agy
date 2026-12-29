@@ -1,0 +1,171 @@
+// Hook proposals in AGY's hooks.json shape: named hook definitions, event
+// shapes, matcher translation and separate review files for unmapped events.
+
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+
+import { translateHookMatcher } from '../scripts/lib/migrate/hooks.mjs';
+import { initGitRepo } from './helpers/agy-harness.mjs';
+import {
+  buildSyntheticFixture,
+  dryRunAndApply,
+  fixtureArgs,
+  withTempDir,
+  writeJson,
+  writeText,
+} from './helpers/migrate-fixtures.mjs';
+
+const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
+const messages = (list, category) => list.filter((item) => item.category === category).map((item) => item.message).join('\n');
+
+test('hook matchers translate to AGY tool names and warn about MCP and regex forms', () => {
+  let warnings = [];
+  assert.equal(translateHookMatcher('Bash|PowerShell', warnings, 't'), 'run_command');
+  assert.equal(translateHookMatcher('Read', warnings, 't'), 'read_file');
+  assert.equal(translateHookMatcher('Glob', warnings, 't'), 'find_by_name');
+  assert.equal(translateHookMatcher('LS', warnings, 't'), 'list_dir');
+  assert.equal(translateHookMatcher('WebFetch', warnings, 't'), 'read_url_content');
+  assert.equal(translateHookMatcher('WebSearch', warnings, 't'), 'search_web');
+  assert.equal(translateHookMatcher('Agent|Task', warnings, 't'), 'invoke_subagent');
+  assert.equal(translateHookMatcher('Edit|MultiEdit', warnings, 't'), 'edit_file');
+  assert.equal(translateHookMatcher('Grep', warnings, 't'), 'grep_search');
+  assert.equal(translateHookMatcher('*', warnings, 't'), '*');
+  assert.deepEqual(warnings, []);
+
+  warnings = [];
+  assert.equal(
+    translateHookMatcher('mcp__github__get_issue', warnings, 't'),
+    '(?:call_mcp_tool|mcp_github_get_issue)'
+  );
+  assert.equal(translateHookMatcher('mcp__github', warnings, 't'), '(?:call_mcp_tool|mcp_github_.*)');
+  assert.ok(warnings.some((w) => w.category === 'hooks_matcher_mcp'));
+
+  warnings = [];
+  assert.equal(translateHookMatcher('mcp__.*', warnings, 't'), '(?:call_mcp_tool|mcp_.*)');
+  assert.ok(warnings.some((w) => w.category === 'hooks_matcher_mcp'));
+
+  // An unknown tool name stays as written, so the translated matcher cannot
+  // collapse to an empty regex that matches every tool.
+  warnings = [];
+  assert.equal(translateHookMatcher('Read|NotebookEdit', warnings, 't'), 'read_file|NotebookEdit');
+  assert.ok(warnings.some((w) => w.category === 'hooks_matcher_unknown' && /NotebookEdit/.test(w.message)));
+
+  warnings = [];
+  assert.equal(translateHookMatcher('NotebookEdit', warnings, 't'), 'NotebookEdit');
+  assert.ok(warnings.some((w) => w.category === 'hooks_matcher_unknown'));
+
+  warnings = [];
+  assert.equal(translateHookMatcher('^Read$|Block.*', warnings, 't'), '^read_file$|Block.*');
+  assert.ok(warnings.some((w) => w.category === 'hooks_matcher_regex'));
+});
+
+test('user hooks are proposed in AGY hook shape with unmapped events in their own file', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    const settingsPath = path.join(fx.claudeDir, 'settings.json');
+    const settings = readJson(settingsPath);
+    settings.hooks = {
+      SessionStart: [{ hooks: [{ type: 'command', command: 'echo start' }] }],
+      PreToolUse: [
+        { matcher: 'Read|Glob', hooks: [{ type: 'command', command: 'echo gate' }] },
+        { matcher: 'mcp__github__list_issues', hooks: [{ type: 'command', command: 'echo mcp' }] },
+      ],
+      PostToolUse: [{ matcher: 'Write', hooks: [{ type: 'command', command: 'echo post' }] }],
+      Stop: [{ hooks: [{ type: 'command', command: 'echo stop' }] }],
+      UserPromptSubmit: [{ matcher: 'Edit', hooks: [{ type: 'command', command: 'echo prompt' }] }],
+      Notification: [{ hooks: [{ type: 'command', command: 'echo notify' }] }],
+    };
+    writeJson(settingsPath, settings);
+    const localSettingsPath = path.join(fx.claudeDir, 'settings.local.json');
+    writeJson(localSettingsPath, { enabledPlugins: { 'disabled-plug@mkt-a': false } });
+
+    const { dry } = dryRunAndApply(fixtureArgs(fx));
+    const userPlugin = path.join(fx.geminiConfigDir, 'plugins', 'claude-user');
+    assert.equal(fs.existsSync(path.join(userPlugin, 'hooks.json')), false);
+
+    const mapped = readJson(path.join(userPlugin, 'hooks.proposed.json'));
+    const hookDef = mapped['claude-user'];
+    assert.equal(typeof mapped._warning, 'string');
+    assert.equal(hookDef.enabled, false);
+    assert.deepEqual(hookDef.PreToolUse[0], {
+      matcher: 'read_file|find_by_name',
+      hooks: [{ type: 'command', command: 'echo gate' }],
+    });
+    assert.equal(hookDef.PreToolUse[1].matcher, '(?:call_mcp_tool|mcp_github_list_issues)');
+    assert.equal(hookDef.PostToolUse[0].matcher, 'write_file');
+    assert.deepEqual(hookDef.SessionStart, [{ type: 'command', command: 'echo start' }]);
+    assert.deepEqual(hookDef.Stop, [{ type: 'command', command: 'echo stop' }]);
+    assert.deepEqual(hookDef.PreInvocation, [{ type: 'command', command: 'echo prompt' }]);
+    assert.equal('Notification' in hookDef, false);
+    assert.equal('UserPromptSubmit' in hookDef, false);
+
+    const unmapped = readJson(path.join(userPlugin, 'hooks.unmapped.proposed.json'));
+    assert.equal(typeof unmapped._warning, 'string');
+    assert.equal(unmapped['claude-user'].enabled, false);
+    assert.equal(unmapped['claude-user'].Notification.length, 1);
+    assert.equal(unmapped['claude-user'].Notification[0].hooks[0].command, 'echo notify');
+
+    assert.match(messages(dry.compatibility_warnings, 'hooks'), /NEVER auto-enabled/);
+    assert.match(messages(dry.compatibility_warnings, 'hooks_unmapped'), /Notification/);
+    assert.match(messages(dry.compatibility_warnings, 'hooks_matcher_dropped'), /UserPromptSubmit/);
+    assert.match(messages(dry.compatibility_warnings, 'hooks_matcher_mcp'), /mcp__github__list_issues/);
+  });
+});
+
+test('plugin hooks use the plugin name as the hook id, and unmapped plugin events get a review file', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    writeJson(path.join(fx.plugMktA, 'hooks', 'hooks.json'), {
+      hooks: {
+        PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo check' }] }],
+        Notification: [{ hooks: [{ type: 'command', command: 'echo plugin-notify' }] }],
+      },
+    });
+    dryRunAndApply(fixtureArgs(fx));
+    const pluginDir = path.join(fx.geminiConfigDir, 'plugins', 'claude-helper-mkt-a');
+    const mapped = readJson(path.join(pluginDir, 'hooks.proposed.json'));
+    assert.equal(mapped['claude-helper-mkt-a'].enabled, false);
+    assert.equal(mapped['claude-helper-mkt-a'].PreToolUse[0].matcher, 'run_command');
+    assert.equal('Notification' in mapped['claude-helper-mkt-a'], false);
+    const unmapped = readJson(path.join(pluginDir, 'hooks.unmapped.proposed.json'));
+    assert.equal(unmapped['claude-helper-mkt-a'].Notification.length, 1);
+  });
+});
+
+test('repository settings hooks go to claude-project, and gitignored local settings hooks stay behind', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(path.join(root, 'shared'));
+    writeJson(path.join(fx.repoNormal, '.claude', 'settings.json'), {
+      hooks: { PreToolUse: [{ matcher: 'Edit', hooks: [{ type: 'command', command: 'echo repo' }] }] },
+    });
+    writeJson(path.join(fx.repoNormal, '.claude', 'settings.local.json'), {
+      hooks: { Stop: [{ hooks: [{ type: 'command', command: 'echo local' }] }] },
+    });
+    dryRunAndApply(fixtureArgs(fx, '--include-repos'));
+    const projectDir = path.join(fx.repoNormal, '.agents', 'plugins', 'claude-project');
+    const repoHooks = readJson(path.join(projectDir, 'hooks.proposed.json'));
+    assert.equal(repoHooks['claude-project'].enabled, false);
+    assert.equal(repoHooks['claude-project'].PreToolUse[0].matcher, 'edit_file');
+    assert.deepEqual(repoHooks['claude-project'].Stop, [{ type: 'command', command: 'echo local' }]);
+    assert.equal(fs.existsSync(path.join(projectDir, 'hooks.json')), false);
+
+    const ignored = buildSyntheticFixture(path.join(root, 'ignored'));
+    fs.rmSync(path.join(ignored.repoNormal, '.git'), { recursive: true });
+    initGitRepo(ignored.repoNormal, {});
+    writeText(path.join(ignored.repoNormal, '.gitignore'), '.claude/settings.local.json\n');
+    writeJson(path.join(ignored.repoNormal, '.claude', 'settings.json'), {
+      hooks: { PreToolUse: [{ matcher: 'Edit', hooks: [{ type: 'command', command: 'echo repo' }] }] },
+    });
+    writeJson(path.join(ignored.repoNormal, '.claude', 'settings.local.json'), {
+      hooks: { Stop: [{ hooks: [{ type: 'command', command: 'echo private-local' }] }] },
+    });
+    const { dry } = dryRunAndApply(fixtureArgs(ignored, '--include-repos'));
+    const ignoredProjectDir = path.join(ignored.repoNormal, '.agents', 'plugins', 'claude-project');
+    const ignoredHooks = readJson(path.join(ignoredProjectDir, 'hooks.proposed.json'));
+    assert.equal(ignoredHooks['claude-project'].PreToolUse[0].matcher, 'edit_file');
+    assert.equal('Stop' in ignoredHooks['claude-project'], false);
+    assert.match(messages(dry.you_check, 'project_hooks_local'), /settings\.local\.json/);
+  });
+});

@@ -406,7 +406,7 @@ export function executeNativePluginImports(nativeImports, paths, denySetLower, m
       }
 
       if (pPlan.collectedHookDocs.length > 0) {
-        const disabledDoc = mergeDisabledHooksDocs(pPlan.collectedHookDocs);
+        const disabledDoc = mergeDisabledHooksDocs(pPlan.collectedHookDocs, pPlan.dirName);
         const content = `${JSON.stringify(disabledDoc, null, 2)}\n`;
         const buf = Buffer.from(content, 'utf8');
         assertSafeDestination(pPlan.targetProposedPath, paths, 'write');

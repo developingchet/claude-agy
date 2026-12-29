@@ -317,6 +317,7 @@ export function discoverInstalledPlugins(paths, enabledPluginsMap, warnings, unr
               marketplace,
               installPath,
               scope: typeof rec.scope === 'string' && rec.scope.trim() ? rec.scope.trim() : 'user',
+              projectPath: typeof rec.projectPath === 'string' && rec.projectPath.trim() ? rec.projectPath.trim() : null,
               source: 'installed_plugins.json',
             });
           }

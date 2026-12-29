@@ -13,16 +13,25 @@ import {
 } from './asset-convert.mjs';
 import { AGY_RULE_MAX_BYTES } from './constants.mjs';
 import { isBroadDirectory, linkBelowRoot, unsafeDestinationReason } from './destination-guard.mjs';
-import { allocateUniqueSlug, hasCircularAgentsReference } from './frontmatter.mjs';
+import {
+  allocateUniqueSlug,
+  findClaudeOnlyFrontmatterKeys,
+  hasCircularAgentsReference,
+  parseFrontmatter,
+} from './frontmatter.mjs';
 import {
   isDirectory,
   isRegularFile,
+  isSameCopy,
   normalizePathForCompare,
   pathExists,
+  readJsonSafe,
   readUtf8Safe,
   safeRealpath,
   safeSlug,
+  sha256Hex,
 } from './fs-utils.mjs';
+import { convertHooksObject } from './hooks.mjs';
 import {
   isDangerousRecordPath,
   isDeniedName,
@@ -31,8 +40,108 @@ import {
   validateCliPath,
 } from './path-guard.mjs';
 import { walkSafeContainedDirectory } from './plugin-discovery.mjs';
+import { isIgnoredByGit } from './workspace-mcp.mjs';
 
 const AGENTS_LINE_CATEGORY = Object.freeze({ claude_md: 'project_claude_md', rule: 'project_claude_rule' });
+const NESTED_SCAN_SKIP_DIRS = new Set(['.git', 'node_modules', '.agents', '.serena', '.claude']);
+
+/**
+ * Nested CLAUDE.md and CLAUDE.local.md files below a repository root. The
+ * repository-root CLAUDE.md is handled separately; symlinked instruction files
+ * are reported, not followed.
+ * @param {string} repoRootReal
+ * @param {object[]} warnings
+ */
+function discoverNestedClaudeInstructionFiles(repoRootReal, warnings) {
+  const nested = [];
+  const local = [];
+  /** @type {Array<{ dir: string, rel: string }>} */
+  const stack = [{ dir: repoRootReal, rel: '' }];
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (!frame) break;
+    const { dir, rel } = frame;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir).sort();
+    } catch {
+      continue;
+    }
+    for (const name of entries) {
+      const full = path.join(dir, name);
+      const relNext = rel ? `${rel}/${name}` : name;
+      const isInstructionName = name === 'CLAUDE.md' || name === 'CLAUDE.local.md';
+      let lstat;
+      try {
+        lstat = fs.lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (lstat.isSymbolicLink()) {
+        if (isInstructionName) {
+          warnings.push({
+            category: 'claude_md_symlink',
+            target: full,
+            message: `Skipped ${relNext}: it is a symbolic link or junction.`,
+          });
+        }
+        continue;
+      }
+      if (lstat.isDirectory()) {
+        if (NESTED_SCAN_SKIP_DIRS.has(name)) continue;
+        stack.push({ dir: full, rel: relNext });
+        continue;
+      }
+      if (!lstat.isFile()) continue;
+      if (name === 'CLAUDE.md') {
+        if (rel === '') continue;
+        nested.push({ source: full, relPosix: relNext });
+      } else if (name === 'CLAUDE.local.md') {
+        local.push({ source: full, relPosix: relNext });
+      }
+    }
+  }
+  nested.sort((a, b) => a.relPosix.localeCompare(b.relPosix));
+  local.sort((a, b) => a.relPosix.localeCompare(b.relPosix));
+  return { nested, local };
+}
+
+/**
+ * Hook sources in a repository's .claude/settings.json and, unless it is
+ * gitignored, .claude/settings.local.json. Gitignored local settings hold
+ * machine-local hooks and are reported instead of copied into the repository.
+ * @param {string} repoRoot
+ * @param {string} repoRootReal
+ * @param {object[]} warnings
+ * @param {object[]} youCheck
+ */
+function collectRepoHookSources(repoRoot, repoRootReal, warnings, youCheck) {
+  const sources = [];
+  for (const relName of ['settings.json', 'settings.local.json']) {
+    const filePath = path.join(repoRoot, '.claude', relName);
+    const relFromRepo = `.claude/${relName}`;
+    if (!pathExists(filePath)) continue;
+    const contained = resolveContainedRealpath(repoRootReal, filePath);
+    if (!contained || !isRegularFile(contained)) continue;
+    const parsed = readJsonSafe(contained);
+    if (!parsed.ok || !parsed.data || typeof parsed.data !== 'object' || Array.isArray(parsed.data)) continue;
+    const hooks = parsed.data.hooks;
+    if (!hooks || typeof hooks !== 'object' || Array.isArray(hooks)) continue;
+    if (Object.keys(hooks).length === 0) continue;
+    if (relName === 'settings.local.json' && isIgnoredByGit(repoRoot, relFromRepo)) {
+      const item = {
+        category: 'project_hooks_local',
+        target: filePath,
+        message: `Hooks in ${relFromRepo} stay behind: the file is gitignored, so its hooks are local to this machine and are not copied into the repository's claude-project plugin. Port them into your own AGY hooks by hand if you want them in AGY.`,
+      };
+      warnings.push(item);
+      youCheck.push({ ...item });
+      continue;
+    }
+    sources.push({ source: relFromRepo, hooks });
+  }
+  return sources;
+}
 
 /**
  * @param {string[]} lines
@@ -58,8 +167,9 @@ function isSameFile(a, b) {
  * Project Assets (ONLY when --include-repos is passed)
  */
 export function planProjectAssets(ctx) {
-  const { agentsMdAppends, claudeJson, deferredRepoStayAgents, denySetLower, options, parity, paths,
-    skippedDenied, stageTextFile, unchangedItems, warnings, youCheck } = ctx;
+  const { agentsMdAppends, claudeJson, copiedPluginFiles, deferredRepoStayAgents, denySetLower,
+    knownSkillNames, options, parity, paths, skillReferences, skippedDenied, stageTextFile,
+    unchangedItems, warnings, youCheck } = ctx;
   const resolvedRepos = [];
   if (options.includeRepos) {
     const rawRepoCandidates = [];
@@ -255,6 +365,99 @@ export function planProjectAssets(ctx) {
         }
       }
 
+      // Nested CLAUDE.md files become glob-scoped rules; CLAUDE.local.md is
+      // wired only into a gitignored target, because it stays local.
+      const nestedClaude = discoverNestedClaudeInstructionFiles(repoRootReal, warnings);
+      for (const nestedMd of nestedClaude.nested) {
+        parity.claude_md.discovered += 1;
+        if (skipAgentsMdItself(nestedMd.source, nestedMd.relPosix)) continue;
+        const content = readUtf8Safe(nestedMd.source);
+        if (hasCircularAgentsReference(content)) {
+          warnings.push({
+            category: 'circular_include',
+            target: nestedMd.source,
+            message: `Skipped nested ${nestedMd.relPosix}: file already references AGENTS.md (circular-include guard).`,
+          });
+          continue;
+        }
+        const relDir = path.posix.dirname(nestedMd.relPosix);
+        const globs = [`**/${relDir}/**`];
+        const converted = convertRuleToAgyReference(nestedMd.relPosix, nestedMd.relPosix, content, { globs });
+        if (converted.byteSize > AGY_RULE_MAX_BYTES) {
+          warnings.push({
+            category: 'claude_md_size',
+            target: nestedMd.source,
+            message: `${nestedMd.source} is ${converted.byteSize} bytes, exceeding AGY 1.4.1+'s ${AGY_RULE_MAX_BYTES}-byte (24 KB) rule limit.`,
+          });
+        }
+        const baseRuleSlug = `claude-md-${safeSlug(relDir.replace(/\//g, '-'))}`;
+        const { slug: finalRuleSlug, collided } = allocateUniqueSlug(baseRuleSlug, usedRepoRuleSlugs);
+        if (collided) {
+          warnings.push({
+            category: 'rule_collision',
+            target: nestedMd.source,
+            message: `Nested CLAUDE.md "${nestedMd.relPosix}" collided with "${baseRuleSlug}"; written as ${finalRuleSlug}.md.`,
+          });
+        }
+        needsRepoProjectPlugin = true;
+        const st = stageTextFile(
+          path.join(repoProjectPluginDir, 'rules', `${finalRuleSlug}.md`),
+          converted.ruleMd,
+          'project_nested_claude_md',
+          `Create glob-scoped rule (${globs.join(', ')}) referencing nested ${nestedMd.relPosix}`
+        );
+        if (st === 'unchanged') parity.claude_md.unchanged += 1;
+        else parity.claude_md.planned += 1;
+      }
+      for (const localMd of nestedClaude.local) {
+        parity.claude_md.discovered += 1;
+        if (skipAgentsMdItself(localMd.source, localMd.relPosix)) continue;
+        const content = readUtf8Safe(localMd.source);
+        const relDir = path.posix.dirname(localMd.relPosix);
+        const isRoot = relDir === '.';
+        const globs = isRoot ? [] : [`**/${relDir}/**`];
+        const converted = convertRuleToAgyReference(localMd.relPosix, localMd.relPosix, content, { globs });
+        if (converted.hasCircularRef) {
+          warnings.push({
+            category: 'circular_include',
+            target: localMd.source,
+            message: `Skipped ${localMd.relPosix}: file already references AGENTS.md (circular-include guard).`,
+          });
+          continue;
+        }
+        if (converted.byteSize > AGY_RULE_MAX_BYTES) {
+          warnings.push({
+            category: 'claude_md_size',
+            target: localMd.source,
+            message: `${localMd.source} is ${converted.byteSize} bytes, exceeding AGY 1.4.1+'s ${AGY_RULE_MAX_BYTES}-byte (24 KB) rule limit.`,
+          });
+        }
+        const baseRuleSlug = isRoot ? 'claude-local-md' : `claude-md-${safeSlug(relDir.replace(/\//g, '-'))}-local`;
+        const { slug: finalRuleSlug } = allocateUniqueSlug(baseRuleSlug, usedRepoRuleSlugs);
+        const relTargetPosix = `.agents/plugins/claude-project/rules/${finalRuleSlug}.md`;
+        if (!isIgnoredByGit(repoRoot, relTargetPosix)) {
+          const item = {
+            category: 'claude_local_md',
+            target: localMd.source,
+            message: `CLAUDE.local.md at ${localMd.relPosix} was not wired into claude-project: it is local to this machine, and ${relTargetPosix} is not gitignored. Add ${relTargetPosix} to the repository's .gitignore (or point an AGY rule at ${localMd.relPosix} by hand), then run the migration again.`,
+          };
+          warnings.push(item);
+          youCheck.push({ ...item });
+          continue;
+        }
+        needsRepoProjectPlugin = true;
+        const st = stageTextFile(
+          path.join(repoProjectPluginDir, 'rules', `${finalRuleSlug}.md`),
+          converted.ruleMd,
+          'project_local_claude_md',
+          isRoot
+            ? `Create always_on rule referencing ${localMd.relPosix}`
+            : `Create glob-scoped rule (${globs.join(', ')}) referencing ${localMd.relPosix}`
+        );
+        if (st === 'unchanged') parity.claude_md.unchanged += 1;
+        else parity.claude_md.planned += 1;
+      }
+
       if (linesToEnsure.length > 0) {
         const agentsMdPath = resolveContainedDestination(repoRootReal, path.join(repoRoot, 'AGENTS.md'));
         if (!agentsMdPath) {
@@ -312,6 +515,98 @@ export function planProjectAssets(ctx) {
         }
       }
 
+      // Project Skills (<repo>/.claude/skills/<name>/SKILL.md) -> <repo>/.agents/plugins/claude-project/skills/<name>/
+      const repoSkillsDir = path.join(repoRoot, '.claude', 'skills');
+      if (pathExists(repoSkillsDir)) {
+        const repoSkillsReal = resolveContainedRealpath(repoRootReal, repoSkillsDir);
+        if (!repoSkillsReal) {
+          warnings.push({
+            category: 'skill_symlink',
+            target: repoSkillsDir,
+            message: 'Skipped external/escaping symlink for <repo>/.claude/skills pointing outside repository root.',
+          });
+        } else if (isDirectory(repoSkillsReal)) {
+          const visitedRepoSkillDirs = new Set([repoRootReal, repoSkillsReal]);
+          const repoSkillFiles = [];
+          walkSafeContainedDirectory(
+            repoSkillsReal,
+            repoSkillsReal,
+            '',
+            repoSkillFiles,
+            warnings,
+            visitedRepoSkillDirs,
+            'skill_symlink',
+            '<repo>/.claude/skills'
+          );
+          const skillsByName = new Map();
+          for (const sf of repoSkillFiles) {
+            const parts = sf.relPath.split('/');
+            if (parts.length < 2 || !parts[0]) continue;
+            const top = parts[0];
+            if (!skillsByName.has(top)) skillsByName.set(top, []);
+            skillsByName.get(top).push(sf);
+          }
+          for (const top of [...skillsByName.keys()].sort()) {
+            const skillFiles = skillsByName.get(top);
+            parity.skills.discovered += 1;
+            if (isDeniedName(top, denySetLower)) {
+              skippedDenied.push({
+                category: 'project_skill',
+                name: top,
+                source: repoSkillsDir,
+                reason: 'Excluded via self-delegation / recursive-import denylist.',
+              });
+              continue;
+            }
+            const skillMd = skillFiles.find((f) => f.relPath === `${top}/SKILL.md`);
+            if (!skillMd) {
+              warnings.push({
+                category: 'project_skill_missing_manifest',
+                target: path.join(repoSkillsReal, top),
+                message: `Project skill "${top}" has no SKILL.md and was not copied into claude-project.`,
+              });
+              continue;
+            }
+            if (knownSkillNames) knownSkillNames.add(top.toLowerCase());
+            usedRepoCmdSlugs.add(top.toLowerCase());
+            const parsedFm = parseFrontmatter(readUtf8Safe(skillMd.source));
+            const ignoredKeys = findClaudeOnlyFrontmatterKeys(parsedFm);
+            if (ignoredKeys.length > 0) {
+              warnings.push({
+                category: 'project_skill_frontmatter',
+                target: skillMd.source,
+                message: `Project skill "${top}" uses Claude-only frontmatter ignored by AGY: ${ignoredKeys.join(', ')}.`,
+              });
+            }
+            needsRepoProjectPlugin = true;
+            let changed = false;
+            for (const sf of skillFiles) {
+              const buf = fs.readFileSync(sf.source);
+              const hash = sha256Hex(buf);
+              const targetResolved = path.join(repoProjectPluginDir, 'skills', ...sf.relPath.split('/'));
+              if (isSameCopy(targetResolved, sf.source, hash)) {
+                unchangedItems.push({
+                  category: 'project_skill',
+                  target: targetResolved,
+                  detail: `Project skill file ${sf.relPath} already up to date`,
+                });
+              } else {
+                copiedPluginFiles.push({
+                  source: sf.source,
+                  target: targetResolved,
+                  sha256: hash,
+                  category: 'project_skill',
+                  detail: `Copy project skill ${sf.relPath} into claude-project/skills/${top}`,
+                });
+                changed = true;
+              }
+            }
+            if (changed) parity.skills.planned += 1;
+            else parity.skills.unchanged += 1;
+          }
+        }
+      }
+
       // Project Slash Commands (<repo>/.claude/commands/**/*.md -> <repo>/.agents/plugins/claude-project/skills/<slug>/SKILL.md)
       const repoCommandsDir = path.join(repoRoot, '.claude', 'commands');
       if (pathExists(repoCommandsDir)) {
@@ -354,6 +649,10 @@ export function planProjectAssets(ctx) {
             }
 
             const { slug: finalSlug, collided } = allocateUniqueSlug(baseSlug, usedRepoCmdSlugs);
+            if (knownSkillNames) {
+              knownSkillNames.add(finalSlug.toLowerCase());
+              knownSkillNames.add(rawSlug.toLowerCase());
+            }
             if (collided) {
               warnings.push({
                 category: 'project_command_collision',
@@ -442,7 +741,14 @@ export function planProjectAssets(ctx) {
                 message: `Project agent "${af.relPath}" collided with "${baseSlug}"; written as agents/${finalSlug}.md.`,
               });
             }
-            const converted = convertCustomAgentMarkdown(finalSlug, readUtf8Safe(af.source), af.source, warnings, youCheck);
+            const converted = convertCustomAgentMarkdown(
+              finalSlug,
+              readUtf8Safe(af.source),
+              af.source,
+              warnings,
+              youCheck,
+              { skillReferences }
+            );
             if (!converted) continue;
             needsRepoProjectPlugin = true;
             const st = stageTextFile(
@@ -455,6 +761,41 @@ export function planProjectAssets(ctx) {
             else parity.agents.planned += 1;
           }
         }
+      }
+
+      // Project hooks (<repo>/.claude/settings*.json) -> <repo>/.agents/plugins/claude-project/hooks.proposed.json (disabled)
+      const repoSettingsHookSources = collectRepoHookSources(repoRoot, repoRootReal, warnings, youCheck);
+      if (repoSettingsHookSources.length > 0) {
+        const convertedHooks = convertHooksObject(
+          repoSettingsHookSources,
+          warnings,
+          path.join(repoProjectPluginDir, 'hooks.proposed.json'),
+          { hookId: 'claude-project' }
+        );
+        parity.hooks.discovered += 1;
+        let hooksChanged = false;
+        if (convertedHooks.mapped) {
+          needsRepoProjectPlugin = true;
+          const st = stageTextFile(
+            path.join(repoProjectPluginDir, 'hooks.proposed.json'),
+            `${JSON.stringify(convertedHooks.mapped, null, 2)}\n`,
+            'project_hooks',
+            'Write disabled hooks.proposed.json for project settings hooks'
+          );
+          if (st !== 'unchanged') hooksChanged = true;
+        }
+        if (convertedHooks.unmapped) {
+          needsRepoProjectPlugin = true;
+          const st = stageTextFile(
+            path.join(repoProjectPluginDir, 'hooks.unmapped.proposed.json'),
+            `${JSON.stringify(convertedHooks.unmapped, null, 2)}\n`,
+            'project_hooks_unmapped',
+            'Write review-only hooks.unmapped.proposed.json for project settings hooks without an AGY event'
+          );
+          if (st !== 'unchanged') hooksChanged = true;
+        }
+        if (hooksChanged) parity.hooks.planned += 1;
+        else parity.hooks.unchanged += 1;
       }
 
       if (needsRepoProjectPlugin) {

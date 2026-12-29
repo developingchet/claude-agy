@@ -30,8 +30,8 @@ import { walkSafeContainedDirectory } from './plugin-discovery.mjs';
  * Standalone Skills (~/.claude/skills/) -> live entry in skills.json
  */
 export function planStandaloneSkills(ctx) {
-  const { claudeDirReal, claudeUserPluginDir, copiedPluginFiles, denySetLower, flags, parity, paths,
-    skippedDenied, stageJsonArrayPointer, unchangedItems, useJsonRegistry, warnings } = ctx;
+  const { claudeDirReal, claudeUserPluginDir, copiedPluginFiles, denySetLower, flags, knownSkillNames,
+    parity, paths, skippedDenied, stageJsonArrayPointer, unchangedItems, useJsonRegistry, warnings } = ctx;
   const claudeSkillsDir = path.join(paths.claudeDir, 'skills');
   if (isDirectory(claudeSkillsDir)) {
     const posixSkillsDir = toPosixPath(claudeSkillsDir);
@@ -67,6 +67,7 @@ export function planStandaloneSkills(ctx) {
 
       const skillMdPath = path.join(entryPath, 'SKILL.md');
       if (isRegularFile(skillMdPath)) {
+        if (knownSkillNames) knownSkillNames.add(entryName.toLowerCase());
         const parsedFm = parseFrontmatter(readUtf8Safe(skillMdPath));
         const ignoredKeys = findClaudeOnlyFrontmatterKeys(parsedFm);
         if (ignoredKeys.length > 0) {
@@ -164,8 +165,8 @@ export function planStandaloneSkills(ctx) {
 
 // Standalone slash commands (~/.claude/commands/**/*.md) become claude-user skills.
 export function planUserCommands(ctx) {
-  const { claudeDirReal, claudeUserPluginDir, denySetLower, flags, parity, paths, skippedDenied,
-    stageTextFile, usedUserCmdSlugs, warnings } = ctx;
+  const { claudeDirReal, claudeUserPluginDir, denySetLower, flags, knownSkillNames, parity, paths,
+    skippedDenied, stageTextFile, usedUserCmdSlugs, warnings } = ctx;
   const userCommandsDir = path.join(paths.claudeDir, 'commands');
   if (claudeDirReal && pathExists(userCommandsDir)) {
     const commandsReal = resolveContainedRealpath(claudeDirReal, userCommandsDir);
@@ -207,6 +208,10 @@ export function planUserCommands(ctx) {
         }
 
         const { slug: finalSlug, collided } = allocateUniqueSlug(baseSlug, usedUserCmdSlugs);
+        if (knownSkillNames) {
+          knownSkillNames.add(finalSlug.toLowerCase());
+          knownSkillNames.add(rawSlug.toLowerCase());
+        }
         if (collided) {
           warnings.push({
             category: 'standalone_command_collision',

@@ -141,5 +141,22 @@ export function buildPermissionsNotesMarkdown(rawBuckets, translated, applyPermi
     lines.push('');
   }
 
+  const managed = translated.managed_read_only;
+  if (managed && typeof managed === 'object') {
+    lines.push('## Managed Settings Rules (Read-Only)');
+    lines.push('');
+    lines.push('Claude Code managed settings define rules the organization enforces. They are listed in `proposed-permissions.json` under `managed_read_only` and are never merged into your user-wide AGY settings; configure equivalent AGY policy for the organization.');
+    lines.push('');
+    for (const bucket of ['allow', 'ask', 'deny']) {
+      for (const rule of Array.isArray(managed[bucket]) ? managed[bucket] : []) {
+        lines.push(`- [\`${bucket}\`] \`${rule}\``);
+      }
+    }
+    for (const item of Array.isArray(managed.unconvertible) ? managed.unconvertible : []) {
+      lines.push(`- [\`${item.bucket}\`] \`${item.rule}\` -> _(unconverted: ${item.reason})_`);
+    }
+    lines.push('');
+  }
+
   return `${lines.join('\n')}`;
 }

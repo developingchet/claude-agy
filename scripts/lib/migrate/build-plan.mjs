@@ -5,6 +5,7 @@
 
 import path from 'node:path';
 
+import { resolveAgentSkillReferences } from './asset-convert.mjs';
 import { createPlanContext } from './plan-context.mjs';
 import { finalizeMigrationPlan } from './plan-finalize.mjs';
 import { planCredentialsAndSessions, planCustomAgents } from './plan-local-state.mjs';
@@ -68,5 +69,6 @@ export function buildMigrationPlan(options = {}) {
     // A step returns the context fields it adds, or nothing.
     ctx = { ...ctx, .../** @type {Record<string, any> | undefined} */ (step(ctx)) };
   }
+  resolveAgentSkillReferences(ctx.skillReferences || [], ctx.knownSkillNames || new Set(), ctx.warnings);
   return finalizeMigrationPlan(ctx);
 }

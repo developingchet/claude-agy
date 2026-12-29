@@ -11,6 +11,7 @@ const ONLY_GROUPS = Object.freeze({
   skills: [
     'standalone_skill', 'skill_frontmatter', 'skill_missing_manifest', 'skill_symlink',
     'plugin_skill', 'plugin_skill_frontmatter', 'standalone_skills', 'plugin_skills_link',
+    'project_skill', 'project_skill_frontmatter', 'project_skill_missing_manifest',
   ],
   commands: [
     'standalone_command', 'standalone_command_frontmatter', 'standalone_command_syntax',
@@ -19,26 +20,35 @@ const ONLY_GROUPS = Object.freeze({
     'plugin_command_frontmatter', 'plugin_command_syntax', 'plugin_command_collision',
   ],
   rules: ['user_claude_rule', 'project_claude_rule', 'rule_collision', 'rule_symlink', 'claude_rule_size'],
-  claude_md: ['user_claude_md', 'project_claude_md', 'claude_md_size', 'circular_include'],
+  claude_md: [
+    'user_claude_md', 'project_claude_md', 'claude_md_size', 'circular_include',
+    'project_nested_claude_md', 'project_local_claude_md', 'claude_local_md', 'claude_md_symlink',
+  ],
   agents: [
     'custom_agent', 'custom_agents', 'project_agent', 'agent_link_frontmatter',
     'agent_collision', 'agent_symlink', 'custom_agents_link',
     'agent_field', 'agent_model', 'agent_tool', 'agent_tools_unmapped',
+    'plugin_agent', 'agent_skill_unresolved',
   ],
   mcp: [
     'mcp', 'mcp_servers', 'mcp_launcher', 'workspace_mcp', 'agy_mcp_config', 'plugin_mcp',
     'plugin_mcp_entry', 'plugin_mcp_support', 'mcp_collision', 'mcp_headers', 'mcp_secrets',
-    'mcp_private_server',
+    'mcp_private_server', 'mcp_disabled', 'mcp_not_approved',
   ],
   plugins: [
     'plugins', 'claude_plugin', 'native_plugin_import', 'plugin_skill', 'plugin_skills_link',
-    'plugin_command', 'plugin_hooks', 'plugin_mcp', 'plugin_mcp_entry', 'plugin_mcp_support',
-    'plugin_symlink', 'disabled_plugin', 'plugin_scope',
+    'plugin_command', 'plugin_hooks', 'plugin_hooks_unmapped', 'plugin_agent', 'plugin_mcp',
+    'plugin_mcp_entry', 'plugin_mcp_support', 'plugin_symlink', 'disabled_plugin', 'plugin_scope',
   ],
-  hooks: ['hooks', 'user_hooks', 'hooks_unmapped', 'plugin_hooks'],
+  hooks: [
+    'hooks', 'user_hooks', 'user_hooks_unmapped', 'hooks_unmapped', 'plugin_hooks',
+    'plugin_hooks_unmapped', 'project_hooks', 'project_hooks_unmapped', 'project_hooks_local',
+    'hooks_matcher_mcp', 'hooks_matcher_regex', 'hooks_matcher_unknown', 'hooks_matcher_dropped',
+    'hooks_handler_type',
+  ],
   permissions: [
     'permissions', 'permissions_proposed', 'permissions_notes', 'permissions_merge', 'permissions_widening',
-    'permissions_unenforced', 'permissions_project_allow',
+    'permissions_unenforced', 'permissions_project_allow', 'permissions_managed',
   ],
   memory: ['user_memory', 'user_memory_chunked', 'user_memory_collision', 'user_memory_symlink', 'private_auto_memory'],
   settings: ['settings', 'claude_settings', 'claude_json', 'agy_settings'],

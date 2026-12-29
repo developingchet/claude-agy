@@ -72,6 +72,9 @@ export function finalizeMigrationPlan(ctx) {
   for (const op of copiedPluginFiles) {
     const bits = executeBits(op.source);
     if (bits !== 0) op.execute_bits = bits;
+    const absolute = path.resolve(op.target);
+    const root = repoRootsReal.find((candidate) => isInsideRoot(candidate, absolute));
+    if (root) op.containment_root = root;
   }
 
   const refused = refusedDestinations([

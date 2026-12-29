@@ -1,26 +1,194 @@
 /**
  * Hook conversion. Claude hooks become strictly disabled hooks.proposed.json
- * documents, and hooks that a native import brings in are disabled the same way.
+ * documents in AGY's hooks.json shape (named hook definitions, matcher groups
+ * for tool events and flat handlers for the rest). Events AGY has no
+ * equivalent for go to a separate review document. Hooks a native import
+ * brings in are disabled the same way.
  */
 
 import path from 'node:path';
 
-import { HOOK_EVENT_MAP, TOOL_MATCHER_REPLACEMENTS } from './constants.mjs';
+import { AGENT_TOOL_MAP, HOOK_EVENT_MAP } from './constants.mjs';
 import { isDirectory, safeRealpath } from './fs-utils.mjs';
 import { walkSafeContainedDirectory } from './plugin-discovery.mjs';
 
-function mapClaudeToolMatcher(matcher) {
-  if (typeof matcher !== 'string') return matcher;
-  let mapped = matcher;
-  for (const [pattern, replacement] of TOOL_MATCHER_REPLACEMENTS) {
-    mapped = mapped.replace(pattern, replacement);
-  }
-  return mapped;
+// AGY expects matcher/hooks groups for these events and flat handler lists
+// for every other event.
+const TOOL_EVENT_NAMES = new Set(['PreToolUse', 'PostToolUse']);
+const AGY_EVENT_ORDER = Object.freeze([
+  'SessionStart',
+  'PreToolUse',
+  'PostToolUse',
+  'PreInvocation',
+  'PostInvocation',
+  'Stop',
+]);
+
+// Longest names first so MultiEdit is replaced before Edit and PowerShell
+// before any name it contains.
+const CLAUDE_TOOL_ENTRIES = Object.entries(AGENT_TOOL_MAP).sort((a, b) => b[0].length - a[0].length);
+const PLAIN_ALTERNATION_RE = /^[A-Za-z0-9_|\-\s]+$/;
+const MCP_SERVER_TOOL_RE = /^mcp__([A-Za-z0-9_-]+)__([A-Za-z0-9_-]+)$/;
+const MCP_SERVER_RE = /^mcp__([A-Za-z0-9_-]+)$/;
+
+/** @param {string} text */
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-export function convertHooksObject(rawHooksSources, warnings, targetLabel) {
-  const mappedHooks = {};
-  const unmappedHooks = {};
+/**
+ * @param {object[]} warnings
+ * @param {string} category
+ * @param {string} target
+ * @param {string} message
+ */
+function warn(warnings, category, target, message) {
+  warnings.push({ category, target, message });
+}
+
+// AGY names the standard MCP tool call_mcp_tool and eager tools
+// mcp_<server>_<tool>; Claude names them mcp__<server>__<tool>.
+/** @param {string} token @returns {string | null} */
+function mcpTokenToAgy(token) {
+  const exact = MCP_SERVER_TOOL_RE.exec(token);
+  if (exact) return `(?:call_mcp_tool|mcp_${exact[1]}_${exact[2]})`;
+  const server = MCP_SERVER_RE.exec(token);
+  if (server) return `(?:call_mcp_tool|mcp_${server[1]}_.*)`;
+  return null;
+}
+
+/**
+ * @param {string} text
+ * @param {((count: number) => void) | undefined} [onTranslate]
+ * @returns {string}
+ */
+function translateMcpRegex(text, onTranslate) {
+  let out = text;
+  let count = 0;
+  /** @param {RegExp} pattern @param {(...args: any[]) => string} replacer */
+  const replace = (pattern, replacer) => {
+    out = out.replace(pattern, (...args) => {
+      count += 1;
+      return replacer(...args);
+    });
+  };
+  replace(/(?<![A-Za-z0-9_])(?:mcp__\.\*|mcp__\.\+)/g, () => '(?:call_mcp_tool|mcp_.*)');
+  replace(/(?<![A-Za-z0-9_])mcp__([A-Za-z0-9_-]+)__(?:\.\*|\.\+|\*)/g, (_m, srv) => `(?:call_mcp_tool|mcp_${srv}_.*)`);
+  replace(/(?<![A-Za-z0-9_])mcp__([A-Za-z0-9_-]+)__([A-Za-z0-9_-]+)/g, (_m, srv, tool) => `(?:call_mcp_tool|mcp_${srv}_${tool})`);
+  replace(/(?<![A-Za-z0-9_])mcp__([A-Za-z0-9_-]+)(?![A-Za-z0-9_-])/g, (_m, srv) => `(?:call_mcp_tool|mcp_${srv}_.*)`);
+  if (count > 0 && onTranslate) onTranslate(count);
+  return out;
+}
+
+/**
+ * Translate a Claude tool-name matcher regex into AGY's tool names.
+ * @param {unknown} rawMatcher
+ * @param {object[]} warnings
+ * @param {string} targetLabel
+ */
+export function translateHookMatcher(rawMatcher, warnings, targetLabel) {
+  if (typeof rawMatcher !== 'string') return rawMatcher;
+  const matcher = rawMatcher.trim();
+  if (matcher === '' || matcher === '*') return matcher;
+
+  if (PLAIN_ALTERNATION_RE.test(matcher)) {
+    const mapped = [];
+    const seen = new Set();
+    let mcpChanged = false;
+    let unknown = [];
+    for (const rawToken of matcher.split('|').map((t) => t.trim()).filter(Boolean)) {
+      let token = rawToken;
+      if (token === '*') {
+        token = '*';
+      } else if (Object.prototype.hasOwnProperty.call(AGENT_TOOL_MAP, token)) {
+        token = AGENT_TOOL_MAP[token];
+      } else if (token.startsWith('mcp__')) {
+        const viaPattern = mcpTokenToAgy(token);
+        if (viaPattern) {
+          token = viaPattern;
+          mcpChanged = true;
+        } else {
+          unknown.push(rawToken);
+        }
+      } else {
+        unknown.push(rawToken);
+      }
+      if (!seen.has(token)) {
+        seen.add(token);
+        mapped.push(token);
+      }
+    }
+    for (const name of unknown) {
+      warn(warnings, 'hooks_matcher_unknown', targetLabel,
+        `Claude hook matcher tool "${name}" has no AGY equivalent and was left as written; AGY matches its own tool names, so it will not match.`);
+    }
+    if (mcpChanged) {
+      warn(warnings, 'hooks_matcher_mcp', targetLabel,
+        `Claude MCP matcher "${matcher}" was translated to "${mapped.join('|')}": Claude names MCP tools mcp__<server>__<tool>, while AGY uses call_mcp_tool and eager names mcp_<server>_<tool>. Review this matcher.`);
+    }
+    return mapped.join('|');
+  }
+
+  // A regular expression. Replace every name AGY knows and keep the rest of
+  // the expression; AGY's tool names and regex matching differ from Claude's.
+  let out = translateMcpRegex(matcher, (count) => {
+    warn(warnings, 'hooks_matcher_mcp', targetLabel,
+      `Claude MCP matcher "${matcher}" was translated mechanically (${count} MCP pattern(s)): AGY uses call_mcp_tool and eager names mcp_<server>_<tool>. Review the regex.`);
+  });
+  for (const [claudeName, agyName] of CLAUDE_TOOL_ENTRIES) {
+    out = out.replace(new RegExp(`\\b${escapeRegExp(claudeName)}\\b`, 'g'), agyName);
+  }
+  if (out !== matcher) {
+    warn(warnings, 'hooks_matcher_regex', targetLabel,
+      `Claude hook matcher regex "${matcher}" was translated mechanically to "${out}". AGY matches a different tool-name set, so review the regex and the tool names.`);
+  } else {
+    warn(warnings, 'hooks_matcher_regex', targetLabel,
+      `Claude hook matcher regex "${matcher}" names no tool AGY knows and was kept as written; AGY matches its own tool names.`);
+  }
+  return out;
+}
+
+/** @param {Record<string, any>} entry @returns {Record<string, any>[]} */
+function handlersOf(entry) {
+  if (Array.isArray(entry.hooks)) {
+    return entry.hooks.filter((h) => h && typeof h === 'object' && !Array.isArray(h));
+  }
+  // Some hooks files write the handler directly instead of wrapping it.
+  if (typeof entry.command === 'string' || typeof entry.type === 'string') return [entry];
+  return [];
+}
+
+/**
+ * @param {Record<string, any>} handler
+ * @param {object[]} warnings
+ * @param {string} targetLabel
+ * @returns {Record<string, any>}
+ */
+function normalizeHandler(handler, warnings, targetLabel) {
+  const copy = JSON.parse(JSON.stringify(handler));
+  delete copy.enabled;
+  if (typeof copy.type === 'string' && copy.type && copy.type !== 'command') {
+    warn(warnings, 'hooks_handler_type', targetLabel,
+      `Claude hook handler type "${copy.type}" is not supported by AGY (only "command"); it is kept in the proposal for review but will not run.`);
+  }
+  return copy;
+}
+
+/**
+ * Convert Claude hook event maps into a disabled AGY hooks.proposed.json
+ * document and, separately, a review document for events AGY does not have.
+ * @param {Array<{ source: string, hooks: Record<string, any> }>} rawHooksSources
+ * @param {object[]} warnings
+ * @param {string} targetLabel
+ * @param {{ hookId?: string }} [options]
+ * @returns {{ mapped: Record<string, any> | null, unmapped: Record<string, any> | null, convertedCount: number, unmappedCount: number }}
+ */
+export function convertHooksObject(rawHooksSources, warnings, targetLabel, options = {}) {
+  const hookId = options.hookId || 'claude-user';
+  /** @type {Map<string, any[]>} */
+  const mappedEvents = new Map();
+  /** @type {Record<string, any[]>} */
+  const unmappedEvents = {};
   let totalConverted = 0;
   let totalUnmapped = 0;
 
@@ -28,45 +196,39 @@ export function convertHooksObject(rawHooksSources, warnings, targetLabel) {
     if (!hooks || typeof hooks !== 'object' || Array.isArray(hooks)) continue;
 
     for (const [eventName, entries] of Object.entries(hooks)) {
+      if (eventName === 'enabled' || eventName === '_warning') continue;
       const list = Array.isArray(entries) ? entries : [entries];
       const agyEvent = HOOK_EVENT_MAP[eventName];
 
       for (const rawEntry of list) {
-        if (!rawEntry || typeof rawEntry !== 'object') continue;
-        const entryCopy = JSON.parse(JSON.stringify(rawEntry));
-        const originalMatcher = typeof entryCopy.matcher === 'string' ? entryCopy.matcher : undefined;
-        const mappedMatcher = originalMatcher !== undefined ? mapClaudeToolMatcher(originalMatcher) : undefined;
-
-        /** @type {Record<string, any>} */
-        const proposedEntry = {
-          enabled: false,
-          source,
-          ...(mappedMatcher !== undefined ? { matcher: mappedMatcher } : {}),
-          ...(originalMatcher !== undefined && originalMatcher !== mappedMatcher
-            ? { original_matcher: originalMatcher }
-            : {}),
-          ...(agyEvent && agyEvent !== eventName ? { original_event: eventName } : {}),
-        };
-
-        if (Array.isArray(entryCopy.hooks)) {
-          proposedEntry.hooks = entryCopy.hooks.map((h) =>
-            h && typeof h === 'object' ? { ...h, enabled: false } : h
-          );
-        } else {
-          for (const [k, v] of Object.entries(entryCopy)) {
-            if (k !== 'matcher' && k !== 'enabled') {
-              proposedEntry[k] = v;
-            }
-          }
-        }
+        if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue;
+        const handlers = handlersOf(rawEntry);
+        if (handlers.length === 0) continue;
 
         if (agyEvent) {
-          if (!mappedHooks[agyEvent]) mappedHooks[agyEvent] = [];
-          mappedHooks[agyEvent].push(proposedEntry);
+          if (TOOL_EVENT_NAMES.has(agyEvent)) {
+            const rawMatcher = typeof rawEntry.matcher === 'string' ? rawEntry.matcher : '*';
+            const matcher = translateHookMatcher(rawMatcher, warnings, targetLabel);
+            const group = {
+              matcher,
+              hooks: handlers.map((h) => normalizeHandler(h, warnings, targetLabel)),
+            };
+            mappedEvents.set(agyEvent, [...(mappedEvents.get(agyEvent) || []), group]);
+          } else {
+            const matcher = typeof rawEntry.matcher === 'string' ? rawEntry.matcher.trim() : '';
+            if (matcher && matcher !== '*') {
+              warn(warnings, 'hooks_matcher_dropped', targetLabel,
+                `Claude matcher "${matcher}" on ${eventName} was dropped: AGY runs ${agyEvent} handlers as a flat list without a matcher.`);
+            }
+            const flat = mappedEvents.get(agyEvent) || [];
+            for (const h of handlers) flat.push(normalizeHandler(h, warnings, targetLabel));
+            mappedEvents.set(agyEvent, flat);
+          }
           totalConverted += 1;
         } else {
-          if (!unmappedHooks[eventName]) unmappedHooks[eventName] = [];
-          unmappedHooks[eventName].push(proposedEntry);
+          const copy = JSON.parse(JSON.stringify(rawEntry));
+          copy._source = source;
+          unmappedEvents[eventName] = [...(unmappedEvents[eventName] || []), copy];
           totalUnmapped += 1;
         }
       }
@@ -74,85 +236,121 @@ export function convertHooksObject(rawHooksSources, warnings, targetLabel) {
   }
 
   if (totalConverted === 0 && totalUnmapped === 0) {
-    return null;
+    return { mapped: null, unmapped: null, convertedCount: 0, unmappedCount: 0 };
   }
 
-  warnings.push({
-    category: 'hooks',
-    target: targetLabel,
-    message:
-      'Hooks are NEVER auto-enabled. Written strictly disabled ("enabled": false) to hooks.proposed.json. Claude hook scripts use snake_case payloads + exit code 2 to block, whereas AGY hooks use camelCase payloads + exit code 0 JSON decisions and fail open on non-zero exit.',
-  });
-
+  if (totalConverted > 0) {
+    warnings.push({
+      category: 'hooks',
+      target: targetLabel,
+      message:
+        'Hooks are NEVER auto-enabled. Written strictly disabled ("enabled": false) to hooks.proposed.json under a named hook definition. Claude hook scripts use snake_case payloads + exit code 2 to block, whereas AGY hooks use camelCase payloads + exit code 0 JSON decisions and fail open on non-zero exit.',
+    });
+  }
   if (totalUnmapped > 0) {
     warnings.push({
       category: 'hooks_unmapped',
       target: targetLabel,
-      message: `Unmapped Claude hook event(s) (${Object.keys(unmappedHooks).join(', ')}) have no direct AGY event mapping and were placed under "unmapped_hooks" (disabled).`,
+      message: `Unmapped Claude hook event(s) (${Object.keys(unmappedEvents).sort().join(', ')}) have no AGY event and were written to hooks.unmapped.proposed.json for manual review.`,
     });
   }
 
-  const payload = {
-    enabled: false,
-    _warning:
-      'DISABLED PROPOSAL ONLY. Do not rename to hooks.json until scripts are ported from Claude Code (snake_case + exit-2 blocking) to AGY (camelCase + exit-0 JSON; non-zero exits fail open).',
-    hooks: mappedHooks,
-  };
+  /** @type {Record<string, any> | null} */
+  let mapped = null;
+  if (totalConverted > 0) {
+    /** @type {Record<string, any>} */
+    const hookBody = { enabled: false };
+    for (const eventName of AGY_EVENT_ORDER) {
+      if (mappedEvents.has(eventName)) hookBody[eventName] = mappedEvents.get(eventName);
+    }
+    for (const [eventName, entries] of mappedEvents) {
+      if (!AGY_EVENT_ORDER.includes(eventName)) hookBody[eventName] = entries;
+    }
+    mapped = {
+      _warning:
+        'DISABLED PROPOSAL ONLY. Do not rename to hooks.json until every handler is ported from Claude Code (snake_case payloads and exit-2 blocking) to AGY (camelCase payloads and exit-0 JSON decisions; non-zero exits fail open).',
+      [hookId]: hookBody,
+    };
+  }
+
+  /** @type {Record<string, any> | null} */
+  let unmapped = null;
   if (totalUnmapped > 0) {
-    payload.unmapped_hooks = unmappedHooks;
+    /** @type {Record<string, any>} */
+    const sortedUnmapped = {};
+    for (const eventName of Object.keys(unmappedEvents).sort()) sortedUnmapped[eventName] = unmappedEvents[eventName];
+    unmapped = {
+      _warning:
+        'REVIEW ONLY. These Claude hook events have no AGY hook event and are not loaded by AGY; port or remove them by hand.',
+      [hookId]: { enabled: false, ...sortedUnmapped },
+    };
   }
 
-  return payload;
+  return { mapped, unmapped, convertedCount: totalConverted, unmappedCount: totalUnmapped };
 }
 
-function disableImportedHooksDoc(rawDoc) {
-  const disableHookList = (list) => {
-    const arr = Array.isArray(list) ? list : [list];
-    return arr.map((item) => {
-      if (!item || typeof item !== 'object') return item;
-      const copy = { ...item, enabled: false };
-      if (Array.isArray(copy.hooks)) {
-        copy.hooks = copy.hooks.map((h) => (h && typeof h === 'object' ? { ...h, enabled: false } : h));
-      }
-      return copy;
+/** @param {any} entry @returns {any} */
+function stripEntryEnabled(entry) {
+  if (!entry || typeof entry !== 'object') return entry;
+  const copy = JSON.parse(JSON.stringify(entry));
+  delete copy.enabled;
+  if (Array.isArray(copy.hooks)) {
+    copy.hooks = copy.hooks.map((h) => {
+      if (!h || typeof h !== 'object') return h;
+      delete h.enabled;
+      return h;
     });
-  };
-
-  const sourceHooks =
-    rawDoc && typeof rawDoc === 'object' && rawDoc.hooks && typeof rawDoc.hooks === 'object' && !Array.isArray(rawDoc.hooks)
-      ? rawDoc.hooks
-      : rawDoc && typeof rawDoc === 'object' && !Array.isArray(rawDoc)
-        ? rawDoc
-        : {};
-
-  const disabledHooks = {};
-  for (const [eventName, entries] of Object.entries(sourceHooks)) {
-    if (eventName === 'enabled' || eventName === '_warning') continue;
-    disabledHooks[eventName] = disableHookList(entries);
   }
-
-  return {
-    enabled: false,
-    _warning:
-      'DISABLED PROPOSAL ONLY (post-processed from `agy plugin import claude`). Review and verify hook scripts before enabling.',
-    hooks: disabledHooks,
-  };
+  return copy;
 }
 
-export function mergeDisabledHooksDocs(docs) {
-  const mergedHooks = {};
+/** @param {any} rawDoc @returns {Record<string, any[]>} */
+function eventsFromImportedDoc(rawDoc) {
+  /** @type {Record<string, any[]>} */
+  const events = {};
+  /** @param {string} name @param {any[]} entries */
+  const add = (name, entries) => {
+    if (!Array.isArray(entries)) return;
+    events[name] = [...(events[name] || []), ...entries.map(stripEntryEnabled)];
+  };
+  if (!rawDoc || typeof rawDoc !== 'object' || Array.isArray(rawDoc)) return events;
+  if (rawDoc.hooks && typeof rawDoc.hooks === 'object' && !Array.isArray(rawDoc.hooks)) {
+    for (const [name, entries] of Object.entries(rawDoc.hooks)) {
+      if (name === 'enabled' || name === '_warning') continue;
+      add(name, Array.isArray(entries) ? entries : [entries]);
+    }
+    return events;
+  }
+  for (const [name, value] of Object.entries(rawDoc)) {
+    if (name === 'enabled' || name === '_warning') continue;
+    if (Array.isArray(value)) {
+      add(name, value);
+    } else if (value && typeof value === 'object') {
+      for (const [eventName, entries] of Object.entries(value)) {
+        if (eventName === 'enabled' || eventName === '_warning') continue;
+        add(eventName, Array.isArray(entries) ? entries : [entries]);
+      }
+    }
+  }
+  return events;
+}
+
+/**
+ * @param {any[]} docs
+ * @param {string} [hookId]
+ */
+export function mergeDisabledHooksDocs(docs, hookId = 'claude-plugin') {
+  /** @type {Record<string, any[]>} */
+  const mergedEvents = {};
   for (const rawDoc of docs) {
-    const disabled = disableImportedHooksDoc(rawDoc);
-    for (const [eventName, entries] of Object.entries(disabled.hooks || {})) {
-      if (!mergedHooks[eventName]) mergedHooks[eventName] = [];
-      mergedHooks[eventName].push(...entries);
+    for (const [eventName, entries] of Object.entries(eventsFromImportedDoc(rawDoc))) {
+      mergedEvents[eventName] = [...(mergedEvents[eventName] || []), ...entries];
     }
   }
   return {
-    enabled: false,
     _warning:
       'DISABLED PROPOSAL ONLY (post-processed from `agy plugin import claude`). Review and verify hook scripts before enabling.',
-    hooks: mergedHooks,
+    [hookId]: { enabled: false, ...mergedEvents },
   };
 }
 
@@ -173,6 +371,7 @@ export function isHookConfigPath(filePath) {
 export function isImportedHookFilePath(relPosix, customHookRelPaths) {
   const lowerRel = relPosix.toLowerCase();
   if (lowerRel === 'hooks.proposed.json') return false;
+  if (lowerRel === 'hooks.unmapped.proposed.json') return false;
   if (lowerRel === 'hooks.json') return true;
   if (lowerRel.startsWith('hooks/') && lowerRel.endsWith('.json')) return true;
   if (path.posix.basename(lowerRel).endsWith('.hooks.json')) return true;

@@ -15,7 +15,53 @@ import {
   safeRealpath,
   toPosixPath,
 } from './fs-utils.mjs';
-import { buildExcludeList, resolveRuntimePaths } from './path-guard.mjs';
+import { buildExcludeList, resolveRuntimePaths, validateCliPath } from './path-guard.mjs';
+
+/**
+ * Where Claude Code keeps its managed (organization) settings on a platform,
+ * the same locations client enforcement reads.
+ * @param {Record<string, string | undefined>} [env]
+ * @param {NodeJS.Platform} [platform]
+ * @returns {string}
+ */
+export function managedSettingsPathFor(env = process.env, platform = process.platform) {
+  if (platform === 'win32') {
+    const entry = Object.entries(env).find(([key]) => key.toLowerCase() === 'programdata');
+    const raw = entry ? entry[1] : '';
+    const programData = typeof raw === 'string' && raw.trim() ? raw.trim() : 'C:\\ProgramData';
+    return path.win32.resolve(programData, 'ClaudeCode', 'managed-settings.json');
+  }
+  if (platform === 'darwin') return '/Library/Application Support/ClaudeCode/managed-settings.json';
+  return '/etc/claude-code/managed-settings.json';
+}
+
+// Managed settings are read-only: read for reporting and translation, never
+// written. A --home override is an isolated/test profile and skips the host's
+// system-wide managed file; an explicit managedSettingsPath option is for
+// callers that know the file.
+function loadManagedSettings(options, paths, warnings, unreadableSources) {
+  /** @type {string | null} */
+  let managedPath = null;
+  if (typeof options.managedSettingsPath === 'string' && options.managedSettingsPath.trim()) {
+    managedPath = validateCliPath(options.managedSettingsPath, 'managed-settings');
+  } else if (!paths.homeOverridden) {
+    managedPath = managedSettingsPathFor(process.env, process.platform);
+  }
+  if (!managedPath || !isRegularFile(managedPath)) return null;
+  const parsed = readJsonSafe(managedPath);
+  if (parsed.ok && parsed.data && typeof parsed.data === 'object' && !Array.isArray(parsed.data)) {
+    return { path: managedPath, label: 'Claude managed settings', scope: 'managed', data: parsed.data };
+  }
+  if (!parsed.ok) {
+    unreadableSources.push(managedPath);
+    warnings.push({
+      category: 'settings',
+      target: managedPath,
+      message: `Failed to parse Claude managed settings: ${parsed.error}`,
+    });
+  }
+  return null;
+}
 
 function createParityCounters() {
   return {
@@ -258,6 +304,7 @@ export function createPlanContext(options) {
   const unreadableSources = []; // Claude Code files that name other sources and could not be parsed
   const claudeJson = readClaudeJson(paths, warnings, unreadableSources);
   const loadedSettings = loadUserSettings(paths, warnings, unreadableSources);
+  const managedSettings = loadManagedSettings(options, paths, warnings, unreadableSources);
 
   return {
     options,
@@ -292,7 +339,10 @@ export function createPlanContext(options) {
     stageJsonArrayPointer: createJsonPointerStager({ excludeList, warnings, unchangedItems, jsonMerges }),
     claudeJson,
     loadedSettings,
+    managedSettings,
     enabledPluginsMap: mergeEnabledPlugins(loadedSettings),
     existingAgyServerNames: readExistingAgyServerNames(paths, warnings),
+    knownSkillNames: new Set(),
+    skillReferences: [],
   };
 }

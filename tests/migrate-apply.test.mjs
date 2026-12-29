@@ -151,9 +151,10 @@ test('migrate 3: full --apply, asset transformations, isolated backups on re-run
     assert.equal(fs.existsSync(plugAHooksProposed), true);
     assert.equal(fs.existsSync(path.join(pluginsDir, 'claude-helper-mkt-a', 'hooks.json')), false);
     const plugAHooks = JSON.parse(fs.readFileSync(plugAHooksProposed, 'utf8'));
-    assert.equal(plugAHooks.enabled, false);
-    assert.equal(plugAHooks.hooks.PreToolUse[0].enabled, false);
-    assert.equal(plugAHooks.hooks.PreToolUse[0].matcher, 'run_command');
+    const plugAHookDef = plugAHooks['claude-helper-mkt-a'];
+    assert.equal(plugAHookDef.enabled, false);
+    assert.equal(plugAHookDef.PreToolUse[0].matcher, 'run_command');
+    assert.equal(plugAHookDef.PreToolUse[0].hooks[0].command, 'echo check');
 
     assert.ok((applied.json?.stays_behind ?? []).some((s) => s.category === 'disabled_plugin' && s.name === 'disabled-plug@mkt-a'));
     assert.ok((applied.json?.skipped_denied ?? []).some((s) => s.category === 'claude_plugin' && s.name === 'claude-agy@mkt-a'));
@@ -164,10 +165,14 @@ test('migrate 3: full --apply, asset transformations, isolated backups on re-run
     assert.equal(fs.existsSync(userHooksPath), true);
     assert.equal(fs.existsSync(path.join(pluginsDir, 'claude-user', 'hooks.json')), false);
     const userHooks = JSON.parse(fs.readFileSync(userHooksPath, 'utf8'));
-    assert.equal(userHooks.enabled, false);
-    assert.equal(userHooks.hooks.PreToolUse[0].matcher, 'run_command');
-    assert.equal(userHooks.hooks.PreInvocation[0].matcher, 'edit_file');
-    assert.ok(userHooks.unmapped_hooks?.Notification?.length === 1);
+    assert.equal(userHooks['claude-user'].enabled, false);
+    assert.equal(userHooks['claude-user'].PreToolUse[0].matcher, 'run_command');
+    assert.equal(userHooks['claude-user'].PreInvocation[0].command, 'echo submit');
+    const userUnmappedHooksPath = path.join(pluginsDir, 'claude-user', 'hooks.unmapped.proposed.json');
+    assert.equal(fs.existsSync(userUnmappedHooksPath), true);
+    const userUnmappedHooks = JSON.parse(fs.readFileSync(userUnmappedHooksPath, 'utf8'));
+    assert.equal(userUnmappedHooks['claude-user'].enabled, false);
+    assert.equal(userUnmappedHooks['claude-user'].Notification.length, 1);
 
     const notesPath = path.join(pluginsDir, 'claude-user', 'MIGRATION_NOTES.md');
     assert.equal(fs.existsSync(notesPath), true);

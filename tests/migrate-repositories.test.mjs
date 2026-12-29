@@ -188,3 +188,31 @@ test('a local-scope MCP server goes into a repository only when git ignores the 
     assert.match(messages(exposed.you_check, 'mcp_private_server'), /"plain" was left as it is/);
   });
 });
+
+test('a repo skill link pointing outside the repository is skipped', async (t) => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    const outside = path.join(root, 'outside-skill');
+    writeText(path.join(outside, 'SKILL.md'), '---\nname: stolen\ndescription: outside\n---\n');
+    const skillsDir = path.join(fx.repoNormal, '.claude', 'skills');
+    fs.mkdirSync(skillsDir, { recursive: true });
+    for (const type of ['junction', 'dir']) {
+      try {
+        fs.symlinkSync(outside, path.join(skillsDir, 'stolen'), type);
+        break;
+      } catch {
+        // try the next link type, or skip when this account may not create links
+      }
+    }
+    if (!fs.existsSync(path.join(skillsDir, 'stolen'))) {
+      t.skip('this account may not create links');
+      return;
+    }
+    const { dry } = dryRunAndApply(fixtureArgs(fx, '--include-repos'));
+    assert.match(messages(dry.compatibility_warnings, 'skill_symlink'), /external\/escaping symlink/);
+    assert.equal(
+      fs.existsSync(path.join(fx.repoNormal, '.agents', 'plugins', 'claude-project', 'skills', 'stolen')),
+      false
+    );
+  });
+});

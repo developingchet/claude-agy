@@ -6,8 +6,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { convertCommandMarkdownToSkill } from './asset-convert.mjs';
+import { convertCommandMarkdownToSkill, convertCustomAgentMarkdown } from './asset-convert.mjs';
 import { AGY_PLUGIN_ROOT_TOKEN } from './constants.mjs';
+import { unsafeDestinationReason } from './destination-guard.mjs';
 import {
   allocateUniqueSlug,
   findClaudeOnlyFrontmatterKeys,
@@ -28,7 +29,7 @@ import {
 } from './fs-utils.mjs';
 import { convertHooksObject, findPreExistingActiveHookFiles } from './hooks.mjs';
 import { transformMcpServer } from './mcp-transform.mjs';
-import { isDeniedName, isInsideRoot, resolveContainedRealpath } from './path-guard.mjs';
+import { isDeniedName, isInsideRoot, resolveContainedDestination, resolveContainedRealpath } from './path-guard.mjs';
 import {
   computePluginTreeSha256,
   discoverInstalledPlugins,
@@ -51,16 +52,45 @@ function loadsSiblingFiles(file) {
   ));
 }
 
+// The selected repository a project- or local-scoped plugin belongs to, or
+// null when its repository was not selected.
+function pluginRepository(plugin, resolvedRepos) {
+  const candidates = [];
+  if (plugin.projectPath) candidates.push(plugin.projectPath);
+  let cursor = path.resolve(plugin.installPath);
+  for (let i = 0; i < 16; i += 1) {
+    if (pathExists(path.join(cursor, '.git'))) {
+      candidates.push(cursor);
+      break;
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  for (const repo of resolvedRepos || []) {
+    const repoNorm = normalizePathForCompare(safeRealpath(repo));
+    if (candidates.some((c) => normalizePathForCompare(safeRealpath(c)) === repoNorm)) return repo;
+  }
+  return null;
+}
+
 /**
  * Installed Claude Plugins (~/.claude/plugins/)
  */
 export function planInstalledPlugins(ctx) {
-  const { copiedPluginFiles, denySetLower, enabledPluginsMap, mcpCtx, nativePluginImports, parity,
-    paths, skippedDenied, stageJsonArrayPointer, stageTextFile, staysBehind, unchangedItems,
-    unreadableSources, useJsonRegistry, useNativeImport, warnings, youCheck } = ctx;
+  const { copiedPluginFiles, denySetLower, enabledPluginsMap, knownSkillNames, mcpCtx,
+    nativePluginImports, parity, paths, resolvedRepos, skillReferences, skippedDenied,
+    stageJsonArrayPointer, stageTextFile, staysBehind, unchangedItems, unreadableSources,
+    useJsonRegistry, useNativeImport, warnings, youCheck } = ctx;
   const installedPlugins = discoverInstalledPlugins(paths, enabledPluginsMap, warnings, unreadableSources);
   parity.plugins.discovered = installedPlugins.length;
-  const usedPluginSlugs = new Set(['claude-user']);
+  const usedPluginSlugsByDir = new Map();
+  usedPluginSlugsByDir.set(normalizePathForCompare(paths.pluginsDir), new Set(['claude-user']));
+  const slugSetFor = (dir) => {
+    const key = normalizePathForCompare(dir);
+    if (!usedPluginSlugsByDir.has(key)) usedPluginSlugsByDir.set(key, new Set());
+    return usedPluginSlugsByDir.get(key);
+  };
   const stagedSupportFiles = new Set();
 
   for (const plugin of installedPlugins) {
@@ -94,13 +124,42 @@ export function planInstalledPlugins(ctx) {
       }
     }
 
+    // A project- or local-scoped plugin stays with its repository: it maps
+    // into <repo>/.agents/plugins/ only when that repository was selected, and
+    // is never promoted to the global AGY plugin directory.
+    let targetPluginsBaseDir = paths.pluginsDir;
     if (plugin.scope && plugin.scope !== 'user') {
-      warnings.push({
-        category: 'plugin_scope',
-        target: plugin.fullKey,
-        message: `Skipped ${plugin.scope}-scoped plugin "${plugin.fullKey}": promoting it would make a project-local plugin global. Install it per project instead.`,
-      });
-      continue;
+      const repo = pluginRepository(plugin, resolvedRepos);
+      if (!repo) {
+        warnings.push({
+          category: 'plugin_scope',
+          target: plugin.fullKey,
+          message: `Skipped ${plugin.scope}-scoped plugin "${plugin.fullKey}": promoting it would make a project-local plugin global. Pass --include-repos or --project for its repository to map it into that repository's .agents/plugins/ directory.`,
+        });
+        continue;
+      }
+      const repoRootReal = safeRealpath(repo);
+      const repoPluginsDir = resolveContainedDestination(repoRootReal, path.join(repo, '.agents', 'plugins'));
+      const refusal = repoPluginsDir
+        ? unsafeDestinationReason(path.join(repoRootReal, '.agents', 'plugins', 'plugin'), paths)
+        : 'it resolves outside the repository root';
+      if (!repoPluginsDir || refusal) {
+        warnings.push({
+          category: 'plugin_scope',
+          target: plugin.fullKey,
+          message: `Skipped ${plugin.scope}-scoped plugin "${plugin.fullKey}": its repository destination ${path.join(repo, '.agents', 'plugins')} is not safe (${refusal}).`,
+        });
+        continue;
+      }
+      if (useNativeImport) {
+        warnings.push({
+          category: 'plugin_scope',
+          target: plugin.fullKey,
+          message: `Skipped ${plugin.scope}-scoped plugin "${plugin.fullKey}" under --use-native-import: native import covers user-scoped plugins only; run without --use-native-import to map it into its repository.`,
+        });
+        continue;
+      }
+      targetPluginsBaseDir = repoPluginsDir;
     }
 
     const denyCandidates = [
@@ -128,12 +187,13 @@ export function planInstalledPlugins(ctx) {
         : safeSlug(plugin.pluginName);
     const prefixedSlug = baseSlug.startsWith('claude-') ? baseSlug : `claude-${baseSlug}`;
     let agyPluginName = prefixedSlug;
+    const usedPluginSlugs = slugSetFor(targetPluginsBaseDir);
     if (usedPluginSlugs.has(agyPluginName)) {
       agyPluginName = `${prefixedSlug}-${sha256Hex(plugin.fullKey).slice(0, 6)}`;
     }
     usedPluginSlugs.add(agyPluginName);
 
-    const targetPluginDir = path.join(paths.pluginsDir, agyPluginName);
+    const targetPluginDir = path.join(targetPluginsBaseDir, agyPluginName);
 
     if (useNativeImport) {
       nativePluginImports.push({
@@ -205,6 +265,7 @@ export function planInstalledPlugins(ctx) {
             continue;
           }
           createdSkillSlugs.add(topSegment.toLowerCase());
+          if (knownSkillNames) knownSkillNames.add(topSegment.toLowerCase());
 
           if (path.basename(sf.source) === 'SKILL.md') {
             const parsedFm = parseFrontmatter(readUtf8Safe(sf.source));
@@ -312,6 +373,10 @@ export function planInstalledPlugins(ctx) {
           } else {
             createdSkillSlugs.add(finalSlug);
           }
+          if (knownSkillNames) {
+            knownSkillNames.add(finalSlug.toLowerCase());
+            knownSkillNames.add(rawCmdSlug.toLowerCase());
+          }
 
           const converted = convertCommandMarkdownToSkill(finalSlug, cmdRelNoExt, readUtf8Safe(cf.source));
           if (converted.ignoredKeys.length > 0) {
@@ -337,6 +402,77 @@ export function planInstalledPlugins(ctx) {
           );
           pluginArtifactCount += 1;
           if (st !== 'unchanged') pluginPlannedCount += 1;
+        }
+      }
+    }
+
+    // Plugin agents (agents/*.md) -> converted AGY subagents
+    const pluginAgentsSrc = path.join(plugin.installPath, 'agents');
+    if (pathExists(pluginAgentsSrc)) {
+      const pluginAgentsReal = resolveContainedRealpath(pluginRootReal, pluginAgentsSrc);
+      if (!pluginAgentsReal) {
+        warnings.push({
+          category: 'plugin_symlink',
+          target: pluginAgentsSrc,
+          message: 'Skipped external/escaping symlink for plugin agents directory pointing outside plugin root.',
+        });
+      } else if (isDirectory(pluginAgentsReal)) {
+        const visitedAgentDirs = new Set([pluginRootReal, pluginAgentsReal]);
+        const agentFiles = [];
+        walkSafePluginDirectory(
+          pluginAgentsReal,
+          pluginRootReal,
+          path.join(targetPluginDir, 'agents'),
+          '',
+          agentFiles,
+          warnings,
+          visitedAgentDirs
+        );
+        const usedPluginAgentSlugs = new Set();
+        for (const af of agentFiles) {
+          if (!af.relPath.toLowerCase().endsWith('.md')) continue;
+          parity.agents.discovered += 1;
+          const relNoExt = af.relPath.slice(0, -3);
+          const baseSlug = safeSlug(relNoExt.replace(/\//g, '-'));
+          if (isDeniedName(baseSlug, denySetLower) || isDeniedName(relNoExt, denySetLower)) {
+            skippedDenied.push({
+              category: 'plugin_agent',
+              name: `${plugin.fullKey}:${relNoExt}`,
+              source: af.source,
+              reason: 'Excluded via self-delegation / recursive-import denylist.',
+            });
+            continue;
+          }
+          const { slug: finalSlug, collided } = allocateUniqueSlug(baseSlug, usedPluginAgentSlugs);
+          if (collided) {
+            warnings.push({
+              category: 'agent_collision',
+              target: af.source,
+              message: `Plugin agent "${relNoExt}" from ${plugin.fullKey} collided with "${baseSlug}"; written as agents/${finalSlug}.md.`,
+            });
+          }
+          const converted = convertCustomAgentMarkdown(
+            finalSlug,
+            readUtf8Safe(af.source),
+            af.source,
+            warnings,
+            youCheck,
+            { skillReferences }
+          );
+          if (!converted) continue;
+          const st = stageTextFile(
+            path.join(targetPluginDir, 'agents', `${finalSlug}.md`),
+            converted.agentMd,
+            'plugin_agent',
+            `Translate plugin agent ${af.relPath} from ${plugin.fullKey} -> agents/${finalSlug}.md`
+          );
+          pluginArtifactCount += 1;
+          if (st === 'unchanged') {
+            parity.agents.unchanged += 1;
+          } else {
+            parity.agents.planned += 1;
+            pluginPlannedCount += 1;
+          }
         }
       }
     }
@@ -508,23 +644,40 @@ export function planInstalledPlugins(ctx) {
       const proposedPluginHooks = convertHooksObject(
         pluginHookSources,
         warnings,
-        path.join(targetPluginDir, 'hooks.proposed.json')
+        path.join(targetPluginDir, 'hooks.proposed.json'),
+        { hookId: agyPluginName }
       );
-      if (proposedPluginHooks) {
+      if (proposedPluginHooks.mapped || proposedPluginHooks.unmapped) {
         parity.hooks.discovered += 1;
-        const st = stageTextFile(
-          path.join(targetPluginDir, 'hooks.proposed.json'),
-          `${JSON.stringify(proposedPluginHooks, null, 2)}\n`,
-          'plugin_hooks',
-          `Write disabled hooks.proposed.json for ${plugin.fullKey}`
-        );
-        pluginArtifactCount += 1;
-        if (st === 'unchanged') {
-          parity.hooks.unchanged += 1;
-        } else {
-          parity.hooks.planned += 1;
-          pluginPlannedCount += 1;
+        let hooksChanged = false;
+        if (proposedPluginHooks.mapped) {
+          const st = stageTextFile(
+            path.join(targetPluginDir, 'hooks.proposed.json'),
+            `${JSON.stringify(proposedPluginHooks.mapped, null, 2)}\n`,
+            'plugin_hooks',
+            `Write disabled hooks.proposed.json for ${plugin.fullKey}`
+          );
+          pluginArtifactCount += 1;
+          if (st !== 'unchanged') {
+            hooksChanged = true;
+            pluginPlannedCount += 1;
+          }
         }
+        if (proposedPluginHooks.unmapped) {
+          const st = stageTextFile(
+            path.join(targetPluginDir, 'hooks.unmapped.proposed.json'),
+            `${JSON.stringify(proposedPluginHooks.unmapped, null, 2)}\n`,
+            'plugin_hooks_unmapped',
+            `Write review-only hooks.unmapped.proposed.json for ${plugin.fullKey}`
+          );
+          pluginArtifactCount += 1;
+          if (st !== 'unchanged') {
+            hooksChanged = true;
+            pluginPlannedCount += 1;
+          }
+        }
+        if (hooksChanged) parity.hooks.planned += 1;
+        else parity.hooks.unchanged += 1;
       }
     }
 

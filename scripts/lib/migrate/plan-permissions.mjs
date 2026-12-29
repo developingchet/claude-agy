@@ -39,22 +39,36 @@ export function planUserHooks(ctx) {
   }
 
   if (userHookSources.length > 0) {
-    const proposedUserHooks = convertHooksObject(
+    const converted = convertHooksObject(
       userHookSources,
       warnings,
-      path.join(claudeUserPluginDir, 'hooks.proposed.json')
+      path.join(claudeUserPluginDir, 'hooks.proposed.json'),
+      { hookId: 'claude-user' }
     );
-    if (proposedUserHooks) {
+    if (converted.mapped || converted.unmapped) {
       parity.hooks.discovered += 1;
       flags.needsClaudeUserPlugin = true;
-      const st = stageTextFile(
-        path.join(claudeUserPluginDir, 'hooks.proposed.json'),
-        `${JSON.stringify(proposedUserHooks, null, 2)}\n`,
-        'user_hooks',
-        'Write disabled hooks.proposed.json merged from settings.json and settings.local.json'
-      );
-      if (st === 'unchanged') parity.hooks.unchanged += 1;
-      else parity.hooks.planned += 1;
+      let changed = false;
+      if (converted.mapped) {
+        const st = stageTextFile(
+          path.join(claudeUserPluginDir, 'hooks.proposed.json'),
+          `${JSON.stringify(converted.mapped, null, 2)}\n`,
+          'user_hooks',
+          'Write disabled hooks.proposed.json merged from settings.json and settings.local.json'
+        );
+        if (st !== 'unchanged') changed = true;
+      }
+      if (converted.unmapped) {
+        const st = stageTextFile(
+          path.join(claudeUserPluginDir, 'hooks.unmapped.proposed.json'),
+          `${JSON.stringify(converted.unmapped, null, 2)}\n`,
+          'user_hooks_unmapped',
+          'Write review-only hooks.unmapped.proposed.json merged from settings.json and settings.local.json'
+        );
+        if (st !== 'unchanged') changed = true;
+      }
+      if (changed) parity.hooks.planned += 1;
+      else parity.hooks.unchanged += 1;
     }
   }
 }
@@ -64,9 +78,9 @@ export function planUserHooks(ctx) {
  *    and optional safe merge into ~/.gemini/antigravity-cli/settings.json)
  */
 export function planPermissions(ctx) {
-  const { applyPermissions, claudeUserPluginDir, flags, loadedSettings, options, parity, paths,
-    permissionMerges, resolvedRepos, stageTextFile, unchangedItems, unreadableSources, warnings,
-    youCheck } = ctx;
+  const { applyPermissions, claudeUserPluginDir, flags, loadedSettings, managedSettings, options,
+    parity, paths, permissionMerges, resolvedRepos, stageTextFile, staysBehind, unchangedItems,
+    unreadableSources, warnings, youCheck } = ctx;
   const permSources = [...loadedSettings];
   if (options.includeRepos) {
     for (const repoRoot of resolvedRepos) {
@@ -102,53 +116,72 @@ export function planPermissions(ctx) {
   const allowSet = new Set();
   const askSet = new Set();
   const denySet = new Set();
+  const managedAllowSet = new Set();
+  const managedAskSet = new Set();
+  const managedDenySet = new Set();
   // Rule origin is kept so a project-scoped allow rule is never promoted into
-  // the user-wide AGY settings file.
+  // the user-wide AGY settings file, and managed rules stay read-only.
   const permissionScopes = new Map();
   const permissionContexts = new Map();
-  for (const sf of permSources) {
+  const noteRule = (r, bucket, scope, ctx, ctxKey) => {
+    if (typeof r !== 'string' || !r.trim()) return;
+    // Keyed by bucket too: the same rule text in another repo's deny list
+    // must not resolve paths for this repo's allow list.
+    const key = `${bucket}\0${r.trim()}`;
+    const bases = permissionContexts.get(key) || [];
+    // The same rule text can come from several settings files; a relative
+    // path resolves against each of them, so keep every context.
+    if (!bases.some((b) => b.key === ctxKey && b.scope === scope)) {
+      bases.push({ key: ctxKey, ctx, scope });
+    }
+    permissionContexts.set(key, bases);
+    const scopes = permissionScopes.get(key) || new Set();
+    scopes.add(scope);
+    permissionScopes.set(key, scopes);
+  };
+  const collectSource = (sf) => {
     const perms = sf.data.permissions;
-    if (!perms || typeof perms !== 'object') continue;
-    const scope = sf.scope === 'project' ? 'project' : 'user';
+    if (!perms || typeof perms !== 'object') return;
+    const scope = sf.scope === 'project' ? 'project' : sf.scope === 'managed' ? 'managed' : 'user';
     const ctx = permissionContextFor(sf, scope, paths.homeDir);
     const ctxKey = JSON.stringify(ctx);
-    const noteRule = (r, bucket) => {
-      if (typeof r !== 'string' || !r.trim()) return;
-      // Keyed by bucket too: the same rule text in another repo's deny list
-      // must not resolve paths for this repo's allow list.
-      const key = `${bucket}\0${r.trim()}`;
-      const bases = permissionContexts.get(key) || [];
-      // The same rule text can come from several settings files; a relative
-      // path resolves against each of them, so keep every context.
-      if (!bases.some((b) => b.key === ctxKey && b.scope === scope)) {
-        bases.push({ key: ctxKey, ctx, scope });
-      }
-      permissionContexts.set(key, bases);
-      const scopes = permissionScopes.get(key) || new Set();
-      scopes.add(scope);
-      permissionScopes.set(key, scopes);
-    };
-    if (Array.isArray(perms.allow)) {
-      for (const r of perms.allow) {
-        if (typeof r === 'string' && r.trim()) { allowSet.add(r.trim()); noteRule(r, 'allow'); }
+    const targets = scope === 'managed'
+      ? { allow: managedAllowSet, ask: managedAskSet, deny: managedDenySet }
+      : { allow: allowSet, ask: askSet, deny: denySet };
+    for (const bucket of ['allow', 'ask', 'deny']) {
+      if (!Array.isArray(perms[bucket])) continue;
+      for (const r of perms[bucket]) {
+        if (typeof r !== 'string' || !r.trim()) continue;
+        targets[bucket].add(r.trim());
+        noteRule(r, bucket, scope, ctx, ctxKey);
       }
     }
-    if (Array.isArray(perms.ask)) {
-      for (const r of perms.ask) {
-        if (typeof r === 'string' && r.trim()) { askSet.add(r.trim()); noteRule(r, 'ask'); }
-      }
-    }
-    if (Array.isArray(perms.deny)) {
-      for (const r of perms.deny) {
-        if (typeof r === 'string' && r.trim()) { denySet.add(r.trim()); noteRule(r, 'deny'); }
-      }
-    }
+  };
+  for (const sf of permSources) collectSource(sf);
+  if (managedSettings && managedSettings.data && typeof managedSettings.data === 'object') {
+    collectSource(managedSettings);
   }
 
   const allowRules = [...allowSet];
   const askRules = [...askSet];
   const denyRules = [...denySet];
-  parity.permissions.discovered = allowRules.length + askRules.length + denyRules.length;
+  const managedAllowRules = [...managedAllowSet];
+  const managedAskRules = [...managedAskSet];
+  const managedDenyRules = [...managedDenySet];
+  const managedRuleCount = managedAllowRules.length + managedAskRules.length + managedDenyRules.length;
+  parity.permissions.discovered = allowRules.length + askRules.length + denyRules.length + managedRuleCount;
+
+  if (managedSettings && managedSettings.data && typeof managedSettings.data === 'object') {
+    const managedHooks = managedSettings.data.hooks;
+    if (managedHooks && typeof managedHooks === 'object' && !Array.isArray(managedHooks)
+      && Object.keys(managedHooks).length > 0) {
+      staysBehind.push({
+        category: 'managed_settings_hooks',
+        path: managedSettings.path,
+        reason: 'Organization-managed Claude Code hooks stay enforced in Claude Code and are not migrated into AGY.',
+      });
+    }
+  }
 
   if (parity.permissions.discovered > 0) {
     const translatedAllow = [];
@@ -210,9 +243,48 @@ export function planPermissions(ctx) {
       }
     };
 
-    translateBucket(allowRules, 'allow', translatedAllow);
-    translateBucket(askRules, 'ask', translatedAsk);
-    translateBucket(denyRules, 'deny', translatedDeny);
+    const nonManagedScopes = new Set(['user', 'project']);
+    translateBucket(allowRules, 'allow', translatedAllow, { onlyScopes: nonManagedScopes });
+    translateBucket(askRules, 'ask', translatedAsk, { onlyScopes: nonManagedScopes });
+    translateBucket(denyRules, 'deny', translatedDeny, { onlyScopes: nonManagedScopes });
+
+    // Managed (organization) rules are read-only: translate them for review
+    // only and never merge them into the user's AGY settings file.
+    /** @type {{ allow: string[], ask: string[], deny: string[], unconvertible: any[] } | null} */
+    let managedReadOnly = null;
+    if (managedRuleCount > 0) {
+      /** @type {{ allow: string[], ask: string[], deny: string[], unconvertible: Array<{ bucket: string, rule: string, reason?: string }> }} */
+      const managed = { allow: [], ask: [], deny: [], unconvertible: [] };
+      const translateManagedBucket = (rawList, bucketKey, outArr) => {
+        for (const rawRule of rawList) {
+          const scopes = permissionScopes.get(`${bucketKey}\0${rawRule}`);
+          if (!scopes || !scopes.has('managed')) continue;
+          const bases = (permissionContexts.get(`${bucketKey}\0${rawRule}`) || [])
+            .filter((b) => b.scope === 'managed');
+          let translatedAny = false;
+          /** @type {import('./permission-rules.mjs').PermissionRefusal | null} */
+          let lastFailure = null;
+          for (const base of bases) {
+            const tr = translateClaudePermissionRule(rawRule, bucketKey, base.ctx);
+            if (tr.ok) {
+              translatedAny = true;
+              for (const rule of tr.rules) {
+                if (!outArr.includes(rule)) outArr.push(rule);
+              }
+            } else {
+              lastFailure = tr;
+            }
+          }
+          if (!translatedAny) {
+            managed.unconvertible.push({ bucket: bucketKey, rule: rawRule, reason: lastFailure?.reason });
+          }
+        }
+      };
+      translateManagedBucket(managedAllowRules, 'allow', managed.allow);
+      translateManagedBucket(managedAskRules, 'ask', managed.ask);
+      translateManagedBucket(managedDenyRules, 'deny', managed.deny);
+      managedReadOnly = managed;
+    }
 
     // Only user-scoped allow rules may be staged into the user-wide AGY
     // settings file; a rule found only in a repository's settings stays a
@@ -233,6 +305,14 @@ export function planPermissions(ctx) {
       project_allow_review_only: translatedAllowProjectOnly,
       unconvertible,
     };
+    if (managedReadOnly) {
+      proposedPermissions.managed_read_only = managedReadOnly;
+      youCheck.push({
+        category: 'permissions_managed',
+        target: managedSettings.path,
+        message: `Claude managed settings at ${managedSettings.path} define ${managedRuleCount} permission rule(s) (${managedAllowRules.length} allow, ${managedAskRules.length} ask, ${managedDenyRules.length} deny). They are read-only: translated copies are listed under managed_read_only in proposed-permissions.json and are never merged into ${paths.geminiCliSettingsPath}. Configure equivalent AGY policy for the organization.`,
+      });
+    }
 
     flags.needsClaudeUserPlugin = true;
     const proposedPermsPath = path.join(claudeUserPluginDir, 'proposed-permissions.json');
