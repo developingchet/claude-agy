@@ -50,12 +50,10 @@ export function planUserHooks(ctx) {
     if (converted.mapped || converted.unmapped) {
       parity.hooks.discovered += 1;
       flags.needsClaudeUserPlugin = true;
-      if (converted.mapped) {
-        const stagedBridge = stageHookBridgeFiles({ stageTextFile }, claudeUserPluginDir, bridge, 'claude-user hooks');
-        if (stagedBridge.changed) parity.hooks.planned += 1;
-      }
       let changed = false;
       if (converted.mapped) {
+        const stagedBridge = stageHookBridgeFiles({ stageTextFile }, claudeUserPluginDir, bridge, 'claude-user hooks');
+        if (stagedBridge.changed) changed = true;
         const st = stageTextFile(
           path.join(claudeUserPluginDir, 'hooks.proposed.json'),
           `${JSON.stringify(converted.mapped, null, 2)}\n`,
@@ -351,35 +349,11 @@ export function planPermissions(ctx) {
       `Write human-reviewable MIGRATION_NOTES.md (${allowRules.length} allow, ${askRules.length} ask, ${denyRules.length} deny rules; apply_permissions=${applyPermissions})`
     );
 
-    const settingsFileForGuide = path.resolve(paths.geminiCliSettingsPath);
-    const settingsPresentForGuide = isRegularFile(settingsFileForGuide);
-    /** @type {{ allow: string[], ask: string[], deny: string[] } | null} */
-    let existingPermissionsForGuide = null;
-    let existingSettingsPresent = false;
-    if (settingsPresentForGuide) {
-      const parsedGuideSettings = readJsonSafe(settingsFileForGuide, { allowEmptyObject: true });
-      if (parsedGuideSettings.ok && parsedGuideSettings.data && typeof parsedGuideSettings.data === 'object'
-        && !Array.isArray(parsedGuideSettings.data)) {
-        existingSettingsPresent = true;
-        const perms = parsedGuideSettings.data.permissions;
-        if (perms && typeof perms === 'object' && !Array.isArray(perms)) {
-          existingPermissionsForGuide = {
-            allow: Array.isArray(perms.allow) ? perms.allow.filter((r) => typeof r === 'string') : [],
-            ask: Array.isArray(perms.ask) ? perms.ask.filter((r) => typeof r === 'string') : [],
-            deny: Array.isArray(perms.deny) ? perms.deny.filter((r) => typeof r === 'string') : [],
-          };
-        } else {
-          existingPermissionsForGuide = { allow: [], ask: [], deny: [] };
-        }
-      }
-    }
     const guidePath = path.join(claudeUserPluginDir, 'DESKTOP_PERMISSIONS_GUIDE.md');
     const guideContent = buildDesktopPermissionsGuideMarkdown({
       target: expectedPermissionRules,
       proposed: proposedPermissions,
-      existing: existingPermissionsForGuide,
-      settingsPath: settingsFileForGuide,
-      existingSettingsPresent,
+      settingsPath: path.resolve(paths.geminiCliSettingsPath),
     });
     const stGuide = stageTextFile(
       guidePath,

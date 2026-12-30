@@ -1,30 +1,11 @@
 /**
  * Generates DESKTOP_PERMISSIONS_GUIDE.md beside MIGRATION_NOTES.md: copy-paste
- * blocks for Antigravity desktop and CLI permissions, plus a sync diff against
- * the current AGY CLI settings. The desktop app stores its own permissions
- * through its UI; this migration never writes undocumented desktop storage.
+ * blocks for Antigravity desktop and CLI permissions, plus a rule diff that
+ * depends only on the translated Claude Code rules. The desktop app stores its
+ * own permissions through its UI; this migration never writes undocumented
+ * desktop storage, and the generated file never embeds live AGY settings so
+ * editing those settings does not report migration drift.
  */
-
-/**
- * @param {Record<string, any>} target  global rules a merge would add (allow is user-only)
- * @param {{ allow: string[], ask: string[], deny: string[] } | null} existing  current AGY CLI settings permissions
- */
-export function diffPermissionSettings(target, existing) {
-  const buckets = ['allow', 'ask', 'deny'];
-  const result = {};
-  for (const bucket of buckets) {
-    const wanted = Array.isArray(target[bucket]) ? target[bucket] : [];
-    const have = existing && Array.isArray(existing[bucket]) ? existing[bucket] : [];
-    const haveSet = new Set(have);
-    const wantedSet = new Set(wanted);
-    result[bucket] = {
-      added: wanted.filter((rule) => !haveSet.has(rule)),
-      present: wanted.filter((rule) => haveSet.has(rule)),
-      existing_only: have.filter((rule) => !wantedSet.has(rule)),
-    };
-  }
-  return result;
-}
 
 /**
  * @param {string} bucket
@@ -41,14 +22,11 @@ function ruleFence(bucket, rules) {
  * @param {{
  *   target: { allow: string[], ask: string[], deny: string[] },
  *   proposed: Record<string, any>,
- *   existing: { allow: string[], ask: string[], deny: string[] } | null,
  *   settingsPath: string,
- *   existingSettingsPresent: boolean,
  * }} input
  */
 export function buildDesktopPermissionsGuideMarkdown(input) {
-  const { target, proposed, existing, settingsPath, existingSettingsPresent } = input;
-  const diff = diffPermissionSettings(target, existing);
+  const { target, proposed, settingsPath } = input;
   const projectAllow = Array.isArray(proposed.project_allow_review_only) ? proposed.project_allow_review_only : [];
   const unconvertible = Array.isArray(proposed.unconvertible) ? proposed.unconvertible : [];
   const managed = proposed.managed_read_only;
@@ -134,27 +112,18 @@ export function buildDesktopPermissionsGuideMarkdown(input) {
   lines.push(
     '## `--sync` diff',
     '',
-    `This diff compares the migrated rules with the current \`${settingsPath}\`.`,
-    existingSettingsPresent
-      ? '`+` rules are missing there and would be added by a permission merge; `=` already match;'
-      : 'That settings file is missing or unreadable, so every migrated rule is `+`;',
-    'unmarked lines are existing AGY rules the migration does not own and never removes.',
-    'Run `migrate.mjs --sync --check` for the drift summary and `migrate.mjs --sync` to regenerate this',
-    'guide when Claude Code permissions change.',
+    'The translated rules are listed below as `+` additions. `migrate.mjs --sync --check` compares',
+    `them live with \`${settingsPath}\`, and \`migrate.mjs --sync\` regenerates this guide when the`,
+    'Claude Code rules change. Editing AGY settings directly does not alter this file or report drift.',
     '',
   );
   for (const bucket of ['allow', 'ask', 'deny']) {
     lines.push(`### ${bucket}`, '');
-    const section = diff[bucket];
-    const rendered = [
-      ...section.added.map(/** @param {string} rule */ (rule) => `+ ${rule}`),
-      ...section.present.map(/** @param {string} rule */ (rule) => `= ${rule}`),
-      ...section.existing_only.map(/** @param {string} rule */ (rule) => `  ${rule}`),
-    ];
-    if (rendered.length === 0) {
+    const rules = Array.isArray(target[bucket]) ? target[bucket] : [];
+    if (rules.length === 0) {
       lines.push('_No rules._');
     } else {
-      lines.push('```diff', ...rendered, '```');
+      lines.push('```diff', ...rules.map(/** @param {string} rule */ (rule) => `+ ${rule}`), '```');
     }
     lines.push('');
   }

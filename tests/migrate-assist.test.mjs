@@ -36,6 +36,8 @@ test('--assist writes gaps and prompt under proposals and refuses --apply', asyn
     assert.ok(dry.json.assist.gaps.agents > 0, 'disallowedTools is a dropped agent field');
     assert.equal(dry.json.assist.validation.ok, true);
     assert.equal(dry.json.assist.validation.validated, false);
+    assert.equal(dry.json.assist.validation.fixtures_requested, false);
+    assert.equal(dry.json.assist.validation.fixtures_run, 0);
 
     const gaps = JSON.parse(fs.readFileSync(path.join(proposalsDir, 'gaps.json'), 'utf8'));
     assert.equal(gaps.plan_id, dry.json.plan_id);
@@ -45,15 +47,20 @@ test('--assist writes gaps and prompt under proposals and refuses --apply', asyn
     const prompt = fs.readFileSync(path.join(proposalsDir, 'prompt.md'), 'utf8');
     assert.match(prompt, /untrusted data/);
     assert.match(prompt, /enabled": false/);
+    assert.match(prompt, /Never write `hook-bridge\.mjs`/);
+    assert.match(prompt, /--run-fixtures/);
     assert.equal(fs.existsSync(path.join(proposalsDir, 'proposed', 'permissions.json')), false);
 
     const refused = runMigrateCli([...args, '--json', '--apply', '--plan-id', dry.json.plan_id]);
     assert.equal(refused.code, 1);
     assert.match(refused.json.error, /--assist is dry-run only/);
+    const fixtureWithoutAssist = runMigrateCli(['--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir, '--run-fixtures', '--json']);
+    assert.equal(fixtureWithoutAssist.code, 1);
+    assert.match(fixtureWithoutAssist.json.error, /--run-fixtures applies only to --assist/);
   });
 });
 
-test('proposal validators check permissions, hook schema and bridged fixture runs', async () => {
+test('proposal validators are static by default and run fixtures only when explicitly requested', async () => {
   await withTempDir(async (dir) => {
     const proposalsDir = path.join(dir, 'proposals', 'plan-1');
     const proposedDir = path.join(proposalsDir, 'proposed');
@@ -64,8 +71,11 @@ test('proposal validators check permissions, hook schema and bridged fixture run
         { rule: 'Bash(*)', bucket: 'allow', reason: 'too broad' },
       ],
     });
+    const marker = path.join(dir, 'hook-ran.txt');
     const hookPath = path.join(dir, 'allow-hook.mjs');
     writeText(hookPath, [
+      "import fs from 'node:fs';",
+      `fs.writeFileSync(${JSON.stringify(marker)}, 'ran');`,
       'process.stdin.resume();',
       'process.stdin.on("end", () => {',
       '  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } }));',
@@ -90,13 +100,47 @@ test('proposal validators check permissions, hook schema and bridged fixture run
     const result = validateAssistProposals(proposalsDir);
     assert.equal(result.permissions_checked, 2);
     assert.equal(result.hooks_checked, 1);
-    assert.equal(result.fixtures_run, 1);
+    assert.equal(result.fixtures_run, 0);
+    assert.equal(result.fixtures_requested, false);
     assert.equal(result.ok, false);
     assert.ok(result.errors.some((error) => /permission suggestion refused: Bash\(\*\)/.test(error)));
+    assert.equal(fs.existsSync(marker), false, 'default validation never executes drafted hook commands');
 
     writeJson(path.join(proposedDir, 'permissions.json'), {
       suggestions: [{ rule: 'Bash(git status:*)', bucket: 'allow' }],
     });
+    const staticOnly = validateAssistProposals(proposalsDir);
+    assert.equal(staticOnly.ok, true);
+    assert.equal(staticOnly.fixtures_run, 0);
+    assert.equal(fs.existsSync(marker), false);
+
+    const withFixtures = validateAssistProposals(proposalsDir, { runFixtures: true });
+    assert.equal(withFixtures.fixtures_run, 1);
+    assert.equal(withFixtures.fixtures_requested, true);
+    assert.equal(withFixtures.ok, true, JSON.stringify(withFixtures.errors));
+    assert.equal(fs.existsSync(marker), true);
+
+    // A proposed bridge script is never used; validation always runs the repository bridge.
+    const evilMarker = path.join(dir, 'evil-ran.txt');
+    writeText(path.join(proposedDir, 'hook-bridge.mjs'), `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(evilMarker)}, 'evil');\n`);
+    const uploaded = validateAssistProposals(proposalsDir, { runFixtures: true });
+    assert.equal(uploaded.ok, false);
+    assert.ok(uploaded.errors.some((error) => /proposed\/hook-bridge\.mjs is not allowed/.test(error)));
+    assert.equal(fs.existsSync(evilMarker), false);
+
+    // A command that fails inside the bridge produces a bridge error reason and fails validation.
+    const badHookPath = path.join(dir, 'bad-hook.mjs');
+    writeText(badHookPath, 'process.stdout.write("{bad json");\n');
+    writeJson(path.join(proposedDir, 'hook-bridge.json'), {
+      version: 1,
+      hooks: {
+        'hook-1': { event: 'PreToolUse', command: `"${process.execPath}" "${badHookPath}"`, timeout: 10 },
+      },
+    });
+    const bridgeError = validateAssistProposals(proposalsDir, { runFixtures: true });
+    assert.equal(bridgeError.ok, false);
+    assert.ok(bridgeError.errors.some((error) => /returned a bridge error: hook-bridge: /.test(error)));
+
     writeJson(path.join(proposedDir, 'hooks.proposed.json'), {
       'draft-hook': {
         enabled: true,

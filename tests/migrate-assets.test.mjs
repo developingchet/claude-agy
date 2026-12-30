@@ -360,7 +360,7 @@ test('project skills copy into claude-project with denylist and containment, and
       .find((text) => text.includes('@[packages/api/CLAUDE.md](packages/api/CLAUDE.md)'));
     assert.ok(nestedRule, `Expected a nested CLAUDE.md rule in ${JSON.stringify(ruleFiles)}`);
     assert.match(nestedRule, /trigger:\s*glob/);
-    assert.match(nestedRule, /globs:\s*"\*\*\/packages\/api\/\*\*"/);
+    assert.match(nestedRule, /globs:\s*"packages\/api\/\*\*"/);
 
     // CLAUDE.local.md stays local: without a gitignored target it is a review item, not a rule.
     assert.equal(
@@ -386,5 +386,28 @@ test('CLAUDE.local.md is wired only when the rule target is gitignored', async (
     assert.match(rule, /trigger:\s*always_on/);
     assert.match(rule, /@\[CLAUDE\.local\.md\]\(CLAUDE\.local\.md\)/);
     assert.equal((dry.you_check || []).some((item) => item.category === 'claude_local_md'), false);
+  });
+});
+
+test('nested CLAUDE.md globs are root-scoped and gitignored directories are skipped', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    fs.rmSync(path.join(fx.repoNormal, '.git'), { recursive: true });
+    initGitRepo(fx.repoNormal, { '.gitignore': 'dist/\n' });
+    writeText(path.join(fx.repoNormal, 'dist', 'CLAUDE.md'), '# Ignored build instructions\n');
+    writeText(path.join(fx.repoNormal, 'packages', 'api', 'CLAUDE.md'), '# API instructions\n');
+
+    dryRunAndApply(fixtureArgs(fx, '--include-repos'));
+    const ruleDir = path.join(fx.repoNormal, '.agents', 'plugins', 'claude-project', 'rules');
+    const rules = fs.readdirSync(ruleDir).map((f) => fs.readFileSync(path.join(ruleDir, f), 'utf8'));
+    const nestedRule = rules.find((text) => text.includes('@[packages/api/CLAUDE.md](packages/api/CLAUDE.md)'));
+    assert.ok(nestedRule);
+    assert.match(nestedRule, /globs:\s*"packages\/api\/\*\*"/);
+    assert.equal(nestedRule.includes('**/packages/api/**'), false);
+    assert.equal(rules.some((text) => text.includes('dist/CLAUDE.md')), false);
+    assert.equal(
+      fs.readFileSync(path.join(fx.repoNormal, 'AGENTS.md'), 'utf8').includes('dist/CLAUDE.md'),
+      false
+    );
   });
 });

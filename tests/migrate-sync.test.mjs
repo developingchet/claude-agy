@@ -457,9 +457,13 @@ test('repository destinations are its .agents directory and AGENTS.md, and sync 
     assert.equal(migrationDestinationRoot(path.join(repo, 'AGENTS.md'), paths), repo);
     assert.equal(migrationDestinationRoot(path.join(repo, 'README.md'), paths), null, 'no other file of a repository is a destination');
 
-    const project = path.join(repo, '.agents', 'plugins', 'claude-project');
+    const repoReal = fs.realpathSync.native(repo);
+    const project = path.join(repoReal, '.agents', 'plugins', 'claude-project');
     assert.equal(removableNamespaceRoot(path.join(project, 'skills', 'x', 'SKILL.md'), paths, [repo]), project);
-    assert.equal(removableNamespaceRoot(path.join(repo, '.agents', 'plugins', 'other', 'x.md'), paths, [repo]), null);
+    assert.equal(removableNamespaceRoot(path.join(repoReal, '.agents', 'plugins', 'other', 'x.md'), paths, [repo]), null);
+    const repoPlugin = path.join(repoReal, '.agents', 'plugins', 'claude-proj-mkt');
+    assert.equal(removableNamespaceRoot(path.join(repoPlugin, 'skills', 'x', 'SKILL.md'), paths, [repo]), repoPlugin);
+    assert.equal(removableNamespaceRoot(repoPlugin, paths, [repo]), null);
     const plugin = path.join(paths.pluginsDir, 'claude-tools');
     assert.equal(removableNamespaceRoot(path.join(plugin, 'skills', 'a.md'), paths, []), plugin);
     assert.equal(removableNamespaceRoot(path.join(paths.pluginsDir, 'other', 'a.md'), paths, []), null);

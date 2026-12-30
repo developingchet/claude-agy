@@ -47,17 +47,30 @@ function readManifest(fx) {
 const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
 
 function canonicalPath(file) {
-  try {
-    return fs.realpathSync.native(file);
-  } catch {
-    return path.resolve(file);
+  let cursor = path.resolve(file);
+  const tail = [];
+  while (!fs.existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    tail.unshift(path.basename(cursor));
+    cursor = parent;
   }
+  let base = cursor;
+  try {
+    base = fs.realpathSync.native(cursor);
+  } catch {}
+  const joined = path.join(base, ...tail);
+  return process.platform === 'win32' ? joined.toLowerCase() : joined;
 }
 
 function samePath(a, b) {
-  const left = canonicalPath(a);
-  const right = canonicalPath(b);
-  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
+  return canonicalPath(a) === canonicalPath(b);
+}
+
+function isUnderPath(target, root) {
+  const normalizedTarget = canonicalPath(target).replace(/\\/g, '/');
+  const normalizedRoot = canonicalPath(root).replace(/\\/g, '/').replace(/\/$/, '');
+  return normalizedTarget.startsWith(`${normalizedRoot}/`);
 }
 const userPlugin = (fx, ...parts) => path.join(fx.geminiConfigDir, 'plugins', 'claude-user', ...parts);
 const skillSource = (fx, name = 'good-skill') => path.join(fx.claudeDir, 'skills', name, 'SKILL.md');
@@ -306,23 +319,109 @@ test('stale merged permission rules are reported, and pruning them needs the wid
   });
 });
 
-test('--register-project records extra projects in the manifest and --sync keeps its scope lock', async () => {
+test('--register-project includes recorded projects without marking the manifest mixed, and sync keeps its scope lock', async () => {
   await withTempDir(async (root) => {
     const fx = buildSyntheticFixture(root);
     migrate(fx, ['--register-project', fx.repoNormal]);
-    const recorded = readManifest(fx).migration_options.projects.map((p) => path.resolve(p).toLowerCase());
-    assert.ok(recorded.includes(path.resolve(fx.repoNormal).toLowerCase()));
+    const manifestPath = path.join(fx.geminiRoot, '.claude-agy-migrate', 'manifest.json');
+    let manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    assert.equal(manifest.migration_options_mixed, false);
+    assert.ok(manifest.migration_options.projects.map((p) => path.resolve(p).toLowerCase()).includes(path.resolve(fx.repoNormal).toLowerCase()));
 
+    writeText(
+      path.join(fx.repoNormal, '.claude', 'rules', 'team.md'),
+      '---\npaths:\n  - "src/**/*.ts"\n---\nTeam rule.\n'
+    );
     const secondRepo = path.join(root, 'repos', 'second');
     fs.mkdirSync(path.join(secondRepo, '.git'), { recursive: true });
     writeText(path.join(secondRepo, 'CLAUDE.md'), '# Second repo rules\n');
-    migrate(fx, ['--register-project', secondRepo]);
-    const both = readManifest(fx).migration_options.projects.map((p) => path.resolve(p).toLowerCase());
+
+    const dry2 = runMigrateCli([...baseArgs(fx), '--register-project', secondRepo, '--json']);
+    assert.equal(dry2.code, 0, dry2.stdout);
+    const targets = dry2.json.planned_changes.map((c) => String(c.target));
+    assert.ok(targets.some((t) => isUnderPath(t, fx.repoNormal)), 'previously recorded repo is included in the plan');
+    assert.ok(targets.some((t) => isUnderPath(t, secondRepo)), 'newly registered repo is included in the plan');
+    const applied2 = runMigrateCli([...baseArgs(fx), '--register-project', secondRepo, '--apply', '--plan-id', dry2.json.plan_id]);
+    assert.equal(applied2.code, 0, applied2.stdout);
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    assert.equal(manifest.migration_options_mixed, false);
+    const both = manifest.migration_options.projects.map((p) => path.resolve(p).toLowerCase());
     assert.ok(both.includes(path.resolve(fx.repoNormal).toLowerCase()));
     assert.ok(both.includes(path.resolve(secondRepo).toLowerCase()));
+
+    fs.rmSync(path.join(fx.repoNormal, '.claude', 'rules', 'team.md'));
+    const removal = sync(fx);
+    assert.equal(removal.code, 0, removal.stdout);
+    assert.ok(
+      removal.json.planned_changes.some((c) => c.type === 'remove_file' && String(c.target).replace(/\\/g, '/').includes('.agents/plugins/claude-project/rules/')),
+      JSON.stringify(removal.json.planned_changes)
+    );
 
     const refused = sync(fx, ['--register-project', secondRepo]);
     assert.equal(refused.code, 1);
     assert.match(refused.json.error, /remove --register-project/);
+  });
+});
+
+test('sync skips all source-gone pruning when a Claude source cannot be read', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    const mcpSource = path.join(fx.repoNormal, '.mcp.json');
+    writeJson(mcpSource, {
+      mcpServers: {
+        alpha: { command: 'node', args: ['alpha.js'] },
+        beta: { command: 'node', args: ['beta.js'] },
+      },
+    });
+    migrate(fx, ['--include-repos', '--apply-permissions', 'all']);
+    const workspaceFile = path.join(fx.repoNormal, '.agents', 'mcp_config.json');
+    assert.deepEqual(Object.keys(readJson(workspaceFile).mcpServers).sort(), ['alpha', 'beta']);
+
+    writeText(mcpSource, '{not json');
+    writeText(path.join(fx.claudeDir, 'settings.json'), '{not json');
+    const dry = sync(fx, ['--prune-all-permissions']);
+    assert.equal(dry.code, 0, dry.stdout);
+    assert.deepEqual(dry.json.sync.pruned.workspace_mcp_servers, []);
+    assert.deepEqual(dry.json.sync.pruned.registry_entries, []);
+    assert.deepEqual(dry.json.sync.pruned.permission_rules, { allow: [], ask: [], deny: [] });
+    assert.deepEqual(dry.json.sync.pruned.agents_lines, []);
+    assert.equal(dry.json.planned_changes.some((c) => c.type === 'remove_permission_rules'), false);
+    assert.equal(dry.json.planned_changes.some((c) => String(c.target) === workspaceFile), false);
+    const guard = (dry.json.you_check || []).find((item) => item.category === 'sync_prune_unreadable_sources');
+    assert.ok(guard, JSON.stringify(dry.json.you_check));
+    assert.match(guard.message, /\.mcp\.json/);
+    assert.match(guard.message, /settings\.json/);
+    assert.deepEqual(Object.keys(readJson(workspaceFile).mcpServers).sort(), ['alpha', 'beta']);
+  });
+});
+
+test('sync selection excludes hook bridge files and plugin hooks when hooks are excluded', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    migrate(fx);
+    writeText(
+      path.join(fx.plugMktA, 'skills', 'lint', 'SKILL.md'),
+      '---\nname: lint\ndescription: Lint helper A changed.\n---\n'
+    );
+    const settingsPath = path.join(fx.claudeDir, 'settings.json');
+    const settings = readJson(settingsPath);
+    settings.hooks.PreToolUse[0].hooks[0].command = 'echo changed-pre';
+    writeJson(settingsPath, settings);
+
+    const dry = sync(fx, ['--sync-exclude', 'hooks']);
+    assert.equal(dry.code, 0, dry.stdout);
+    const targets = dry.json.planned_changes.map((c) => String(c.target).replace(/\\/g, '/'));
+    assert.ok(targets.some((t) => t.includes('claude-helper-mkt-a/skills/lint/SKILL.md')));
+    assert.equal(targets.some((t) => t.includes('hook-bridge.mjs') || t.includes('hook-bridge.json') || t.includes('hooks.proposed.json')), false, JSON.stringify(targets));
+    const applied = syncApply(fx, dry.json.plan_id, ['--sync-exclude', 'hooks']);
+    assert.equal(applied.code, 0, applied.stdout);
+    const bridge = readJson(path.join(fx.geminiConfigDir, 'plugins', 'claude-user', 'hook-bridge.json'));
+    assert.ok(Object.values(bridge.hooks).some((entry) => entry.command === 'echo pre'));
+    assert.equal(Object.values(bridge.hooks).some((entry) => entry.command === 'echo changed-pre'), false);
+
+    const onlyPlugins = sync(fx, ['--sync-only', 'plugins']);
+    assert.equal(onlyPlugins.code, 0, onlyPlugins.stdout);
+    const onlyTargets = onlyPlugins.json.planned_changes.map((c) => String(c.target).replace(/\\/g, '/'));
+    assert.equal(onlyTargets.some((t) => t.includes('hook-bridge') || t.includes('hooks.proposed.json')), false);
   });
 });

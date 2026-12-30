@@ -18,6 +18,8 @@ import {
   parseMcpListCheck,
   parseMcpListOutput,
   parsePluginListOutput,
+  migrationPluginDirs,
+  migratedMcpTargets,
   runLiveChecks,
   runOfflineChecks,
   runTurnCheck,
@@ -26,7 +28,7 @@ import {
 
 process.env.CLAUDE_AGY_TEST_ISOLATED = '1';
 
-test('desktop permissions guide is written beside notes and sync updates its diff', async () => {
+test('desktop permissions guide is written beside notes and sync updates it only when Claude rules change', async () => {
   await withTempDir(async (root) => {
     const fx = buildSyntheticFixture(root);
     const args = ['--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir, '--json'];
@@ -52,6 +54,9 @@ test('desktop permissions guide is written beside notes and sync updates its dif
     writeJson(settingsPath, {
       permissions: { allow: ['command(existing-user-rule)'], ask: [], deny: [] },
     });
+    const cleanCheck = runMigrateCli([...args, '--sync', '--check']);
+    assert.equal(cleanCheck.code, 0, 'editing AGY settings alone does not make the guide drift');
+
     const claudeSettingsPath = path.join(fx.claudeDir, 'settings.json');
     const claudeSettings = JSON.parse(fs.readFileSync(claudeSettingsPath, 'utf8'));
     claudeSettings.permissions.allow.push('Bash(npm run build:*)');
@@ -68,7 +73,13 @@ test('desktop permissions guide is written beside notes and sync updates its dif
     const updated = fs.readFileSync(guidePath, 'utf8');
     assert.match(updated, /npm run build/);
     assert.match(updated, /\+ .*npm run build/);
-    assert.match(updated, /^\s+command\(existing-user-rule\)$/m);
+    assert.equal(updated.includes('existing-user-rule'), false, 'guide never embeds live AGY settings');
+
+    writeJson(settingsPath, {
+      permissions: { allow: ['command(another-manual-rule)'], ask: [], deny: [] },
+    });
+    const cleanAfterSettingsEdit = runMigrateCli([...args, '--sync', '--check']);
+    assert.equal(cleanAfterSettingsEdit.code, 0, 'further AGY settings edits still do not drift');
   });
 });
 
@@ -82,18 +93,16 @@ test('desktop guide keeps project-only allow rules out of the global block and r
       project_allow_review_only: ['read_file(src)'],
       unconvertible: [{ bucket: 'allow', rule: 'WebFetch(domain:example.com)', reason: 'no exact-domain match' }],
     },
-    existing: { allow: ['command(git status)', 'command(own-rule)'], ask: [], deny: [] },
     settingsPath: '/home/u/.gemini/antigravity-cli/settings.json',
-    existingSettingsPresent: true,
   });
   const globalBlock = /\{"permissions"[\s\S]*?\n\}/.exec(guide.slice(guide.indexOf('```json'), guide.indexOf('## Copy-paste rule lists')))?.[0] || '';
   assert.match(guide, /## Project-only allow rules \(not global\)/);
   assert.match(guide, /read_file\(src\)/);
   assert.equal(globalBlock.includes('read_file(src)'), false, 'project-only allow stays out of global JSON');
   assert.match(guide, /WebFetch\(domain:example\.com\)/);
-  assert.match(guide, /= command\(git status\)/);
-  assert.match(guide, /^  command\(own-rule\)$/m);
+  assert.match(guide, /\+ command\(git status\)/);
   assert.match(guide, /\+ command\(git push\)/);
+  assert.equal(guide.includes('own-rule'), false, 'guide does not depend on live settings');
 });
 
 test('parity parsers report missing, disabled and enabled servers and plugins', () => {
@@ -168,7 +177,7 @@ test('live and turn checks exercise manifest parity with injected runners', asyn
       .flatMap((file) => Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).mcpServers || {})))];
     const calls = [];
     const makeRunner = (mcpLine) => (command, commandArgs, options = {}) => {
-      calls.push({ command, args: commandArgs });
+      calls.push({ command, args: commandArgs, env: options.env, cwd: options.cwd });
       if (command === 'fake-agy') {
         if (commandArgs[0] === 'plugin' && commandArgs[1] === 'list') {
           return { status: 0, stdout: JSON.stringify(pluginDirs.map((dir) => ({ name: path.basename(dir), path: dir, enabled: true, skills: [] }))), stderr: '', duration_ms: 1 };
@@ -220,11 +229,87 @@ test('live and turn checks exercise manifest parity with injected runners', asyn
     );
     assert.equal(disabledMcp.find((item) => item.name === 'mcp-parity').ok, false);
 
-    const turn = runTurnCheck(
-      { home: fx.homeDir, geminiConfig: fx.geminiConfigDir, agyBin: 'fake-agy' },
-      makeRunner('')
-    );
-    assert.deepEqual(turn.map((item) => [item.name, item.ok]), [['skill-turn', true], ['hook-contract', true]]);
-    assert.equal(turn[0].skill, 'good-skill');
+    const liveCall = calls.find((call) => call.command === 'fake-agy' && call.args[0] === 'plugin' && call.args[1] === 'list');
+    assert.equal(liveCall.env.HOME, fx.homeDir);
+    assert.equal(liveCall.env.USERPROFILE, fx.homeDir);
+    const priorGoogleKey = process.env.GOOGLE_GENERATIVE_AI_API_KEY;
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY = 'must-not-leak';
+    try {
+      const liveScrub = runLiveChecks(
+        { home: fx.homeDir, geminiConfig: fx.geminiConfigDir, agyBin: 'fake-agy' },
+        makeRunner(mcpNames.map((name) => `${name} enabled`).join('\n') + '\n')
+      );
+      assert.equal(liveScrub.every((item) => item.ok), true, JSON.stringify(liveScrub));
+      const scrubbedCall = calls[calls.length - 1];
+      assert.equal(Object.prototype.hasOwnProperty.call(scrubbedCall.env, 'GOOGLE_GENERATIVE_AI_API_KEY'), false);
+
+      const turn = runTurnCheck(
+        { home: fx.homeDir, geminiConfig: fx.geminiConfigDir, agyBin: 'fake-agy' },
+        makeRunner('')
+      );
+      assert.deepEqual(turn.map((item) => [item.name, item.ok]), [['skill-turn', true], ['hook-contract', true]]);
+      assert.equal(turn[0].skill, 'good-skill');
+      const wrapperCall = calls.find((call) => call.command === process.execPath && call.args[0].endsWith('agy.mjs'));
+      assert.equal(wrapperCall.env.AGY_BIN, 'fake-agy');
+      assert.equal(wrapperCall.env.HOME, fx.homeDir);
+      assert.equal(Object.prototype.hasOwnProperty.call(wrapperCall.env, 'GOOGLE_GENERATIVE_AI_API_KEY'), false);
+    } finally {
+      if (priorGoogleKey === undefined) delete process.env.GOOGLE_GENERATIVE_AI_API_KEY;
+      else process.env.GOOGLE_GENERATIVE_AI_API_KEY = priorGoogleKey;
+    }
+  });
+});
+
+test('migrationPluginDirs finds global and repository-scoped claude-* plugins', async () => {
+  await withTempDir(async (dir) => {
+    const paths = {
+      pluginsDir: path.join(dir, 'home', '.gemini', 'config', 'plugins'),
+    };
+    const globalDir = path.join(paths.pluginsDir, 'claude-user');
+    const repo = path.join(dir, 'repo');
+    const repoDir = path.join(repo, '.agents', 'plugins', 'claude-proj-mkt');
+    fs.mkdirSync(globalDir, { recursive: true });
+    fs.mkdirSync(repoDir, { recursive: true });
+    const manifest = {
+      created_files: [
+        { path: path.join(globalDir, 'plugin.json') },
+        { path: path.join(repoDir, 'skills', 'x', 'SKILL.md') },
+        { path: path.join(repo, '.agents', 'plugins', 'other', 'plugin.json') },
+      ],
+      modified_files: [],
+      created_dirs: [],
+    };
+    const found = migrationPluginDirs(manifest, paths);
+    assert.deepEqual(found.map((item) => ({ dir: item.dir, root: item.root })), [
+      { dir: globalDir, root: null },
+      { dir: repoDir, root: repo },
+    ]);
+  });
+});
+
+test('migratedMcpTargets groups global, workspace and repository plugin servers by working directory', async () => {
+  await withTempDir(async (dir) => {
+    const pluginsDir = path.join(dir, 'home', '.gemini', 'config', 'plugins');
+    const globalMcp = path.join(pluginsDir, 'claude-user', 'mcp_config.json');
+    const repo = path.join(dir, 'repo');
+    const repoPluginMcp = path.join(repo, '.agents', 'plugins', 'claude-proj-mkt', 'mcp_config.json');
+    const workspaceMcp = path.join(repo, '.agents', 'mcp_config.json');
+    for (const [file, names] of [
+      [globalMcp, ['global-a']],
+      [repoPluginMcp, ['repo-plugin-b']],
+      [workspaceMcp, ['workspace-c']],
+    ]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      writeJson(file, { mcpServers: Object.fromEntries(names.map((name) => [name, { command: 'node' }])) });
+    }
+    const targets = migratedMcpTargets({
+      created_files: [{ path: globalMcp }, { path: repoPluginMcp }, { path: workspaceMcp }],
+      modified_files: [],
+      workspace_mcp_servers: [{ file: workspaceMcp, name: 'workspace-c', sha256: 'x' }],
+    }, { pluginsDir });
+    assert.deepEqual(targets, [
+      { root: null, names: ['global-a'] },
+      { root: repo, names: ['repo-plugin-b', 'workspace-c'] },
+    ]);
   });
 });

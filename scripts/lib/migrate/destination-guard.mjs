@@ -132,15 +132,18 @@ export function assertSafeDestination(target, paths, verb) {
 /**
  * Whether a file migration created may be removed by --sync: it must lie in a
  * migration-owned namespace, plugins/claude-<name>/ in the AGY configuration or
- * .agents/plugins/claude-project/ of a repository the current plan resolved,
- * and be a safe destination. Aggregate files a user may share, such as AGY's
- * own mcp_config.json or a repository's .agents/mcp_config.json, never qualify.
+ * .agents/plugins/claude-<name>/ of a repository the current plan resolved
+ * (claude-project for repository assets and claude-<slug> for repo-scoped
+ * plugins), and be a safe destination. Aggregate files a user may share, such
+ * as AGY's own mcp_config.json or a repository's .agents/mcp_config.json, never
+ * qualify.
  * @param {string} target
  * @param {{ homeDir: string, geminiConfigDir: string, geminiCliSettingsPath: string, pluginsDir: string }} paths
  * @param {string[]} planRepos  repository roots the fresh plan resolved
  */
 export function removableNamespaceRoot(target, paths, planRepos) {
   const abs = path.resolve(target);
+  const absReal = canonicalAbsolutePath(abs);
   const pluginsDir = path.resolve(paths.pluginsDir);
   const candidates = [];
   if (isInsideRoot(pluginsDir, abs) && !samePath(pluginsDir, abs)) {
@@ -148,9 +151,15 @@ export function removableNamespaceRoot(target, paths, planRepos) {
     if (first.startsWith('claude-') && first !== path.relative(pluginsDir, abs)) candidates.push(path.join(pluginsDir, first));
   }
   for (const repo of planRepos) {
-    if (isBroadDirectory(repo, paths.homeDir)) continue;
-    const namespace = path.join(path.resolve(repo), '.agents', 'plugins', 'claude-project');
-    if (isInsideRoot(namespace, abs) && !samePath(namespace, abs)) candidates.push(namespace);
+    const repoRoot = safeRealpath(repo);
+    if (isBroadDirectory(repoRoot, paths.homeDir)) continue;
+    const repoPluginsDir = path.join(repoRoot, '.agents', 'plugins');
+    if (!isInsideRoot(repoPluginsDir, absReal) || samePath(repoPluginsDir, absReal)) continue;
+    const rel = path.relative(repoPluginsDir, absReal);
+    const first = rel.split(path.sep)[0];
+    if (first.startsWith('claude-') && first !== rel) {
+      candidates.push(path.join(repoPluginsDir, first));
+    }
   }
   const namespace = candidates[0];
   if (!namespace || unsafeDestinationReason(abs, paths)) return null;

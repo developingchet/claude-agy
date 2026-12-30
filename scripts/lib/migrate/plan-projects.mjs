@@ -32,6 +32,7 @@ import {
   sha256Hex,
 } from './fs-utils.mjs';
 import { convertHooksObject, createHookBridge, stageHookBridgeFiles } from './hooks.mjs';
+import { loadManifest, manifestIntegrity } from './manifest.mjs';
 import {
   isDangerousRecordPath,
   isDeniedName,
@@ -49,10 +50,11 @@ const NESTED_SCAN_SKIP_DIRS = new Set(['.git', 'node_modules', '.agents', '.sere
  * Nested CLAUDE.md and CLAUDE.local.md files below a repository root. The
  * repository-root CLAUDE.md is handled separately; symlinked instruction files
  * are reported, not followed.
+ * @param {string} repoRoot
  * @param {string} repoRootReal
  * @param {object[]} warnings
  */
-function discoverNestedClaudeInstructionFiles(repoRootReal, warnings) {
+function discoverNestedClaudeInstructionFiles(repoRoot, repoRootReal, warnings) {
   const nested = [];
   const local = [];
   /** @type {Array<{ dir: string, rel: string }>} */
@@ -89,6 +91,7 @@ function discoverNestedClaudeInstructionFiles(repoRootReal, warnings) {
       }
       if (lstat.isDirectory()) {
         if (NESTED_SCAN_SKIP_DIRS.has(name)) continue;
+        if (isIgnoredByGit(repoRoot, relNext)) continue;
         stack.push({ dir: full, rel: relNext });
         continue;
       }
@@ -173,8 +176,32 @@ export function planProjectAssets(ctx) {
   const resolvedRepos = [];
   if (options.includeRepos) {
     const rawRepoCandidates = [];
-    if (Array.isArray(options.projects) && options.projects.length > 0) {
-      for (const p of options.projects) rawRepoCandidates.push({ path: validateCliPath(p, '--project'), explicit: true });
+    const hasRegisterProject = Array.isArray(options.registerProjects) && options.registerProjects.length > 0;
+    if (hasRegisterProject) {
+      try {
+        const manifest = loadManifest(paths);
+        if (manifestIntegrity(manifest).status === 'verified'
+          && manifest.migration_options && Array.isArray(manifest.migration_options.projects)) {
+          for (const p of manifest.migration_options.projects) {
+            if (typeof p !== 'string' || !p.trim()) continue;
+            try {
+              rawRepoCandidates.push({ path: validateCliPath(p, 'recorded project'), explicit: false });
+            } catch (err) {
+              warnings.push({
+                category: 'repos',
+                target: p,
+                message: `Skipped recorded project path: ${err instanceof Error ? err.message : String(err)}`,
+              });
+            }
+          }
+        }
+      } catch {
+        // An unreadable manifest refuses an apply later; the dry-run still
+        // plans the projects named on this command line.
+      }
+    }
+    if ((Array.isArray(options.projects) && options.projects.length > 0) || hasRegisterProject) {
+      for (const p of options.projects || []) rawRepoCandidates.push({ path: validateCliPath(p, '--project'), explicit: true });
     } else if (claudeJson && claudeJson.projects && typeof claudeJson.projects === 'object') {
       for (const key of Object.keys(claudeJson.projects)) {
         if (isDangerousRecordPath(key)) {
@@ -367,7 +394,7 @@ export function planProjectAssets(ctx) {
 
       // Nested CLAUDE.md files become glob-scoped rules; CLAUDE.local.md is
       // wired only into a gitignored target, because it stays local.
-      const nestedClaude = discoverNestedClaudeInstructionFiles(repoRootReal, warnings);
+      const nestedClaude = discoverNestedClaudeInstructionFiles(repoRoot, repoRootReal, warnings);
       for (const nestedMd of nestedClaude.nested) {
         parity.claude_md.discovered += 1;
         if (skipAgentsMdItself(nestedMd.source, nestedMd.relPosix)) continue;
@@ -381,7 +408,7 @@ export function planProjectAssets(ctx) {
           continue;
         }
         const relDir = path.posix.dirname(nestedMd.relPosix);
-        const globs = [`**/${relDir}/**`];
+        const globs = [`${relDir}/**`];
         const converted = convertRuleToAgyReference(nestedMd.relPosix, nestedMd.relPosix, content, { globs });
         if (converted.byteSize > AGY_RULE_MAX_BYTES) {
           warnings.push({
@@ -415,7 +442,7 @@ export function planProjectAssets(ctx) {
         const content = readUtf8Safe(localMd.source);
         const relDir = path.posix.dirname(localMd.relPosix);
         const isRoot = relDir === '.';
-        const globs = isRoot ? [] : [`**/${relDir}/**`];
+        const globs = isRoot ? [] : [`${relDir}/**`];
         const converted = convertRuleToAgyReference(localMd.relPosix, localMd.relPosix, content, { globs });
         if (converted.hasCircularRef) {
           warnings.push({

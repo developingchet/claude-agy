@@ -166,7 +166,7 @@ function runMigrateDryRun(options) {
   let assist = null;
   if (options.assist) {
     const workspace = writeAssistWorkspace(plan);
-    const validation = validateAssistProposals(workspace.dir);
+    const validation = validateAssistProposals(workspace.dir, { runFixtures: options.runFixtures === true });
     assist = {
       proposals_dir: workspace.dir,
       gaps_path: workspace.gaps_path,
