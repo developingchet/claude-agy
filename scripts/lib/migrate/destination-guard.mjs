@@ -143,6 +143,7 @@ export function assertSafeDestination(target, paths, verb) {
  */
 export function removableNamespaceRoot(target, paths, planRepos) {
   const abs = path.resolve(target);
+  const absReal = safeRealpath(abs);
   const pluginsDir = path.resolve(paths.pluginsDir);
   const candidates = [];
   if (isInsideRoot(pluginsDir, abs) && !samePath(pluginsDir, abs)) {
@@ -150,10 +151,11 @@ export function removableNamespaceRoot(target, paths, planRepos) {
     if (first.startsWith('claude-') && first !== path.relative(pluginsDir, abs)) candidates.push(path.join(pluginsDir, first));
   }
   for (const repo of planRepos) {
-    if (isBroadDirectory(repo, paths.homeDir)) continue;
-    const repoPluginsDir = path.join(path.resolve(repo), '.agents', 'plugins');
-    if (!isInsideRoot(repoPluginsDir, abs) || samePath(repoPluginsDir, abs)) continue;
-    const rel = path.relative(repoPluginsDir, abs);
+    const repoRoot = safeRealpath(repo);
+    if (isBroadDirectory(repoRoot, paths.homeDir)) continue;
+    const repoPluginsDir = path.join(repoRoot, '.agents', 'plugins');
+    if (!isInsideRoot(repoPluginsDir, absReal) || samePath(repoPluginsDir, absReal)) continue;
+    const rel = path.relative(repoPluginsDir, absReal);
     const first = rel.split(path.sep)[0];
     if (first.startsWith('claude-') && first !== rel) {
       candidates.push(path.join(repoPluginsDir, first));
