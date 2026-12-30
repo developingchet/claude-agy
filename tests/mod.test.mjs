@@ -688,7 +688,7 @@ test('Mod 3. Registers the four AGY roles (model: inherit, omitClaudeMd: true) a
 
     assert.deepEqual(
       h.registeredCommands.map((c) => c.name),
-      ['agy-doctor', 'agy-models', 'agy-quota', 'agy-runs', 'agy-agents', 'agy-conversations', 'agy-status', 'agy-pane', 'agy-stats'],
+      ['agy-doctor', 'agy-models', 'agy-quota', 'agy-runs', 'agy-agents', 'agy-conversations', 'agy-status', 'agy-pane', 'agy-stats', 'agy-sync', 'agy-review'],
     );
 
     const origin = { kind: 'composer' };

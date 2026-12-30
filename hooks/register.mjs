@@ -91,24 +91,29 @@ function isAutoRole(role) {
 
 const MODEL_HINT = 'If the request names an AGY model, start the Agent task prompt with "AGY model: <name>" on its own line, followed by the task. To continue an earlier AGY conversation, add a line "AGY resume: <conversation id>" in the same place.';
 
-// Leading "AGY model:" and "AGY resume:" lines, in any order. An "AGY
-// provider:" line is parsed only so the run can be refused: the plugin
-// delegates to AGY alone.
-const TASK_HEADER_RE = /^(?:[ \t]*\r?\n)*[ \t]*AGY (model|provider|resume):[ \t]*([^\r\n]+)(?:\r?\n|$)/i;
+// Leading "AGY model:", "AGY resume:", and repeatable "AGY image:" lines,
+// in any order. An "AGY provider:" line is parsed only so the run can be
+// refused: the plugin delegates to AGY alone.
+const TASK_HEADER_RE = /^(?:[ \t]*\r?\n)*[ \t]*AGY (model|provider|resume|image):[ \t]*([^\r\n]+)(?:\r?\n|$)/i;
 
 function parseTaskHeaders(task) {
   let rest = String(task ?? '');
-  const found = { model: null, provider: null, resume: null };
-  for (let i = 0; i < 3; i += 1) {
+  /** @type {{ model: string | null, provider: string | null, resume: string | null, images: string[] }} */
+  const found = { model: null, provider: null, resume: null, images: [] };
+  for (let i = 0; i < 12; i += 1) {
     const m = TASK_HEADER_RE.exec(rest);
     if (!m) break;
     const key = m[1].toLowerCase();
-    if (found[key] !== null) break;
     const value = m[2].trim();
-    found[key] = value;
+    if (key === 'image') {
+      if (value) found.images.push(value);
+    } else {
+      if (found[key] !== null) break;
+      found[key] = value;
+    }
     rest = rest.slice(m[0].length);
   }
-  return { model: found.model, provider: found.provider, resume: found.resume, rest };
+  return { model: found.model, provider: found.provider, resume: found.resume, images: found.images, rest };
 }
 
 function runTitle(run) {
@@ -146,6 +151,8 @@ const AGY_COMMAND_NAMES = [
   'agy-status',
   'agy-pane',
   'agy-stats',
+  'agy-sync',
+  'agy-review',
 ];
 
 const COMMAND_TO_SUBCOMMAND = {
@@ -168,6 +175,8 @@ const COMMAND_HELP = {
   'agy-status': 'Usage: /agy-status [cleanup|json] - show tracked Mod runs; cleanup aborts active runs.',
   'agy-pane': 'Usage: /agy-pane [off] - open the live AGY run pane; off closes it and keeps it closed for later runs in this session.',
   'agy-stats': 'Usage: /agy-stats [--since <7d|24h|...>] [--cwd <dir>] [--failures N] [--json] - summarize the AGY run journal: outcomes, durations, tokens, policy denials and recent failures.',
+  'agy-sync': 'Usage: /agy-sync [--json] - check Claude Code to AGY migration drift without modifying files.',
+  'agy-review': 'Usage: /agy-review [base-ref] [model] - fill the prompt box with a read-only AGY diff review request.',
 };
 
 const OWNER_ORIGINS = new Set(['composer', 'bridge', 'sdk']);
@@ -231,7 +240,7 @@ function modelNamesEffort(model) {
   return /(?:^|[-\s])(?:low|medium|high|xhigh|max)$/.test(value) || /\((?:low|medium|high|xhigh|max)\)$/.test(value);
 }
 
-function buildRunArgv(scriptPath, activeCwd, cancelPath, role, conversationId, options, answerDir = '') {
+function buildRunArgv(scriptPath, activeCwd, cancelPath, role, conversationId, options, answerDir = '', images = []) {
   const argv = [
     'node',
     scriptPath,
@@ -259,8 +268,15 @@ function buildRunArgv(scriptPath, activeCwd, cancelPath, role, conversationId, o
   const opts = options && typeof options === 'object' ? options : {};
   // The wrapper refuses a contained run when the host cannot provide
   // containment rather than running uncontained.
-  if (opts.containment === 'bwrap') {
-    argv.push('--contain', 'bwrap');
+  if (opts.containment === 'bwrap' || opts.containment === 'seatbelt' || opts.containment === 'auto') {
+    argv.push('--contain', opts.containment);
+  }
+  if (Array.isArray(images)) {
+    for (const imgPath of images) {
+      if (typeof imgPath === 'string' && imgPath.trim()) {
+        argv.push('--image', imgPath.trim());
+      }
+    }
   }
   // Budgets: 0 or empty means none, and the wrapper refuses a budget it
   // cannot enforce for the chosen transport.
@@ -972,6 +988,20 @@ async function registerAgyCapabilities($) {
       argumentHint: '[--since 7d] [--json]',
     });
   } catch {}
+  try {
+    await $.command.register({
+      name: 'agy-sync',
+      description: 'Check Claude Code to AGY migration drift without modifying files',
+      argumentHint: '[--json]',
+    });
+  } catch {}
+  try {
+    await $.command.register({
+      name: 'agy-review',
+      description: 'Fill the prompt box with a read-only AGY diff review request',
+      argumentHint: '[base-ref] [model]',
+    });
+  } catch {}
 }
 
 // A pane the plugin opens on its own waits undrawn on narrow terminals; one the
@@ -1590,6 +1620,89 @@ async function handleAgyStatusCommand($, rawArgs) {
   return { text: `${head}\n${shown.join('\n')}\n${usage}` };
 }
 
+async function handleAgySyncCommand($, rawArgs) {
+  const args = splitSimpleArgs(rawArgs);
+  if (args.some((arg) => arg === '--help' || arg === '-h')) {
+    return { text: COMMAND_HELP['agy-sync'] };
+  }
+  const wantJson = args.length === 1 && args[0] === '--json';
+  if (args.length > 0 && !wantJson) {
+    return { text: COMMAND_HELP['agy-sync'] };
+  }
+  const scriptPath = joinPath($.plugin.root, 'scripts/migrate.mjs');
+  const argv = ['node', scriptPath, '--sync', '--check', '--json'];
+  let configuredHome = '';
+  try {
+    const value = await $.env.get('CLAUDE_AGY_HOME');
+    if (typeof value === 'string' && value.trim()) configuredHome = value.trim();
+  } catch {}
+  if (configuredHome) argv.push('--home', configuredHome);
+  let cwd;
+  try {
+    const liveCwd = await $.session.cwd();
+    if (typeof liveCwd === 'string' && liveCwd.trim()) cwd = liveCwd.trim();
+  } catch {}
+  let res;
+  try {
+    res = await $.process.run(argv, cwd ? { cwd, timeoutMs: 15000 } : { timeoutMs: 15000 });
+  } catch {
+    return { text: '/agy-sync requires local CLI process access.' };
+  }
+  const rawOut = String(res?.stdout || '').trim();
+  if (wantJson) {
+    return { text: rawOut || String(res?.stderr || '').trim() || 'No output from migrate.mjs --sync --check.' };
+  }
+  /** @type {any} */
+  let parsed = null;
+  try { parsed = JSON.parse(rawOut); } catch {}
+  if (!parsed || typeof parsed !== 'object') {
+    return { text: `AGY migration sync check failed (exit ${res?.exitCode ?? 'unknown'}): ${String(res?.stderr || rawOut || 'invalid JSON').slice(0, 400)}` };
+  }
+  if (parsed.ok === false) {
+    return { text: `AGY migration sync check error: ${parsed.error || 'unknown error'}` };
+  }
+  const count = Array.isArray(parsed.planned_changes) ? parsed.planned_changes.length : 0;
+  const unverified = Number.isInteger(parsed.unverified_records) ? parsed.unverified_records : 0;
+  const integrity = typeof parsed.manifest_integrity === 'string' ? parsed.manifest_integrity : 'unknown';
+  if (parsed.in_sync === true) {
+    return { text: `AGY migration sync: in sync (manifest ${integrity}, ${unverified} unverified record(s)).` };
+  }
+  const hint = unverified > 0
+    ? 'Run /agy:migrate --sync (or --repair-manifest for legacy unverified records).'
+    : 'Run /agy:migrate --sync to review pending changes.';
+  return { text: `AGY migration sync: drift detected (${count} planned change(s), manifest ${integrity}, ${unverified} unverified record(s)). ${hint}` };
+}
+
+async function handleAgyReviewCommand($, rawArgs) {
+  const args = splitSimpleArgs(rawArgs);
+  if (args.some((arg) => arg === '--help' || arg === '-h')) {
+    return { text: COMMAND_HELP['agy-review'] };
+  }
+  if (args.length > 2 || args.some((arg) => arg.startsWith('-') || /[\r\n\0]/.test(arg))) {
+    return { text: COMMAND_HELP['agy-review'] };
+  }
+  const baseRef = args[0] ? args[0].trim() : '';
+  const model = args[1] ? args[1].trim() : '';
+  const modelLine = model ? `AGY model: ${model}\n` : '';
+  const scopeText = baseRef ? `against ${baseRef}` : 'in the current working tree';
+  const promptText = `Have agy:reviewer review my changes ${scopeText} as a read-only subagent and report the most important bugs with file and line.\n${modelLine}`.trim();
+  try {
+    const box = await $.prompt.read();
+    const hasDraft = Boolean(box && typeof box.text === 'string' && box.text.trim());
+    const filled = await $.prompt.fill(hasDraft ? { text: `\n${promptText}`, mode: 'append' } : { text: promptText, mode: 'replace' });
+    if (filled && filled.isFilled) {
+      return { text: 'Read-only AGY review prompt is ready in the prompt box. Press Enter to run it.' };
+    }
+  } catch {}
+  try {
+    const copied = await $.ui.copy(promptText);
+    if (copied) {
+      return { text: 'Read-only AGY review prompt copied to clipboard:\n' + promptText };
+    }
+  } catch {}
+  return { text: promptText };
+}
+
 async function runInstantCommand($, commandName, rawArgs, origin) {
   const originKind = origin && typeof origin.kind === 'string' ? origin.kind : '';
   if (!OWNER_ORIGINS.has(originKind)) {
@@ -1601,6 +1714,12 @@ async function runInstantCommand($, commandName, rawArgs, origin) {
   }
   if (commandName === 'agy-pane') {
     return handleAgyPaneCommand($, rawArgs);
+  }
+  if (commandName === 'agy-sync') {
+    return handleAgySyncCommand($, rawArgs);
+  }
+  if (commandName === 'agy-review') {
+    return handleAgyReviewCommand($, rawArgs);
   }
 
   const subcmd = COMMAND_TO_SUBCOMMAND[commandName];
@@ -1894,6 +2013,7 @@ export function register(on, options) {
       conversationId,
       requestedModel ? { ...pluginOptions, default_model: requestedModel } : pluginOptions,
       answerDir,
+      headers.images,
     );
 
     const startedNow = Date.now();

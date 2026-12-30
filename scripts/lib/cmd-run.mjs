@@ -49,6 +49,7 @@ import {
   checkSandboxCapability,
   checkSettingsCapability,
   loadSyncedPermissions,
+  prepareImageAttachments,
   reconcileRequestedEffort,
   resolveEnforcement,
   resolveRequestedModel,
@@ -282,9 +283,12 @@ export async function cmdRun(argv) {
       platform: containmentPlatform(process.env),
     });
 
-    const { effectivePrompt, diffSummary } = opts.diff
+    const imageInfo = prepareImageAttachments(opts.images, absCwd, absAddDirs, opts, homeDir, preWarnings);
+    const basePrompt = opts.diff
       ? buildDiffPrompt(opts, absCwd, cleanEnv, promptText, preWarnings)
       : { effectivePrompt: promptText, diffSummary: null };
+    const effectivePrompt = imageInfo.promptPrefix ? `${imageInfo.promptPrefix}${basePrompt.effectivePrompt}` : basePrompt.effectivePrompt;
+    const diffSummary = basePrompt.diffSummary;
 
     let execCwd = absCwd;
     /** @type {import('./git-snapshot.mjs').GitSnapshot | null} */
@@ -372,7 +376,7 @@ export async function cmdRun(argv) {
 
     const builtEnvelope = buildRunEnvelope({
       opts, run, outcome, output, changedFiles, responseNonce, modeLabel, finalConvId, finalModel,
-      agyVersion, resumedFrom, diffSummary, syncedPerms, absCwd, durationMs,
+      agyVersion, resumedFrom, diffSummary, images: imageInfo.attachments, syncedPerms, absCwd, durationMs,
       containment: containmentProvenance(containPlan, { createdConfigFiles, quarantinedConfigFiles: quarantine.quarantined }),
       budget,
     });

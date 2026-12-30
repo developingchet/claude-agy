@@ -199,6 +199,7 @@ function buildProvenance(ctx) {
       : {}),
     ...(resumedFrom ? { resumed_from: resumedFrom } : {}),
     ...(diffSummary ? { diff_summary: diffSummary } : {}),
+    ...(Array.isArray(ctx.images) && ctx.images.length > 0 ? { images: ctx.images } : {}),
     ...(syncedPerms
       ? {
         claude_permissions_synced: {
