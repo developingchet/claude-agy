@@ -10,7 +10,8 @@
 
 `~` is `%USERPROFILE%` on Windows. Google's [MCP page](https://antigravity.google/docs/mcp) describes the format.
 `agy mcp list` shows each configured server and whether it is enabled; `add`, `remove`, `enable` and `disable` edit
-the entries.
+the entries. For how an MCP tool result is carried in an ACP `tool_call_update`, see
+[acp-tool-updates.md](acp-tool-updates.md).
 
 ## Disabled servers
 
