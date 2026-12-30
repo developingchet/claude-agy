@@ -1,3 +1,10 @@
+## Unreleased
+
+### Fixed
+
+- Nested `CLAUDE.md` candidates are checked against the repository's real path, so a swapped parent link cannot pull a file outside the repository into the migration.
+- `doctor` labels hook bridge failures as `global:` or `repo:` and does not treat a home directory that is itself a git repository as the workspace repository.
+
 ## 0.3.1
 
 ### Fixed

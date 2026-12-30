@@ -80,6 +80,14 @@ function addNestedClaudeCandidate(relPath, repoRootReal, warnings, nested, local
     return;
   }
   if (!lstat.isFile()) return;
+  if (!resolveContainedRealpath(repoRootReal, full)) {
+    warnings.push({
+      category: 'claude_md_symlink',
+      target: full,
+      message: `Skipped ${rel}: its path resolves outside the repository root or through a link.`,
+    });
+    return;
+  }
   if (name === 'CLAUDE.md') {
     if (parts.length === 1) return;
     nested.push({ source: full, relPosix: rel });
