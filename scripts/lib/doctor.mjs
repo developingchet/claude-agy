@@ -225,9 +225,22 @@ function probeMigrationSync(homeDir) {
   };
 }
 
+function canonicalPath(target) {
+  const absolute = path.resolve(target);
+  try {
+    return fs.realpathSync.native(absolute);
+  } catch {
+    try {
+      return fs.realpathSync(absolute);
+    } catch {
+      return absolute;
+    }
+  }
+}
+
 function gitWorktreeRoot(cwd, homeDir) {
-  const home = path.resolve(homeDir);
-  let cursor = path.resolve(cwd);
+  const home = canonicalPath(homeDir);
+  let cursor = canonicalPath(cwd);
   for (;;) {
     if (cursor === home) return null;
     if (fs.existsSync(path.join(cursor, '.git'))) return cursor;
