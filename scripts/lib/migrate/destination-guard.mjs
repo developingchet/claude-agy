@@ -143,7 +143,7 @@ export function assertSafeDestination(target, paths, verb) {
  */
 export function removableNamespaceRoot(target, paths, planRepos) {
   const abs = path.resolve(target);
-  const absReal = safeRealpath(abs);
+  const absReal = canonicalAbsolutePath(abs);
   const pluginsDir = path.resolve(paths.pluginsDir);
   const candidates = [];
   if (isInsideRoot(pluginsDir, abs) && !samePath(pluginsDir, abs)) {
