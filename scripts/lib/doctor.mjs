@@ -225,9 +225,24 @@ function probeMigrationSync(homeDir) {
   };
 }
 
-function gitWorktreeRoot(cwd) {
-  let cursor = path.resolve(cwd);
+function canonicalPath(target) {
+  const absolute = path.resolve(target);
+  try {
+    return fs.realpathSync.native(absolute);
+  } catch {
+    try {
+      return fs.realpathSync(absolute);
+    } catch {
+      return absolute;
+    }
+  }
+}
+
+function gitWorktreeRoot(cwd, homeDir) {
+  const home = canonicalPath(homeDir);
+  let cursor = canonicalPath(cwd);
   for (;;) {
+    if (cursor === home) return null;
     if (fs.existsSync(path.join(cursor, '.git'))) return cursor;
     const parent = path.dirname(cursor);
     if (parent === cursor) return null;
@@ -257,20 +272,22 @@ function probeHookBridge(homeDir, skipHostGeminiAudits, cwd = process.cwd()) {
   }
   let configsChecked = 0;
   if (!skipHostGeminiAudits) {
-    const pluginRoots = [{ dir: path.join(homeDir, '.gemini', 'config', 'plugins'), claudeOnly: false }];
-    const repoRoot = gitWorktreeRoot(cwd);
-    if (repoRoot) pluginRoots.push({ dir: path.join(repoRoot, '.agents', 'plugins'), claudeOnly: true });
+    const pluginRoots = [
+      { dir: path.join(homeDir, '.gemini', 'config', 'plugins'), claudeOnly: false, label: 'global' },
+    ];
+    const repoRoot = gitWorktreeRoot(cwd, homeDir);
+    if (repoRoot) pluginRoots.push({ dir: path.join(repoRoot, '.agents', 'plugins'), claudeOnly: true, label: 'repo' });
     const pluginDirs = [];
     for (const root of pluginRoots) {
       try {
         for (const entry of fs.readdirSync(root.dir, { withFileTypes: true })) {
           if (!entry.isDirectory()) continue;
           if (root.claudeOnly && !entry.name.startsWith('claude-')) continue;
-          pluginDirs.push(path.join(root.dir, entry.name));
+          pluginDirs.push({ dir: path.join(root.dir, entry.name), label: root.label });
         }
       } catch {}
     }
-    for (const dir of pluginDirs) {
+    for (const { dir, label } of pluginDirs) {
       const configPath = path.join(dir, 'hook-bridge.json');
       if (!fs.existsSync(configPath)) continue;
       configsChecked += 1;
@@ -289,7 +306,7 @@ function probeHookBridge(homeDir, skipHostGeminiAudits, cwd = process.cwd()) {
       } catch {
         detail = String(preflight.stderr || '').trim() || `preflight exited ${preflight.status}`;
       }
-      if (!ok) failures.push(`${path.basename(dir)}/hook-bridge.json: ${detail || 'preflight failed'}`);
+      if (!ok) failures.push(`${label}:${path.basename(dir)}/hook-bridge.json: ${detail || 'preflight failed'}`);
     }
   }
   return {

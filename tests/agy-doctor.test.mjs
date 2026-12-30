@@ -536,12 +536,17 @@ test('agy version, help, configuration and listing commands run from an empty di
   });
 });
 
-test('doctor reports a broken repository-scoped hook bridge map', async () => {
+test('doctor labels global and repository hook bridge maps and ignores a home git repository', async () => {
   await withTempDir(async (dir) => {
     const repo = path.join(dir, 'repo');
     fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
     const home = path.join(dir, 'home');
-    fs.mkdirSync(home, { recursive: true });
+    const globalPlugin = path.join(home, '.gemini', 'config', 'plugins', 'claude-user');
+    fs.mkdirSync(globalPlugin, { recursive: true });
+    fs.writeFileSync(path.join(globalPlugin, 'hook-bridge.json'), JSON.stringify({
+      version: 1,
+      hooks: { broken: { event: 'Bogus', command: 'echo' } },
+    }));
     const pluginDir = path.join(repo, '.agents', 'plugins', 'claude-project');
     fs.mkdirSync(pluginDir, { recursive: true });
     fs.writeFileSync(path.join(pluginDir, 'hook-bridge.json'), JSON.stringify({
@@ -551,7 +556,20 @@ test('doctor reports a broken repository-scoped hook bridge map', async () => {
     const res = await runWrapperAsync(['doctor'], { cwd: repo, env: { CLAUDE_AGY_HOME: home } });
     assert.equal(res.code, EXIT.SUCCESS, res.stderr);
     assert.equal(res.json?.hook_bridge?.ok, false);
-    assert.equal(res.json?.hook_bridge?.configs_checked, 1);
-    assert.ok((res.json?.hook_bridge?.failures || []).some((item) => /claude-project\/hook-bridge\.json/.test(item)));
+    assert.equal(res.json?.hook_bridge?.configs_checked, 2);
+    assert.ok((res.json?.hook_bridge?.failures || []).some((item) => /^repo:claude-project\/hook-bridge\.json/.test(item)));
+    assert.ok((res.json?.hook_bridge?.failures || []).some((item) => /^global:claude-user\/hook-bridge\.json/.test(item)));
+
+    fs.mkdirSync(path.join(home, '.git'), { recursive: true });
+    const homePlugin = path.join(home, '.agents', 'plugins', 'claude-home');
+    fs.mkdirSync(homePlugin, { recursive: true });
+    fs.writeFileSync(path.join(homePlugin, 'hook-bridge.json'), JSON.stringify({
+      version: 1,
+      hooks: { broken: { event: 'Bogus', command: 'echo' } },
+    }));
+    const fromHome = await runWrapperAsync(['doctor'], { cwd: home, env: { CLAUDE_AGY_HOME: home } });
+    assert.equal(fromHome.code, EXIT.SUCCESS, fromHome.stderr);
+    assert.equal(fromHome.json?.hook_bridge?.configs_checked, 1);
+    assert.equal((fromHome.json?.hook_bridge?.failures || []).some((item) => /claude-home/.test(item)), false);
   });
 });
