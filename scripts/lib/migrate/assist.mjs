@@ -43,12 +43,30 @@ export function buildGapList(plan) {
   const hooks = [];
   const agents = [];
   for (const item of warnings) {
-    if (['hooks_unmapped', 'plugin_hooks_unmapped', 'project_hooks_unmapped', 'user_hooks_unmapped', 'hooks_handler_type', 'hooks_matcher_regex', 'hooks_matcher_unknown'].includes(item.category)) {
-      hooks.push({ category: item.category, target: item.target, message: item.message });
+    if (['hooks_unmapped', 'plugin_hooks_unmapped', 'project_hooks_unmapped', 'user_hooks_unmapped', 'hooks_handler_type', 'hooks_matcher_mcp', 'hooks_matcher_regex', 'hooks_matcher_unknown', 'hooks_plugin_root_unresolved'].includes(item.category)) {
+      const gap = { category: item.category, target: item.target, message: item.message };
+      if (item.hook_id) gap.hook_id = item.hook_id;
+      if (item.event) gap.event = item.event;
+      if (item.matcher) gap.matcher = item.matcher;
+      hooks.push(gap);
     }
     if (['agent_field', 'agent_model', 'agent_tool', 'agent_tools_unmapped', 'agent_skill_unresolved', 'plugin_agent'].includes(item.category)) {
       agents.push({ category: item.category, target: item.target, message: item.message });
     }
+  }
+  const agentDecisions = Array.isArray(plan.agent_decisions) ? plan.agent_decisions : [];
+  for (const decision of agentDecisions) {
+    if (!decision || typeof decision !== 'object') continue;
+    agents.push({
+      category: `agent_decision_${decision.kind}`,
+      target: decision.source,
+      agent: decision.agent,
+      kind: decision.kind,
+      item: decision.item,
+      decision: decision.decision,
+      reason: decision.reason,
+      message: `Agent "${decision.agent}" ${decision.kind} "${decision.item}" -> ${decision.decision}: ${decision.reason}`,
+    });
   }
   const permissions = [];
   /** @type {AnyRecord[]} */
@@ -83,6 +101,12 @@ function buildPrompt(plan, gaps) {
     '- Never modify live destinations (`~/.gemini`, repositories, or the migration manifest).',
     '- Write drafts only under `proposed/`: optional `permissions.json`, `hooks.proposed.json` and `hook-bridge.json`. Never write `hook-bridge.mjs`; migration copies the repository bridge.',
     '- Every drafted hook stays disabled (`"enabled": false`) and every command handler is referenced through `hook-bridge.json`; a human reviews the diff before enabling anything.',
+    '- For MCP tools in `proposed/hooks.proposed.json`, use `call_mcp_tool` only. Never emit `mcp_<server>_<tool>` or `mcp__*` matchers.',
+    '- Store the original Claude matcher regex in each `PreToolUse` / `PostToolUse` entry of `proposed/hook-bridge.json` (`"matcher": "<claude-regex>"`) so `hook-bridge.mjs` filters calls by server and tool name.',
+    '- AGY prefixes plugin-scoped MCP servers as `claude-user_<server>` or `claude-<slug>_<server>`; `hook-bridge.mjs` strips `claude-user_` by default and applies `server_prefix_map` in `proposed/hook-bridge.json` to map migrated plugin prefixes back to Claude naming.',
+    '- Include every Claude guard hook listed in `gaps.json` (never omit MCP write or policy guards).',
+    '- Resolve plugin script paths explicitly to absolute paths in `proposed/hook-bridge.json`; never leave `${PLUGIN_ROOT}` or `${CLAUDE_PLUGIN_ROOT}` unexpanded (AGY may not set them).',
+    '- Never propose `permissions.allow` rules for MCP servers guarded by a `PreToolUse` hook.',
     '- A human or the next `/agy:migrate --assist` run validates permissions through the policy translator and hook schema/commands statically. Only after human review, `--assist --run-fixtures` runs each bridged entry once with mock stdin in a minimal-environment fixture and must return exit 0 valid JSON without a `hook-bridge: ` error.',
     '',
     `Gaps: ${gaps.hooks.length} hook(s), ${gaps.permissions.length} permission(s), ${gaps.agents.length} agent issue(s).`,
@@ -100,7 +124,10 @@ export function writeAssistWorkspace(plan) {
   fs.mkdirSync(path.join(dir, 'proposed'), { recursive: true });
   const gaps = buildGapList(plan);
   const gapsPath = path.join(dir, 'gaps.json');
-  fs.writeFileSync(gapsPath, `${JSON.stringify({ plan_id: plan.plan_id, gaps }, null, 2)}\n`);
+  const guardedMcpMatchers = Array.isArray(plan.operations?.guarded_mcp_matchers)
+    ? plan.operations.guarded_mcp_matchers
+    : [];
+  fs.writeFileSync(gapsPath, `${JSON.stringify({ plan_id: plan.plan_id, guarded_mcp_matchers: guardedMcpMatchers, gaps }, null, 2)}\n`);
   const promptPath = path.join(dir, 'prompt.md');
   fs.writeFileSync(promptPath, buildPrompt(plan, gaps));
   return { dir, gaps, gaps_path: gapsPath, prompt_path: promptPath };
@@ -109,8 +136,9 @@ export function writeAssistWorkspace(plan) {
 /**
  * @param {string} filePath
  * @param {string[]} errors
+ * @param {readonly string[]} [guardedMcpMatchers]
  */
-function validatePermissionsDoc(filePath, errors) {
+function validatePermissionsDoc(filePath, errors, guardedMcpMatchers = []) {
   let doc;
   try {
     doc = JSON.parse(fs.readFileSync(filePath, 'utf8'));
@@ -140,7 +168,7 @@ function validatePermissionsDoc(filePath, errors) {
       errors.push('permission suggestion has an invalid rule');
       continue;
     }
-    const translated = translateClaudePermissionRule(rule, bucket, null);
+    const translated = translateClaudePermissionRule(rule, bucket, { guardedMcpMatchers });
     checked += 1;
     if (!translated.ok) errors.push(`permission suggestion refused: ${rule} (${translated.reason})`);
   }
@@ -182,10 +210,12 @@ function bridgeFailureDetail(out) {
 }
 
 /**
- * @param {string} claudeEvent
+ * Build a safe mock AGY payload matching the bridged hook's event and matcher.
+ * @param {{ event: string, matcher?: string }} entry
  * @param {string} fixtureDir
  */
-function mockAgyPayloadFor(claudeEvent, fixtureDir) {
+function mockAgyPayloadFor(entry, fixtureDir) {
+  const claudeEvent = entry.event;
   const base = {
     conversationId: 'fixture-conversation',
     transcriptPath: path.join(fixtureDir, 'transcript.jsonl'),
@@ -194,9 +224,33 @@ function mockAgyPayloadFor(claudeEvent, fixtureDir) {
     hookEventName: AGY_EVENT_FOR_CLAUDE[claudeEvent] || claudeEvent,
   };
   if (claudeEvent === 'PreToolUse' || claudeEvent === 'PostToolUse') {
+    const matcher = typeof entry.matcher === 'string' ? entry.matcher : '';
+    /** @type {{ id: string, name: string, args: Record<string, any> }} */
+    let toolCall = { id: 'fixture-call', name: 'read_file', args: { Path: path.join(fixtureDir, 'sample.txt') } };
+    if (/mcp__/.test(matcher) && !/\b(?:Read|Bash|PowerShell|Write|Edit|MultiEdit|Grep|Glob|LS|WebFetch|WebSearch|Agent|Task)\b/.test(matcher)) {
+      toolCall = { id: 'fixture-call', name: 'call_mcp_tool', args: { ServerName: 'fixture-srv', ToolName: 'fixture_tool', Arguments: {} } };
+    } else if (/\b(?:Bash|PowerShell)\b/.test(matcher) && !/\bRead\b/.test(matcher)) {
+      toolCall = { id: 'fixture-call', name: 'run_command', args: { CommandLine: 'echo fixture' } };
+    } else if (/\bWrite\b/.test(matcher) && !/\bRead\b/.test(matcher)) {
+      toolCall = { id: 'fixture-call', name: 'write_file', args: { Path: path.join(fixtureDir, 'sample.txt'), Content: 'fixture' } };
+    } else if (/\b(?:Edit|MultiEdit)\b/.test(matcher) && !/\bRead\b/.test(matcher)) {
+      toolCall = { id: 'fixture-call', name: 'edit_file', args: { Path: path.join(fixtureDir, 'sample.txt'), Target: 'a', Replacement: 'b' } };
+    } else if (/\bWebSearch\b/.test(matcher) && !/\bRead\b/.test(matcher)) {
+      toolCall = { id: 'fixture-call', name: 'search_web', args: { query: 'example domain' } };
+    } else if (/\bWebFetch\b/.test(matcher) && !/\bRead\b/.test(matcher)) {
+      toolCall = { id: 'fixture-call', name: 'read_url_content', args: { Url: 'https://example.com' } };
+    } else if (/\b(?:Agent|Task)\b/.test(matcher) && !/\bRead\b/.test(matcher)) {
+      toolCall = { id: 'fixture-call', name: 'invoke_subagent', args: { Prompt: 'fixture task', Role: 'Fixture Helper', TypeName: 'research' } };
+    } else if (/\bGrep\b/.test(matcher) && !/\bRead\b/.test(matcher)) {
+      toolCall = { id: 'fixture-call', name: 'grep_search', args: { Query: 'fixture', SearchPath: fixtureDir } };
+    } else if (/\bGlob\b/.test(matcher) && !/\bRead\b/.test(matcher)) {
+      toolCall = { id: 'fixture-call', name: 'find_by_name', args: { Pattern: '*.txt', SearchDirectory: fixtureDir } };
+    } else if (/\bLS\b/.test(matcher) && !/\bRead\b/.test(matcher)) {
+      toolCall = { id: 'fixture-call', name: 'list_dir', args: { DirectoryPath: fixtureDir } };
+    }
     return {
       ...base,
-      toolCall: { id: 'fixture-call', name: 'read_file', args: { Path: path.join(fixtureDir, 'sample.txt') } },
+      toolCall,
       ...(claudeEvent === 'PostToolUse' ? { result: 'fixture result', error: '' } : {}),
     };
   }
@@ -209,8 +263,10 @@ function mockAgyPayloadFor(claudeEvent, fixtureDir) {
  * @param {string} dir
  * @param {string} hooksPath
  * @param {string[]} errors
+ * @param {boolean} runFixtures
+ * @param {AnyRecord | null} [gapsDoc]
  */
-function validateHookDraft(dir, hooksPath, errors, runFixtures) {
+function validateHookDraft(dir, hooksPath, errors, runFixtures, gapsDoc = null) {
   const bridgeConfigPath = path.join(dir, 'hook-bridge.json');
   let hooksDoc;
   try {
@@ -261,13 +317,16 @@ function validateHookDraft(dir, hooksPath, errors, runFixtures) {
           errors.push(`hook definition ${hookId}.${eventName} entry needs matcher and hooks[]`);
           continue;
         }
+        if (isToolEvent && /(?:^|[^A-Za-z0-9_])mcp_/.test(entry.matcher)) {
+          errors.push(`hook definition ${hookId}.${eventName} matcher "${entry.matcher}" uses mcp_* which never fires in AGY; use "call_mcp_tool" and store the Claude matcher in hook-bridge.json`);
+        }
         for (const handler of Array.isArray(list) ? list : []) {
           if (!handler || typeof handler !== 'object' || typeof handler.command !== 'string' || !handler.command.trim()) {
             errors.push(`hook definition ${hookId}.${eventName} has a handler without a command`);
             continue;
           }
           if (handler.enabled === true) errors.push(`hook definition ${hookId}.${eventName} handler must not be enabled`);
-          handlers.push({ hookId, eventName, command: handler.command });
+          handlers.push({ hookId, eventName, matcher: isToolEvent ? entry.matcher : null, command: handler.command });
         }
       }
     }
@@ -304,13 +363,21 @@ function validateHookDraft(dir, hooksPath, errors, runFixtures) {
       errors.push(`hook-bridge.json has no entry for ${apiId}`);
       continue;
     }
+    if (typeof entry.command === 'string' && /\$\{(?:CLAUDE_)?PLUGIN_ROOT\}/.test(entry.command)) {
+      errors.push(`hook-bridge.json entry ${apiId} uses unexpanded \${PLUGIN_ROOT}/\${CLAUDE_PLUGIN_ROOT}; resolve plugin script paths explicitly`);
+    }
+    if (typeof handler.matcher === 'string' && /\bcall_mcp_tool\b/.test(handler.matcher)) {
+      if (typeof entry.matcher !== 'string' || !entry.matcher.trim()) {
+        errors.push(`hook-bridge.json entry ${apiId} handles call_mcp_tool without a "matcher" in hook-bridge.json`);
+      }
+    }
     if (!runFixtures) continue;
     const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-agy-assist-fixture-'));
     try {
       const res = spawnSync(process.execPath, [bridgeScript, '--config', bridgeConfigPath, '--id', apiId, '--strict-fixture'], {
         cwd: fixtureDir,
         env: fixtureEnv(fixtureDir),
-        input: JSON.stringify(mockAgyPayloadFor(entry.event, fixtureDir)),
+        input: JSON.stringify(mockAgyPayloadFor(entry, fixtureDir)),
         encoding: 'utf8',
         timeout: 15000,
         maxBuffer: 256 * 1024,
@@ -344,6 +411,26 @@ function validateHookDraft(dir, hooksPath, errors, runFixtures) {
       try { fs.rmSync(fixtureDir, { recursive: true, force: true }); } catch {}
     }
   }
+  if (gapsDoc && Array.isArray(gapsDoc?.gaps?.hooks) && bridgeConfig && bridgeConfig.hooks) {
+    const draftMatchers = new Set(
+      Object.values(bridgeConfig.hooks)
+        .map((entry) => (entry && typeof entry.matcher === 'string' ? entry.matcher.trim() : ''))
+        .filter(Boolean)
+    );
+    const seenGapMatchers = new Set();
+    for (const gap of gapsDoc.gaps.hooks) {
+      if (!gap || (gap.category !== 'hooks_matcher_mcp' && gap.category !== 'hooks_matcher_regex')) continue;
+      if (typeof gap.hook_id !== 'string' || typeof gap.matcher !== 'string') continue;
+      if (!Object.prototype.hasOwnProperty.call(hooksDoc, gap.hook_id)) continue;
+      const matcher = gap.matcher.trim();
+      const key = `${gap.hook_id}\0${matcher}`;
+      if (!matcher || seenGapMatchers.has(key)) continue;
+      seenGapMatchers.add(key);
+      if (!draftMatchers.has(matcher)) {
+        errors.push(`proposed/hooks.proposed.json drafts "${gap.hook_id}" but omits gap hook matcher "${matcher}" from proposed/hook-bridge.json`);
+      }
+    }
+  }
   return { checked: handlers.length, fixtures };
 }
 
@@ -358,15 +445,35 @@ export function validateAssistProposals(proposalsDir, options = {}) {
   if (fs.existsSync(path.join(dir, 'hook-bridge.mjs'))) {
     errors.push('proposed/hook-bridge.mjs is not allowed: validation always uses the repository hook bridge');
   }
+  /** @type {AnyRecord | null} */
+  let gapsDoc = null;
+  const gapsPath = path.join(proposalsDir, 'gaps.json');
+  if (fs.existsSync(gapsPath)) {
+    try { gapsDoc = JSON.parse(fs.readFileSync(gapsPath, 'utf8')); } catch {}
+  }
+  /** @type {Set<string>} */
+  const guardedMatcherSet = new Set(
+    Array.isArray(gapsDoc?.guarded_mcp_matchers)
+      ? gapsDoc.guarded_mcp_matchers.filter((m) => typeof m === 'string' && m.trim())
+      : []
+  );
+  if (guardedMatcherSet.size === 0 && Array.isArray(gapsDoc?.gaps?.hooks)) {
+    for (const gap of gapsDoc.gaps.hooks) {
+      if (gap && gap.event === 'PreToolUse' && typeof gap.matcher === 'string' && /(?<![A-Za-z0-9_])mcp__/.test(gap.matcher)) {
+        guardedMatcherSet.add(gap.matcher.trim());
+      }
+    }
+  }
+  const guardedMcpMatchers = [...guardedMatcherSet];
   let permissionsChecked = 0;
   let hooksChecked = 0;
   let fixturesRun = 0;
   if (fs.existsSync(path.join(dir, 'permissions.json'))) {
-    permissionsChecked = validatePermissionsDoc(path.join(dir, 'permissions.json'), errors);
+    permissionsChecked = validatePermissionsDoc(path.join(dir, 'permissions.json'), errors, guardedMcpMatchers);
   }
   const hooksPath = path.join(dir, 'hooks.proposed.json');
   if (fs.existsSync(hooksPath)) {
-    const result = validateHookDraft(dir, hooksPath, errors, runFixtures);
+    const result = validateHookDraft(dir, hooksPath, errors, runFixtures, gapsDoc);
     hooksChecked = result.checked;
     fixturesRun = result.fixtures;
   }

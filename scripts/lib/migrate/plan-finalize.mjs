@@ -42,10 +42,10 @@ function combineCategorySets(recordedOnly, syncCategories) {
 }
 
 export function finalizeMigrationPlan(ctx) {
-  const { agentsMdAppends, applyPermissions, copiedPluginFiles, effectiveAgentsMode, excludeList,
-    expectedAgentsMdLines, expectedJsonEntries, expectedPermissionRules, filesToWrite, jsonMerges,
+  const { agentDecisions, agentsMdAppends, applyPermissions, copiedPluginFiles, effectiveAgentsMode, excludeList,
+    expectedAgentsMdLines, expectedJsonEntries, expectedPermissionRules, filesToWrite, guardedMcpMatchers, jsonMerges,
     nativePluginImports, options, parity, parityMatrix, paths, permissionMerges, resolvedRepos,
-    skippedDenied, staysBehind, unchangedItems, unreadableSources, useNativeImport, warnings,
+    skippedDenied, staysBehind, unchangedFiles, unchangedItems, unreadableSources, useNativeImport, warnings,
     workspaceMcpProduced, youCheck } = ctx;
   const onlyCategories = combineCategorySets(
     onlyCategorySet(options.only),
@@ -60,6 +60,7 @@ export function finalizeMigrationPlan(ctx) {
     nativePluginImports,
     agentsMdAppends,
     unchangedItems,
+    unchangedFiles,
     parity,
   });
 
@@ -188,16 +189,24 @@ export function finalizeMigrationPlan(ctx) {
       copied_plugin_files: copiedPluginFiles,
       json_merges: jsonMerges,
       permission_merges: permissionMerges,
+      guarded_mcp_matchers: [...(guardedMcpMatchers || [])].sort(),
       native_plugin_imports: nativePluginImports,
       agents_md_appends: agentsMdAppends,
     },
     planned_changes: plannedChanges,
     refused_destinations: refused,
     unchanged: unchangedItems,
+    unchanged_files: unchangedFiles,
     retained_targets: retainedTargets,
     unreadable_sources: unreadableSources,
     compatibility_warnings: warnings,
     you_check: youCheck.filter((item) => !isLeftOutByOnly(item.category, onlyCategories)),
+    agent_decisions: (agentDecisions || [])
+      .filter((item) => !isLeftOutByOnly(item.category, onlyCategories))
+      .map(({ category: _category, ...rest }) => rest)
+      .sort((a, b) => a.source.localeCompare(b.source)
+        || a.kind.localeCompare(b.kind)
+        || a.item.localeCompare(b.item)),
     stays_behind: staysBehind,
     skipped_denied: skippedDenied,
     parity_matrix: parityMatrix,

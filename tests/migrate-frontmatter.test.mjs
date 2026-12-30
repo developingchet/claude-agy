@@ -28,6 +28,21 @@ test('a quoted frontmatter key is the same key', () => {
   assert.equal(extractYamlScalar(parsed, 'description'), 'Text');
 });
 
+test('frontmatter lists preserve commas inside parenthesized tool scopes', () => {
+  assert.deepEqual(
+    list(
+      'tools',
+      'tools: Read, TaskStop, Agent(claude-security:scan-inventory, claude-security:scan-component-researcher, claude-security:explore), Workflow(claude-security:scan)'
+    ),
+    [
+      'Read',
+      'TaskStop',
+      'Agent(claude-security:scan-inventory, claude-security:scan-component-researcher, claude-security:explore)',
+      'Workflow(claude-security:scan)',
+    ]
+  );
+});
+
 test('frontmatter lists are read in block, flow and folded form', () => {
   assert.deepEqual(list('paths', 'paths: # sources', '- a', '- "b, c"'), ['a', 'b, c']);
   assert.deepEqual(list('paths', 'paths: [', '  "src/**/*.ts", # sources', '  lib/{a,b}/**', ']'), ['src/**/*.ts', 'lib/{a,b}/**']);

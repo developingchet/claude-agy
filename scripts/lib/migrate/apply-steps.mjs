@@ -30,6 +30,7 @@ import {
   sha256Hex,
 } from './fs-utils.mjs';
 import { assertSafeDestination } from './destination-guard.mjs';
+import { isGuardedMcpAgyRule } from '../policy/compile-agy.mjs';
 import { ensureDirTracked } from './manifest.mjs';
 import { resolveContainedDestination } from './path-guard.mjs';
 import { recordWorkspaceServers, removeWorkspaceServers } from './workspace-mcp.mjs';
@@ -96,6 +97,7 @@ export function applyJsonMerges(ctx) {
         && (removal.entries || []).some((entry) => deepEqual(e.entry, entry))));
     }
 
+    const guardedMatchers = Array.isArray(operations.guarded_mcp_matchers) ? operations.guarded_mcp_matchers : [];
     const mergedResults = [];
     for (const merge of group.merges) {
       if (!Array.isArray(doc[merge.path_key])) doc[merge.path_key] = [];
@@ -213,6 +215,7 @@ export function applyPermissionMerges(ctx) {
       }
     }
 
+    const guardedMatchers = Array.isArray(operations.guarded_mcp_matchers) ? operations.guarded_mcp_matchers : [];
     const mergedResults = [];
     for (const pm of group.merges) {
       const addedBuckets = { allow: [], ask: [], deny: [] };
@@ -224,6 +227,9 @@ export function applyPermissionMerges(ctx) {
         }
         const existingSet = new Set(doc.permissions[bucket]);
         for (const r of rulesToAdd) {
+          if (bucket === 'allow' && isGuardedMcpAgyRule(r, guardedMatchers)) {
+            throw new Error(`Refusing to merge allow rule "${r}" for an MCP server guarded by a PreToolUse hook into ${group.file}`);
+          }
           if (!existingSet.has(r)) {
             doc.permissions[bucket].push(r);
             existingSet.add(r);

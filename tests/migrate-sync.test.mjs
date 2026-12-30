@@ -10,6 +10,8 @@ import { classifyFileWrites, filterEntryOperations } from '../scripts/lib/migrat
 import { normalizePathForCompare, sha256Hex } from '../scripts/lib/migrate/fs-utils.mjs';
 import {
   buildSyntheticFixture,
+  dryRunAndApply,
+  fixtureArgs,
   runMigrateCli,
   walkFiles,
   withTempDir,
@@ -293,6 +295,59 @@ test('sync merges permissions only with an explicit mode and keeps repository al
   });
 });
 
+test('sync records applied permission mode, keeps MIGRATION_NOTES consistent, and reports in_sync without replaying merges', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    const agySettings = path.join(fx.homeDir, '.gemini', 'antigravity-cli', 'settings.json');
+    const notesPath = userPlugin(fx, 'MIGRATION_NOTES.md');
+    migrate(fx, ['--gemini-settings', agySettings]);
+    assert.equal(readManifest(fx).migration_options.apply_permissions, 'off');
+
+    // off -> --sync --apply-permissions deny-ask
+    const daDry = sync(fx, ['--gemini-settings', agySettings, '--apply-permissions', 'deny-ask']);
+    assert.equal(daDry.code, 0, daDry.stdout);
+    assert.equal(syncApply(fx, daDry.json.plan_id, ['--gemini-settings', agySettings, '--apply-permissions', 'deny-ask']).code, 0);
+    assert.equal(readManifest(fx).migration_options.apply_permissions, 'deny-ask');
+    assert.equal(readManifest(fx).migration_options_mixed, false);
+    assert.match(fs.readFileSync(notesPath, 'utf8'), /--apply-permissions deny-ask/);
+
+    // Immediate --sync --check without --apply-permissions must report in_sync.
+    const checkAfterDa = sync(fx, ['--gemini-settings', agySettings, '--check', '--json']);
+    assert.equal(checkAfterDa.code, 0, checkAfterDa.stdout);
+    assert.equal(checkAfterDa.json.in_sync, true);
+    assert.deepEqual(checkAfterDa.json.planned_changes, []);
+
+    // New Claude rule without --apply-permissions keeps notes in deny-ask mode
+    // while still merging zero rules into settings.json.
+    const claudeSettingsPath = path.join(fx.claudeDir, 'settings.json');
+    const claudeSettings = JSON.parse(fs.readFileSync(claudeSettingsPath, 'utf8'));
+    claudeSettings.permissions.deny.push('Bash(reboot:*)');
+    writeJson(claudeSettingsPath, claudeSettings);
+    const plainDry = sync(fx, ['--gemini-settings', agySettings, '--json']);
+    assert.equal(plainDry.code, 0, plainDry.stdout);
+    assert.equal(plainDry.json.planned_changes.some((c) => c.type === 'permission_merge'), false);
+    assert.equal(syncApply(fx, plainDry.json.plan_id, ['--gemini-settings', agySettings]).code, 0);
+    assert.match(fs.readFileSync(notesPath, 'utf8'), /--apply-permissions deny-ask/);
+    assert.equal(
+      JSON.parse(fs.readFileSync(agySettings, 'utf8')).permissions.deny.some((r) => /reboot/.test(r)),
+      false,
+      'plain --sync must never replay manifest apply_permissions'
+    );
+
+    // Transition to --apply-permissions all updates manifest and notes cleanly.
+    const allDry = sync(fx, ['--gemini-settings', agySettings, '--apply-permissions', 'all']);
+    assert.equal(allDry.code, 0, allDry.stdout);
+    assert.equal(syncApply(fx, allDry.json.plan_id, ['--gemini-settings', agySettings, '--apply-permissions', 'all']).code, 0);
+    assert.equal(readManifest(fx).migration_options.apply_permissions, 'all');
+    assert.equal(readManifest(fx).migration_options_mixed, false);
+    assert.match(fs.readFileSync(notesPath, 'utf8'), /--apply-permissions all/);
+    const checkAfterAll = sync(fx, ['--gemini-settings', agySettings, '--check', '--json']);
+    assert.equal(checkAfterAll.code, 0, checkAfterAll.stdout);
+    assert.equal(checkAfterAll.json.in_sync, true);
+    assert.deepEqual(checkAfterAll.json.planned_changes, []);
+  });
+});
+
 test('sync under --apply-permissions all merges no broad or repository-only allow rule', async () => {
   await withTempDir(async (root) => {
     const fx = buildSyntheticFixture(root);
@@ -544,4 +599,43 @@ test('sync drops registry entries and AGENTS.md lines the user removed after the
     { type: 'json_entry', target: registry, value: 'a' },
     { type: 'agents_md_line', target: agentsMd, value: '- old' },
   ]);
+});
+
+test('migration skips skills already discovered natively by AGY and sync removes previously duplicated copies', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    // Simulate good-skill already living in ~/.agents/skills/ and a project skill in <repo>/.agents/skills/.
+    writeText(path.join(fx.homeDir, '.agents', 'skills', 'good-skill', 'SKILL.md'), '---\nname: good-skill\ndescription: Native AGY copy\n---\n');
+    writeText(path.join(fx.claudeDir, 'skills', 'unique-skill', 'SKILL.md'), '---\nname: unique-skill\ndescription: Only in Claude\n---\n');
+    writeText(path.join(fx.claudeDir, 'agents', 'uses-good.md'), '---\nname: uses-good\ndescription: Uses good-skill\nskills: [good-skill]\n---\nBody.\n');
+    writeText(path.join(fx.repoNormal, '.claude', 'skills', 'proj-dup', 'SKILL.md'), '---\nname: proj-dup\ndescription: Dup\n---\n');
+    writeText(path.join(fx.repoNormal, '.agents', 'skills', 'proj-dup', 'SKILL.md'), '---\nname: proj-dup\ndescription: Native\n---\n');
+
+    const { dry } = dryRunAndApply(fixtureArgs(fx, '--include-repos', '--include-agents'));
+    assert.equal(fs.existsSync(skillDest(fx, 'good-skill')), false, 'overlapping standalone skill must not be copied');
+    assert.equal(fs.existsSync(skillDest(fx, 'unique-skill')), true, 'non-overlapping skill still migrates');
+    assert.ok(dry.stays_behind.some((s) => s.category === 'skill_already_in_agy' && s.name === 'good-skill'));
+    assert.equal(dry.compatibility_warnings.some((w) => w.category === 'agent_skill_unresolved' && /good-skill/.test(w.message)), false);
+    assert.equal(fs.existsSync(path.join(fx.repoNormal, '.agents', 'plugins', 'claude-project', 'skills', 'proj-dup', 'SKILL.md')), false);
+    assert.ok(dry.stays_behind.some((s) => s.category === 'project_skill_already_in_agy' && s.name === 'proj-dup'));
+
+    // --experimental-json-registry excludes overlapping skills from skills.json.
+    const regDry = runMigrateCli(fixtureArgs(fx, '--experimental-json-registry'));
+    assert.equal(regDry.code, 0, regDry.stdout);
+    const skillsMerge = regDry.json.operations.json_merges.find((m) => m.category === 'standalone_skills');
+    assert.ok(skillsMerge && skillsMerge.entry.exclude.includes('good-skill'));
+    assert.equal(skillsMerge.entry.exclude.includes('unique-skill'), false);
+
+    // When a previously migrated skill later appears in ~/.agents/skills/, --sync removes the duplicate copy.
+    writeText(path.join(fx.homeDir, '.agents', 'skills', 'unique-skill', 'SKILL.md'), '---\nname: unique-skill\ndescription: Now native\n---\n');
+    const syncRes = sync(fx);
+    assert.equal(syncRes.code, 0, syncRes.stdout);
+    assert.ok(syncRes.json.sync.removed.some((r) => path.resolve(r.target) === skillDest(fx, 'unique-skill')));
+    const applied = syncApply(fx, syncRes.json.plan_id);
+    assert.equal(applied.code, 0, applied.stdout);
+    assert.equal(fs.existsSync(skillDest(fx, 'unique-skill')), false);
+    const check = runMigrateCli([...baseArgs(fx), '--sync', '--check']);
+    assert.equal(check.code, 0, check.stdout);
+    assert.equal(check.json.in_sync, true);
+  });
 });

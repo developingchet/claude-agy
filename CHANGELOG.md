@@ -1,9 +1,21 @@
 ## Unreleased
 
+### Added
+
+- `--promote-proposal <plan-id>` previews and (with `--apply --plan-id`) promotes validated hook proposals from `proposals/<plan-id>/proposed/` into their `claude-*` plugin directory while keeping hooks disabled and never writing active `hooks.json` or auto-merging `permissions.json`.
+- `scripts/hook-bridge.mjs` maps `call_mcp_tool` (with `server_prefix_map` normalization for AGY plugin-prefixed MCP server names), `search_web`, `invoke_subagent`, `grep_search`, `find_by_name`, `list_dir`, and `read_url_content`, and gates `PreToolUse` / `PostToolUse` handlers using the original Claude `matcher` stored in `hook-bridge.json`.
+- Migration and `--sync --check` record explicit per-item `agent_decisions` (exposed as `known_gaps.agents` on sync checks) for dropped agent tools, fields, and unrecognized models, map full Claude model IDs (`claude-opus-*`, `claude-sonnet-*`, `claude-haiku-*`), and report `autoMode`, `permissions.defaultMode`, and `permissions.additionalDirectories` under `stays_behind`.
+- Migrated MCP permission rules emit plugin-prefixed AGY aliases (`mcp(claude-user_<server>/<tool>)`, `mcp(claude-<slug>_<server>/<tool>)`) alongside unprefixed rules, because AGY 1.6.6 matches plugin-hosted MCP servers by their prefixed name.
+
 ### Fixed
 
 - Nested `CLAUDE.md` candidates are checked against the repository's real path, so a swapped parent link cannot pull a file outside the repository into the migration.
 - `doctor` labels hook bridge failures as `global:` or `repo:` and does not treat a home directory that is itself a git repository as the workspace repository.
+- MCP `allow` rules are refused dynamically whenever a Claude `PreToolUse` hook matcher covers the server (or a migrated plugin alias), instead of relying on hardcoded server names, across migration, `--sync`, `DESKTOP_PERMISSIONS_GUIDE.md`, `--assist`, `applyPermissionMerges`, and live `--sync-claude-permissions`.
+- `--sync --apply-permissions <mode>` records the applied permission mode in the manifest and renders `MIGRATION_NOTES.md` from that recorded mode so `--sync --check` stays in sync, and `--sync` re-verifies unchanged pre-MAC files whose on-disk SHA-256 matches the fresh conversion.
+- Hook matcher translation collapses MCP regex branches strictly to `call_mcp_tool`, expands `${CLAUDE_PLUGIN_ROOT}` / `${PLUGIN_ROOT}` explicitly for plugin hooks, keeps `parenDepth` intact when parsing `Agent(a, b)` tool lists, and validates assisted hook drafts against dead `mcp_*` matchers, unexpanded root tokens, missing bridge matchers, and omitted gap hooks.
+- A Claude `PreToolUse` `allow` (or legacy `approve`) returns no decision so AGY's own `ask` and `deny` rules stay in effect.
+- Migration skips standalone and project skills/agents already natively discovered by AGY (`~/.agents/skills/`, `~/.gemini/config/skills/`, `~/.gemini/antigravity/skills/`, non-migrated plugins, `<repo>/.agents/skills/`, and matching agent roots) and excludes them from JSON registries so they do not appear twice in AGY; `--sync` removes previously duplicated copies.
 
 ## 0.3.1
 

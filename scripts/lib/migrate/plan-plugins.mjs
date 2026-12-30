@@ -34,6 +34,7 @@ import {
   stageHookBridgeFiles,
 } from './hooks.mjs';
 import { transformMcpServer } from './mcp-transform.mjs';
+import { collectMcpPreToolUseMatchers } from '../policy/compile-agy.mjs';
 import { isDeniedName, isInsideRoot, resolveContainedDestination, resolveContainedRealpath } from './path-guard.mjs';
 import {
   computePluginTreeSha256,
@@ -83,10 +84,10 @@ function pluginRepository(plugin, resolvedRepos) {
  * Installed Claude Plugins (~/.claude/plugins/)
  */
 export function planInstalledPlugins(ctx) {
-  const { copiedPluginFiles, denySetLower, enabledPluginsMap, knownSkillNames, mcpCtx,
-    nativePluginImports, parity, paths, resolvedRepos, skillReferences, skippedDenied,
-    stageJsonArrayPointer, stageTextFile, staysBehind, unchangedItems, unreadableSources,
-    useJsonRegistry, useNativeImport, warnings, youCheck } = ctx;
+  const { agentDecisions, copiedPluginFiles, denySetLower, enabledPluginsMap, guardedMcpMatchers, knownSkillNames,
+    mcpCtx, migratedMcpPrefixMap, migratedMcpServerAliases, nativePluginImports, parity, paths, resolvedRepos,
+    skillReferences, skippedDenied, stageJsonArrayPointer, stageTextFile, staysBehind, unchangedFiles, unchangedItems,
+    unreadableSources, useJsonRegistry, useNativeImport, warnings, youCheck } = ctx;
   const installedPlugins = discoverInstalledPlugins(paths, enabledPluginsMap, warnings, unreadableSources);
   parity.plugins.discovered = installedPlugins.length;
   const usedPluginSlugsByDir = new Map();
@@ -228,6 +229,8 @@ export function planInstalledPlugins(ctx) {
     let pluginArtifactCount = 0;
     let pluginLivePointerCount = 0;
     let pluginPlannedCount = 0;
+    /** @type {Record<string, string> | null} */
+    let pluginMcpPrefix = null;
     const createdSkillSlugs = new Set();
 
     // Plugin skills: live pointer when --experimental-json-registry is set, otherwise copied
@@ -312,6 +315,7 @@ export function planInstalledPlugins(ctx) {
                 target: targetResolved,
                 detail: `Plugin skill file ${sf.relPath} already up to date`,
               });
+              unchangedFiles.push({ target: targetResolved, category: 'plugin_skill', sha256: hash });
               pluginArtifactCount += 1;
             } else {
               copiedPluginFiles.push({
@@ -462,7 +466,7 @@ export function planInstalledPlugins(ctx) {
             af.source,
             warnings,
             youCheck,
-            { skillReferences }
+            { skillReferences, agentDecisions, category: 'plugin_agent' }
           );
           if (!converted) continue;
           const st = stageTextFile(
@@ -557,13 +561,23 @@ export function planInstalledPlugins(ctx) {
           }
           const key = normalizePathForCompare(dest);
           if (!stagedSupportFiles.has(key)) {
-            pendingSupportFiles.push({
-              source: sourceReal,
-              target: dest,
-              sha256: sha256Hex(fs.readFileSync(sourceReal)),
-              category: 'plugin_mcp_support',
-              detail: `Copy ${rel} required by ${srvName} MCP server`,
-            });
+            const supportHash = sha256Hex(fs.readFileSync(sourceReal));
+            if (isSameCopy(dest, sourceReal, supportHash)) {
+              unchangedItems.push({
+                category: 'plugin_mcp_support',
+                target: dest,
+                detail: `Support file ${rel} required by ${srvName} MCP server already up to date`,
+              });
+              unchangedFiles.push({ target: dest, category: 'plugin_mcp_support', sha256: supportHash });
+            } else {
+              pendingSupportFiles.push({
+                source: sourceReal,
+                target: dest,
+                sha256: supportHash,
+                category: 'plugin_mcp_support',
+                detail: `Copy ${rel} required by ${srvName} MCP server`,
+              });
+            }
             if (loadsSiblingFiles(sourceReal)) {
               warnings.push({
                 category: 'plugin_mcp_support',
@@ -605,6 +619,22 @@ export function planInstalledPlugins(ctx) {
         copiedPluginFiles.push(support);
       }
       if (Object.keys(pluginMcpOut).length > 0) {
+        const claudePlugName = safeSlug((pluginManifest && pluginManifest.name) || plugin.pluginName);
+        const claudePlugPrefix = `plugin_${claudePlugName}_`;
+        pluginMcpPrefix = { [`${agyPluginName}_`]: claudePlugPrefix };
+        if (migratedMcpPrefixMap) {
+          migratedMcpPrefixMap[`${agyPluginName}_`] = claudePlugPrefix;
+        }
+        if (migratedMcpServerAliases) {
+          for (const srvName of Object.keys(pluginMcpOut)) {
+            const agyAlias = `${agyPluginName}_${srvName}`;
+            for (const claudeKey of [srvName, `${claudePlugPrefix}${srvName}`]) {
+              const set = migratedMcpServerAliases.get(claudeKey) || new Set();
+              set.add(agyAlias);
+              migratedMcpServerAliases.set(claudeKey, set);
+            }
+          }
+        }
         const st = stageTextFile(
           path.join(targetPluginDir, 'mcp_config.json'),
           `${JSON.stringify({ mcpServers: pluginMcpOut }, null, 2)}\n`,
@@ -646,18 +676,30 @@ export function planInstalledPlugins(ctx) {
     }
 
     if (pluginHookSources.length > 0) {
+      if (guardedMcpMatchers) {
+        for (const src of pluginHookSources) {
+          for (const matcher of collectMcpPreToolUseMatchers(src.hooks)) guardedMcpMatchers.add(matcher);
+        }
+      }
       const bridge = createHookBridge();
       const proposedPluginHooks = convertHooksObject(
         pluginHookSources,
         warnings,
         path.join(targetPluginDir, 'hooks.proposed.json'),
-        { hookId: agyPluginName, bridge }
+        { hookId: agyPluginName, pluginRoot: toPosixPath(plugin.installPath), bridge }
       );
       if (proposedPluginHooks.mapped || proposedPluginHooks.unmapped) {
         parity.hooks.discovered += 1;
         let hooksChanged = false;
         if (proposedPluginHooks.mapped) {
-          const stagedBridge = stageHookBridgeFiles({ stageTextFile }, targetPluginDir, bridge, plugin.fullKey, 'plugin');
+          const stagedBridge = stageHookBridgeFiles(
+            { stageTextFile },
+            targetPluginDir,
+            bridge,
+            plugin.fullKey,
+            'plugin',
+            { serverPrefixMap: { 'claude-user_': '', ...(pluginMcpPrefix || {}) } }
+          );
           if (stagedBridge.files > 0) {
             pluginArtifactCount += stagedBridge.files;
             if (stagedBridge.changed) pluginPlannedCount += 1;

@@ -7,12 +7,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { VALID_AGENTS_MODES, VALID_APPLY_PERMISSIONS } from './constants.mjs';
+import { extractYamlScalar, parseFrontmatter } from './frontmatter.mjs';
 import {
   isDirectory,
   isRegularFile,
   normalizePathForCompare,
   readJsonSafe,
+  readUtf8Safe,
   safeRealpath,
+  sha256Hex,
   toPosixPath,
 } from './fs-utils.mjs';
 import { buildExcludeList, resolveRuntimePaths, validateCliPath } from './path-guard.mjs';
@@ -96,13 +99,14 @@ function resolveAgentsMode(options, useJsonRegistry, paths, warnings) {
 }
 
 // Stage a text file write, recording identical existing content as unchanged.
-function createTextFileStager({ filesToWrite, unchangedItems }) {
+function createTextFileStager({ filesToWrite, unchangedItems, unchangedFiles }) {
   return (targetPath, content, category, detail) => {
     const resolved = path.resolve(targetPath);
     if (isRegularFile(resolved)) {
       const existing = fs.readFileSync(resolved, 'utf8');
       if (existing === content) {
         unchangedItems.push({ category, target: resolved, detail: `${detail} (already up to date)` });
+        unchangedFiles.push({ target: resolved, category, sha256: sha256Hex(Buffer.from(content, 'utf8')) });
         return 'unchanged';
       }
       filesToWrite.push({ path: resolved, content, action: 'update', category, detail });
@@ -152,17 +156,25 @@ function createJsonPointerStager({ excludeList, warnings, unchangedItems, jsonMe
   const jsonRegistryCache = new Map(); // normFile -> { ok, entries, warnedMalformed }
   const stagedPointerPaths = new Map(); // normFile -> Set<normDir>
 
-  return (targetJsonPath, dirToRegister, category, detail, warnCategory) => {
+  return (targetJsonPath, dirToRegister, category, detail, warnCategory, extraExcludes = []) => {
     const resolvedJson = path.resolve(targetJsonPath);
     const jsonKey = normalizePathForCompare(resolvedJson);
     const posixDir = toPosixPath(dirToRegister);
     const targetNorm = normalizePathForCompare(dirToRegister);
+    const mergedExcludes = [...excludeList];
+    const seenExcludeLower = new Set(mergedExcludes.map((e) => String(e).toLowerCase()));
+    for (const extra of Array.isArray(extraExcludes) ? extraExcludes : []) {
+      const trimmed = String(extra || '').trim();
+      if (!trimmed || seenExcludeLower.has(trimmed.toLowerCase())) continue;
+      seenExcludeLower.add(trimmed.toLowerCase());
+      mergedExcludes.push(trimmed);
+    }
     if (!expectedJsonEntries.some((item) => normalizePathForCompare(item.file) === jsonKey
       && item.path_key === 'entries' && normalizePathForCompare(item.entry.path) === targetNorm)) {
       expectedJsonEntries.push({
         file: resolvedJson,
         path_key: 'entries',
-        entry: { path: posixDir, exclude: [...excludeList] },
+        entry: { path: posixDir, exclude: [...mergedExcludes] },
         category,
       });
     }
@@ -184,7 +196,7 @@ function createJsonPointerStager({ excludeList, warnings, unchangedItems, jsonMe
           ? existing.exclude.map((e) => String(e).toLowerCase())
           : []
       );
-      const missingDeny = excludeList.filter((d) => !existingExcludes.has(d.toLowerCase()));
+      const missingDeny = mergedExcludes.filter((d) => !existingExcludes.has(d.toLowerCase()));
       if (missingDeny.length > 0) {
         warnings.push({
           category: warnCategory,
@@ -214,13 +226,107 @@ function createJsonPointerStager({ excludeList, warnings, unchangedItems, jsonMe
       path_key: 'entries',
       entry: {
         path: posixDir,
-        exclude: [...excludeList],
+        exclude: [...mergedExcludes],
       },
       category,
       detail,
     });
     return 'planned';
   };
+}
+
+/**
+ * Scan one skills directory and record every subdirectory holding a SKILL.md
+ * by both directory name and parsed frontmatter `name:` (lowercased).
+ * @param {string} skillsDir
+ * @param {string} label
+ * @param {Map<string, string>} out
+ */
+function recordSkillsDir(skillsDir, label, out) {
+  if (!isDirectory(skillsDir)) return;
+  let entries = [];
+  try {
+    entries = fs.readdirSync(skillsDir).sort();
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    const dir = path.join(skillsDir, name);
+    const skillMd = path.join(dir, 'SKILL.md');
+    if (!isDirectory(dir) || !isRegularFile(skillMd)) continue;
+    const key = name.toLowerCase();
+    if (!out.has(key)) out.set(key, label);
+    try {
+      const parsed = parseFrontmatter(readUtf8Safe(skillMd));
+      const fmName = extractYamlScalar(parsed, 'name');
+      if (fmName) {
+        const fmKey = fmName.trim().toLowerCase();
+        if (fmKey && !out.has(fmKey)) out.set(fmKey, label);
+      }
+    } catch {
+      // Directory name already recorded.
+    }
+  }
+}
+
+/**
+ * Native global skill locations AGY discovers without migration.
+ * Never scans migrated `claude-*` plugins so re-runs and --sync stay idempotent.
+ * @param {Record<string, any>} paths
+ * @returns {Map<string, string>}
+ */
+function readExistingAgySkillNames(paths) {
+  /** @type {Map<string, string>} */
+  const out = new Map();
+  recordSkillsDir(path.join(paths.homeDir, '.agents', 'skills'), '~/.agents/skills', out);
+  recordSkillsDir(path.join(paths.geminiConfigDir, 'skills'), '~/.gemini/config/skills', out);
+  recordSkillsDir(path.join(paths.homeDir, '.gemini', 'antigravity', 'skills'), '~/.gemini/antigravity/skills', out);
+  if (isDirectory(paths.pluginsDir)) {
+    let pluginEntries = [];
+    try {
+      pluginEntries = fs.readdirSync(paths.pluginsDir).sort();
+    } catch {
+      pluginEntries = [];
+    }
+    for (const pluginName of pluginEntries) {
+      if (pluginName.toLowerCase().startsWith('claude-')) continue;
+      const pluginSkillsDir = path.join(paths.pluginsDir, pluginName, 'skills');
+      recordSkillsDir(pluginSkillsDir, `plugin:${pluginName}`, out);
+    }
+  }
+  return out;
+}
+
+/**
+ * Native global agent locations AGY discovers without migration.
+ * @param {Record<string, any>} paths
+ * @returns {Map<string, string>}
+ */
+function readExistingAgyAgentNames(paths) {
+  /** @type {Map<string, string>} */
+  const out = new Map();
+  const roots = [
+    [path.join(paths.homeDir, '.agents', 'agents'), '~/.agents/agents'],
+    [path.join(paths.geminiConfigDir, 'agents'), '~/.gemini/config/agents'],
+    [path.join(paths.homeDir, '.gemini', 'antigravity', 'agents'), '~/.gemini/antigravity/agents'],
+  ];
+  for (const [dir, label] of roots) {
+    if (!isDirectory(dir)) continue;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir).sort();
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.toLowerCase().endsWith('.md')) continue;
+      const full = path.join(dir, entry);
+      if (!isRegularFile(full)) continue;
+      const key = entry.slice(0, -3).toLowerCase();
+      if (key && !out.has(key)) out.set(key, label);
+    }
+  }
+  return out;
 }
 
 function readClaudeJson(paths, warnings, unreadableSources) {
@@ -307,6 +413,8 @@ export function createPlanContext(options) {
 
   const warnings = [];
   const unchangedItems = [];
+  const unchangedFiles = [];
+  const agentDecisions = [];
   const filesToWrite = []; // { path, content, action: 'create'|'update', category, detail }
   const jsonMerges = []; // { path, path_key: 'entries', entry, category, detail }
   const expectedJsonEntries = []; // every pointer the sources ask for, present or not
@@ -323,6 +431,9 @@ export function createPlanContext(options) {
     denySetLower,
     useJsonRegistry,
     applyPermissions,
+    notesApplyPermissions: VALID_APPLY_PERMISSIONS.includes(options.notesApplyPermissions)
+      ? options.notesApplyPermissions
+      : applyPermissions,
     useNativeImport: Boolean(options.useNativeImport),
     warnings,
     unreadableSources,
@@ -336,6 +447,8 @@ export function createPlanContext(options) {
     nativePluginImports: [], // { fullKey, pluginName, marketplace, installPath, targetPluginName, targetPluginDir, category, detail }
     agentsMdAppends: [], // { path, lines, create_if_missing, category, detail }
     unchangedItems,
+    unchangedFiles,
+    agentDecisions,
     effectiveAgentsMode,
     claudeUserPluginDir: path.join(paths.pluginsDir, 'claude-user'),
     flags: { needsClaudeUserPlugin: false },
@@ -349,7 +462,7 @@ export function createPlanContext(options) {
     expectedJsonEntries,
     expectedPermissionRules: null,
     workspaceMcpProduced: [],
-    stageTextFile: createTextFileStager({ filesToWrite, unchangedItems }),
+    stageTextFile: createTextFileStager({ filesToWrite, unchangedItems, unchangedFiles }),
     stageJsonArrayPointer: createJsonPointerStager({
       excludeList, warnings, unchangedItems, jsonMerges, expectedJsonEntries,
     }),
@@ -358,6 +471,11 @@ export function createPlanContext(options) {
     managedSettings,
     enabledPluginsMap: mergeEnabledPlugins(loadedSettings),
     existingAgyServerNames: readExistingAgyServerNames(paths, warnings),
+    existingAgySkillNames: readExistingAgySkillNames(paths),
+    existingAgyAgentNames: readExistingAgyAgentNames(paths),
+    migratedMcpPrefixMap: { 'claude-user_': '' },
+    migratedMcpServerAliases: new Map(),
+    guardedMcpMatchers: new Set(),
     knownSkillNames: new Set(),
     skillReferences: [],
   };

@@ -81,6 +81,13 @@ export function buildRestoreCommand(options, planId) {
   return parts.join(' ');
 }
 
+export function buildPromoteCommand(options, planId) {
+  const parts = ['node', shellQuote(MIGRATE_SCRIPT_PATH), '--promote-proposal', shellQuote(options.promoteProposal)];
+  parts.push(...locationArgs(options));
+  if (planId) parts.push('--apply', '--plan-id', planId);
+  return parts.join(' ');
+}
+
 function shouldUseHumanOutput(options) {
   return !options.json && (options.human || Boolean(process.stdout.isTTY));
 }
@@ -137,6 +144,7 @@ function formatHumanEnvelope(envelope, options) {
   list('Restore by hand', envelope.manual_restores, Infinity, (item) => `${item.path}: ${item.reason}`);
   list('Warnings', envelope.compatibility_warnings, 20, (item) => `[${item.category || 'warning'}] ${item.message || ''}`);
   list('Review items', envelope.you_check, 20, (item) => item.message || item.target || JSON.stringify(item));
+  list('Known agent drops', envelope.agent_decisions, 20, (item) => `[${item.kind}] ${item.agent}: ${item.item} (${item.decision}) — ${item.reason}`);
   if (envelope.next_command) lines.push(`Next: ${envelope.next_command}`);
   return `${lines.join('\n')}\n`;
 }

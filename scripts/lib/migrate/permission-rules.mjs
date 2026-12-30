@@ -15,6 +15,9 @@ import { translateClaudeRule } from '../policy/translate.mjs';
  * @property {string} [settingsDir] directory that `/path` rules anchor at
  * @property {string} [home] home directory for `~/` rules
  * @property {string} [platform] Node platform name; `win32` selects Windows path handling
+ * @property {readonly string[]} [guardedMcpMatchers] PreToolUse MCP matchers blocking allow rules
+ * @property {Map<string, Iterable<string>> | Record<string, readonly string[]>} [mcpServerAliases]
+ *   AGY plugin-prefixed server names emitted alongside migrated MCP servers
  */
 
 /**
@@ -40,6 +43,8 @@ export function translateClaudePermissionRule(rule, bucket = 'allow', context = 
     settingsDir: ctx.settingsDir,
     home: ctx.home,
     workspaceRelative: !ctx.cwd,
+    guardedMcpMatchers: ctx.guardedMcpMatchers,
+    mcpServerAliases: ctx.mcpServerAliases,
   });
   if (res.ok) {
     return { ok: true, original: s, rule: res.rules[0], rules: res.rules, notes: res.notes, unmatched: res.unmatched ?? null };
@@ -53,7 +58,14 @@ export function translateClaudePermissionRule(rule, bucket = 'allow', context = 
   return { ok: false, original: s, reason: `Cannot be expressed as an Antigravity rule: ${res.reason}.` };
 }
 
-export function buildPermissionsNotesMarkdown(rawBuckets, translated, applyPermissionsMode, permissionContexts = new Map()) {
+/**
+ * @param {any} rawBuckets
+ * @param {any} translated
+ * @param {string} applyPermissionsMode
+ * @param {Map<string, any>} [permissionContexts]
+ * @param {Record<string, any> | null} [extraContext]
+ */
+export function buildPermissionsNotesMarkdown(rawBuckets, translated, applyPermissionsMode, permissionContexts = new Map(), extraContext = null) {
   const modeSummary =
     applyPermissionsMode === 'deny-ask'
       ? '> **Safe tightening-only apply mode (`--apply-permissions deny-ask`):** Translated `permissions.deny` and `permissions.ask` rules are staged for merge into `~/.gemini/antigravity-cli/settings.json`; `permissions.allow` rules are NOT auto-applied.'
@@ -98,7 +110,8 @@ export function buildPermissionsNotesMarkdown(rawBuckets, translated, applyPermi
         /** @type {PermissionRefusal | null} */
         let failure = null;
         for (const base of bases) {
-          const tr = translateClaudePermissionRule(rawRule, bucketKey, base.ctx);
+          const mergedCtx = extraContext ? { ...(base.ctx || {}), ...extraContext } : base.ctx;
+          const tr = translateClaudePermissionRule(rawRule, bucketKey, mergedCtx);
           if (tr.ok) {
             rendered.push(...tr.rules.filter((r) => !rendered.includes(r)));
             unmatched = unmatched ?? tr.unmatched;

@@ -33,6 +33,7 @@ import {
 } from './fs-utils.mjs';
 import { runGitSync } from '../git-snapshot.mjs';
 import { convertHooksObject, createHookBridge, stageHookBridgeFiles } from './hooks.mjs';
+import { collectMcpPreToolUseMatchers } from '../policy/compile-agy.mjs';
 import { loadManifest, manifestIntegrity } from './manifest.mjs';
 import {
   isDangerousRecordPath,
@@ -260,9 +261,9 @@ function isSameFile(a, b) {
  * Project Assets (ONLY when --include-repos is passed)
  */
 export function planProjectAssets(ctx) {
-  const { agentsMdAppends, claudeJson, copiedPluginFiles, deferredRepoStayAgents, denySetLower,
-    expectedAgentsMdLines, knownSkillNames, options, parity, paths, skillReferences, skippedDenied,
-    stageTextFile, unchangedItems, warnings, youCheck } = ctx;
+  const { agentDecisions, agentsMdAppends, claudeJson, copiedPluginFiles, deferredRepoStayAgents, denySetLower,
+    expectedAgentsMdLines, guardedMcpMatchers, knownSkillNames, options, parity, paths, skillReferences,
+    skippedDenied, stageTextFile, staysBehind, unchangedFiles, unchangedItems, warnings, youCheck } = ctx;
   const resolvedRepos = [];
   if (options.includeRepos) {
     const rawRepoCandidates = [];
@@ -692,6 +693,17 @@ export function planProjectAssets(ctx) {
             }
             if (knownSkillNames) knownSkillNames.add(top.toLowerCase());
             usedRepoCmdSlugs.add(top.toLowerCase());
+            const existingProjSkill = path.join(repoRootReal, '.agents', 'skills', top, 'SKILL.md');
+            if (isRegularFile(existingProjSkill)) {
+              staysBehind.push({
+                category: 'project_skill_already_in_agy',
+                name: top,
+                source: path.join(repoSkillsDir, top),
+                existing_location: path.join(repoRoot, '.agents', 'skills', top),
+                reason: `Project skill "${top}" already exists in .agents/skills; skipped copying into claude-project to avoid duplicate entries.`,
+              });
+              continue;
+            }
             const parsedFm = parseFrontmatter(readUtf8Safe(skillMd.source));
             const ignoredKeys = findClaudeOnlyFrontmatterKeys(parsedFm);
             if (ignoredKeys.length > 0) {
@@ -713,6 +725,7 @@ export function planProjectAssets(ctx) {
                   target: targetResolved,
                   detail: `Project skill file ${sf.relPath} already up to date`,
                 });
+                unchangedFiles.push({ target: targetResolved, category: 'project_skill', sha256: hash });
               } else {
                 copiedPluginFiles.push({
                   source: sf.source,
@@ -864,13 +877,24 @@ export function planProjectAssets(ctx) {
                 message: `Project agent "${af.relPath}" collided with "${baseSlug}"; written as agents/${finalSlug}.md.`,
               });
             }
+            const existingProjAgent = path.join(repoRootReal, '.agents', 'agents', `${finalSlug}.md`);
+            if (isRegularFile(existingProjAgent)) {
+              staysBehind.push({
+                category: 'project_agent_already_in_agy',
+                name: finalSlug,
+                source: af.source,
+                existing_location: path.join(repoRoot, '.agents', 'agents', `${finalSlug}.md`),
+                reason: `Project agent "${finalSlug}" already exists in .agents/agents; skipped copying into claude-project to avoid duplicate entries.`,
+              });
+              continue;
+            }
             const converted = convertCustomAgentMarkdown(
               finalSlug,
               readUtf8Safe(af.source),
               af.source,
               warnings,
               youCheck,
-              { skillReferences }
+              { skillReferences, agentDecisions, category: 'project_agent' }
             );
             if (!converted) continue;
             needsRepoProjectPlugin = true;
@@ -889,6 +913,11 @@ export function planProjectAssets(ctx) {
       // Project hooks (<repo>/.claude/settings*.json) -> <repo>/.agents/plugins/claude-project/hooks.proposed.json (disabled)
       const repoSettingsHookSources = collectRepoHookSources(repoRoot, repoRootReal, warnings, youCheck);
       if (repoSettingsHookSources.length > 0) {
+        if (guardedMcpMatchers) {
+          for (const src of repoSettingsHookSources) {
+            for (const matcher of collectMcpPreToolUseMatchers(src.hooks)) guardedMcpMatchers.add(matcher);
+          }
+        }
         const bridge = createHookBridge();
         const convertedHooks = convertHooksObject(
           repoSettingsHookSources,
@@ -900,7 +929,14 @@ export function planProjectAssets(ctx) {
         let hooksChanged = false;
         if (convertedHooks.mapped) {
           needsRepoProjectPlugin = true;
-          const stagedBridge = stageHookBridgeFiles({ stageTextFile }, repoProjectPluginDir, bridge, 'claude-project hooks', 'project');
+          const stagedBridge = stageHookBridgeFiles(
+            { stageTextFile },
+            repoProjectPluginDir,
+            bridge,
+            'claude-project hooks',
+            'project',
+            { serverPrefixMap: { 'claude-user_': '' } }
+          );
           if (stagedBridge.changed) hooksChanged = true;
           const st = stageTextFile(
             path.join(repoProjectPluginDir, 'hooks.proposed.json'),

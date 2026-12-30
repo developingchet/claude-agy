@@ -122,6 +122,7 @@ export function filterPlanByOnly({
   nativePluginImports,
   agentsMdAppends,
   unchangedItems,
+  unchangedFiles = [],
   parity,
 }) {
   if (!onlyCategories) return [];
@@ -149,6 +150,7 @@ export function filterPlanByOnly({
   filterInPlace(copiedPluginFiles);
   keepSelectedLines(agentsMdAppends, onlyCategories);
   filterInPlace(unchangedItems);
+  filterInPlace(unchangedFiles);
 
   for (const row of Object.values(parity)) {
     if (row && typeof row === 'object' && 'planned' in row) {

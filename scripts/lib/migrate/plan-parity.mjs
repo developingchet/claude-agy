@@ -11,15 +11,24 @@ export function planClaudeSettings(ctx) {
   for (const sf of loadedSettings) {
     if (sf.data.model !== undefined) claudeOnlySettingsKeys.add('model');
     if (sf.data.effortLevel !== undefined) claudeOnlySettingsKeys.add('effortLevel');
+    if (sf.data.autoMode !== undefined) claudeOnlySettingsKeys.add('autoMode');
     if (sf.data.env && typeof sf.data.env === 'object' && Object.keys(sf.data.env).length > 0) {
       claudeOnlySettingsKeys.add('env');
     }
+    const perms = sf.data.permissions;
+    if (perms && typeof perms === 'object' && !Array.isArray(perms)) {
+      if (perms.defaultMode !== undefined) claudeOnlySettingsKeys.add('permissions.defaultMode');
+      if (Array.isArray(perms.additionalDirectories) && perms.additionalDirectories.length > 0) {
+        claudeOnlySettingsKeys.add('permissions.additionalDirectories');
+      }
+    }
   }
   if (claudeOnlySettingsKeys.size > 0) {
+    const keys = [...claudeOnlySettingsKeys].sort();
     staysBehind.push({
       category: 'claude_settings',
-      keys: [...claudeOnlySettingsKeys].sort(),
-      reason: 'Claude Code runtime settings (model, effortLevel, env) remain in Claude Code and are not migrated.',
+      keys,
+      reason: `Claude Code runtime settings (${keys.join(', ')}) remain in Claude Code and are not migrated.`,
     });
   }
 }

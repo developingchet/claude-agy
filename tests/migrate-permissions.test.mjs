@@ -5,6 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
+import { applyPermissionMerges } from '../scripts/lib/migrate/apply-steps.mjs';
+import { loadClaudePermissions } from '../scripts/lib/permissions.mjs';
 import { buildMigrationPlan, translateClaudePermissionRule } from '../scripts/migrate.mjs';
 import { managedSettingsPathFor } from '../scripts/lib/migrate/plan-context.mjs';
 import {
@@ -474,5 +476,133 @@ test('managed settings are read-only: translated for review, never merged', asyn
       applyPermissions: 'deny-ask',
     });
     assert.deepEqual(mergePlan.operations.permission_merges, [], 'managed rules are never merged into AGY settings');
+  });
+});
+
+test('hook-guarded MCP allow rules are refused dynamically and migrated MCP rules emit plugin-prefixed aliases', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    const agySettingsPath = path.join(root, 'agy-cli', 'settings.json');
+    const claudeSettingsPath = path.join(fx.claudeDir, 'settings.json');
+    const guardMatcher = '^mcp__(?:plugin_)?(?:payments|billing|dns-admin).*$';
+    writeJson(path.join(fx.homeDir, '.claude.json'), {
+      mcpServers: {
+        github: { type: 'http', url: 'https://mcp.example.com/github' },
+        billing: { type: 'http', url: 'https://mcp.example.com/billing' },
+      },
+    });
+    writeJson(claudeSettingsPath, {
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: guardMatcher,
+            hooks: [{ type: 'command', command: 'echo guard' }],
+          },
+        ],
+      },
+      permissions: {
+        allow: [
+          'mcp__billing__execute',
+          'mcp__plugin_payments-api__charge',
+          'mcp__claude-user_payments-api__list',
+          'mcp__dns-admin__execute',
+          'mcp__github__list_issues',
+        ],
+        ask: ['mcp__billing__execute'],
+        deny: ['mcp__dns-admin__execute'],
+      },
+    });
+    writeJson(path.join(fx.claudeDir, 'settings.local.json'), {});
+    writeJson(path.join(fx.repoNormal, '.claude', 'settings.json'), {
+      permissions: {
+        allow: ['mcp__billing__execute'],
+      },
+    });
+
+    const args = [
+      '--home', fx.homeDir,
+      '--gemini-config', fx.geminiConfigDir,
+      '--gemini-settings', agySettingsPath,
+      '--include-repos',
+      '--apply-permissions', 'all',
+    ];
+    const dry = runMigrateCli(args);
+    assert.equal(dry.code, 0, dry.stdout);
+    const applied = runMigrateCli([...args, '--apply', '--plan-id', dry.json.plan_id]);
+    assert.equal(applied.code, 0, applied.stdout);
+
+    const agySettings = JSON.parse(fs.readFileSync(agySettingsPath, 'utf8'));
+    assert.deepEqual(agySettings.permissions.allow, [
+      'mcp(github/list_issues)',
+      'mcp(claude-user_github/list_issues)',
+    ]);
+    assert.deepEqual(agySettings.permissions.ask, [
+      'mcp(billing/execute)',
+      'mcp(claude-user_billing/execute)',
+    ]);
+    assert.deepEqual(agySettings.permissions.deny, ['mcp(dns-admin/execute)']);
+
+    const pluginDir = path.join(fx.geminiConfigDir, 'plugins', 'claude-user');
+    const proposed = JSON.parse(fs.readFileSync(path.join(pluginDir, 'proposed-permissions.json'), 'utf8'));
+    assert.deepEqual(proposed.allow, [
+      'mcp(github/list_issues)',
+      'mcp(claude-user_github/list_issues)',
+    ]);
+    assert.deepEqual(proposed.project_allow_review_only, []);
+
+    const guide = fs.readFileSync(path.join(pluginDir, 'DESKTOP_PERMISSIONS_GUIDE.md'), 'utf8');
+    const allowSection = guide.slice(guide.indexOf('### Allow'), guide.indexOf('### Ask'));
+    assert.match(allowSection, /mcp\(github\/list_issues\)/);
+    assert.match(allowSection, /mcp\(claude-user_github\/list_issues\)/);
+    assert.equal(/billing|payments|dns-admin/i.test(allowSection), false, allowSection);
+
+    const syncDry = runMigrateCli([
+      '--home', fx.homeDir,
+      '--gemini-config', fx.geminiConfigDir,
+      '--gemini-settings', agySettingsPath,
+      '--sync',
+      '--apply-permissions', 'all',
+    ]);
+    assert.equal(syncDry.code, 0, syncDry.stdout);
+    assert.equal(syncDry.json.planned_changes.filter((c) => c.type === 'permission_merge').length, 0);
+
+    const live = loadClaudePermissions({
+      cwd: fx.repoNormal,
+      homeDir: fx.homeDir,
+      env: { ...process.env, CLAUDE_AGY_HOME: fx.homeDir },
+      mode: 'all',
+    });
+    assert.deepEqual(live.allow, ['mcp(github/list_issues)']);
+    assert.ok(live.ask.includes('mcp(billing/execute)'));
+    assert.ok(live.deny.includes('mcp(dns-admin/execute)'));
+
+    const settingsFile = path.join(fx.homeDir, '.gemini', 'antigravity-cli', 'settings.json');
+    fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
+    assert.throws(
+      () => applyPermissionMerges({
+        operations: {
+          guarded_mcp_matchers: [guardMatcher],
+          permission_merges: [{
+            path: settingsFile,
+            mode: 'all',
+            allow: ['mcp(billing/execute)'],
+            ask: [],
+            deny: [],
+          }],
+          permission_rule_removals: [],
+        },
+        manifest: { modified_permission_rules: [] },
+        paths: {
+          homeDir: fx.homeDir,
+          geminiConfigDir: fx.geminiConfigDir,
+          geminiCliSettingsPath: settingsFile,
+          manifestPath: path.join(fx.geminiRoot, '.claude-agy-migrate', 'manifest.json'),
+        },
+        appliedChanges: [],
+        checkpointManifest: () => {},
+        assertUnchanged: () => {},
+      }),
+      /guarded by a PreToolUse hook/
+    );
   });
 });
