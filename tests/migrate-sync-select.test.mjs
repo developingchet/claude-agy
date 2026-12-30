@@ -47,17 +47,30 @@ function readManifest(fx) {
 const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
 
 function canonicalPath(file) {
-  try {
-    return fs.realpathSync.native(file);
-  } catch {
-    return path.resolve(file);
+  let cursor = path.resolve(file);
+  const tail = [];
+  while (!fs.existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    tail.unshift(path.basename(cursor));
+    cursor = parent;
   }
+  let base = cursor;
+  try {
+    base = fs.realpathSync.native(cursor);
+  } catch {}
+  const joined = path.join(base, ...tail);
+  return process.platform === 'win32' ? joined.toLowerCase() : joined;
 }
 
 function samePath(a, b) {
-  const left = canonicalPath(a);
-  const right = canonicalPath(b);
-  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
+  return canonicalPath(a) === canonicalPath(b);
+}
+
+function isUnderPath(target, root) {
+  const normalizedTarget = canonicalPath(target).replace(/\\/g, '/');
+  const normalizedRoot = canonicalPath(root).replace(/\\/g, '/').replace(/\/$/, '');
+  return normalizedTarget.startsWith(`${normalizedRoot}/`);
 }
 const userPlugin = (fx, ...parts) => path.join(fx.geminiConfigDir, 'plugins', 'claude-user', ...parts);
 const skillSource = (fx, name = 'good-skill') => path.join(fx.claudeDir, 'skills', name, 'SKILL.md');
@@ -325,9 +338,9 @@ test('--register-project includes recorded projects without marking the manifest
 
     const dry2 = runMigrateCli([...baseArgs(fx), '--register-project', secondRepo, '--json']);
     assert.equal(dry2.code, 0, dry2.stdout);
-    const targets = dry2.json.planned_changes.map((c) => String(c.target).replace(/\\/g, '/'));
-    assert.ok(targets.some((t) => t.startsWith(path.resolve(fx.repoNormal).replace(/\\/g, '/'))), 'previously recorded repo is included in the plan');
-    assert.ok(targets.some((t) => t.startsWith(path.resolve(secondRepo).replace(/\\/g, '/'))), 'newly registered repo is included in the plan');
+    const targets = dry2.json.planned_changes.map((c) => String(c.target));
+    assert.ok(targets.some((t) => isUnderPath(t, fx.repoNormal)), 'previously recorded repo is included in the plan');
+    assert.ok(targets.some((t) => isUnderPath(t, secondRepo)), 'newly registered repo is included in the plan');
     const applied2 = runMigrateCli([...baseArgs(fx), '--register-project', secondRepo, '--apply', '--plan-id', dry2.json.plan_id]);
     assert.equal(applied2.code, 0, applied2.stdout);
     manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));

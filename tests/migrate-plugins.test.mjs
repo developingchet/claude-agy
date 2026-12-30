@@ -403,7 +403,15 @@ test('sync removes files of a repository-scoped plugin when its Claude plugin is
     const syncDry = runMigrateCli(['--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir, '--sync', '--json']);
     assert.equal(syncDry.code, 0, syncDry.stdout);
     const removals = syncDry.json.planned_changes.filter((c) => c.type === 'remove_file');
-    assert.ok(removals.some((c) => path.resolve(c.target) === path.resolve(skillPath)), JSON.stringify(syncDry.json.planned_changes));
+    const canonicalReal = (file) => {
+      try { return fs.realpathSync.native(file); } catch { return path.resolve(file); }
+    };
+    const sameFile = (a, b) => {
+      const left = canonicalReal(a);
+      const right = canonicalReal(b);
+      return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
+    };
+    assert.ok(removals.some((c) => sameFile(c.target, skillPath)), JSON.stringify(syncDry.json.planned_changes));
     const syncApplied = runMigrateCli([
       '--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir, '--sync', '--apply', '--plan-id', syncDry.json.plan_id, '--json',
     ]);
