@@ -378,6 +378,7 @@ The canary runs only `--version` and help commands (`agy --version`, `agy --help
 - [docs/native-cli.md](docs/native-cli.md) — Calling `agy` directly: print mode, images, stdin and settings
 - [docs/models.md](docs/models.md) — Model names, family aliases and the model list cache
 - [docs/mcp-and-profiles.md](docs/mcp-and-profiles.md) — MCP configuration, startup hangs and profiles
+- [docs/acp-tool-updates.md](docs/acp-tool-updates.md) — Mapping MCP tool results into ACP `tool_call_update`, including `rawOutput`
 - [AGENTS.md](AGENTS.md) — Coding-agent and contributor architecture guide
 - [skills/delegate/SKILL.md](skills/delegate/SKILL.md) & [skills/delegate/references/cli-and-docs.md](skills/delegate/references/cli-and-docs.md) — `/agy:delegate` reference & 1st-party doc index
 - [skills/migrate/SKILL.md](skills/migrate/SKILL.md) & [skills/migrate/references/mappings.md](skills/migrate/references/mappings.md) — `/agy:migrate` asset mappings & rollback details
