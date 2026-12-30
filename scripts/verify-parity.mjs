@@ -43,6 +43,7 @@ Options:
 `;
 
 function parseArgs(argv) {
+  /** @type {any} */
   const options = {
     offline: true,
     live: false,
@@ -97,13 +98,13 @@ function parseArgs(argv) {
         break;
       }
       case '--home':
-        options.home = takeValue();
+        options.home = path.resolve(takeValue());
         break;
       case '--gemini-config':
-        options.geminiConfig = takeValue();
+        options.geminiConfig = path.resolve(takeValue());
         break;
       case '--gemini-settings':
-        options.geminiSettings = takeValue();
+        options.geminiSettings = path.resolve(takeValue());
         break;
       case '--agy-bin':
         options.agyBin = takeValue();
@@ -200,13 +201,16 @@ function agyEnv() {
   return env;
 }
 
-/** Environment for child AGY and wrapper calls: scrubbed and pointed at an
- * overridden home profile when --home is given. */
-function profileEnv(options = {}) {
+/** Environment for child AGY and wrapper calls: scrubbed, with any inherited
+ * wrapper home override removed, and pointed at an overridden home profile
+ * when --home is given. */
+export function profileEnv(options = {}) {
   const env = agyEnv();
+  delete env.CLAUDE_AGY_HOME;
   if (options.home) {
-    env.HOME = options.home;
-    env.USERPROFILE = options.home;
+    const home = path.resolve(options.home);
+    env.HOME = home;
+    env.USERPROFILE = home;
   }
   return env;
 }
@@ -558,6 +562,14 @@ export function runTurnCheck(options = {}, runner = runCommand) {
     manifest = loadManifest(paths);
   } catch (err) {
     return [{ name: 'skill-turn', ok: false, error: err instanceof Error ? err.message : String(err) }];
+  }
+  const integrity = manifestIntegrity(manifest);
+  if (integrity.status !== 'verified') {
+    const message = `migration manifest integrity is ${integrity.status}`;
+    return [
+      { name: 'skill-turn', ok: false, error: message },
+      { name: 'hook-contract', ok: false, failures: [message] },
+    ];
   }
   const skill = findMigratedSkill(manifest, paths);
   if (!skill) {

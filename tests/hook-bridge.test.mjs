@@ -245,3 +245,57 @@ test('migration stages the bridge beside proposed hooks and doctor reports bridg
     assert.equal(JSON.parse(preflightRes.stdout).ok, true);
   });
 });
+
+test('strict fixture mode exits nonzero on bridge failures and keep normal mode exit 0', async () => {
+  await withTempDir(async (dir) => {
+    const failing = path.join(dir, 'fail.mjs');
+    writeText(failing, 'process.exit(1);\n');
+    const blocking = path.join(dir, 'block.mjs');
+    writeText(blocking, "process.stderr.write('legitimate block'); process.exit(2);\n");
+    const configPath = path.join(dir, 'hook-bridge.json');
+    writeJson(configPath, {
+      version: 1,
+      hooks: {
+        post: { event: 'PostToolUse', command: `"${process.execPath}" "${failing}"`, timeout: 10 },
+        prompt: { event: 'UserPromptSubmit', command: `"${process.execPath}" "${failing}"`, timeout: 10 },
+        blocked: { event: 'UserPromptSubmit', command: `"${process.execPath}" "${blocking}"`, timeout: 10 },
+      },
+    });
+    const postPayload = JSON.stringify({
+      hookEventName: 'PostToolUse',
+      conversationId: 'c',
+      cwd: dir,
+      workspacePaths: [dir],
+      toolCall: { id: 't1', name: 'read_file', args: { Path: path.join(dir, 'x.txt') } },
+      result: 'ok',
+    });
+    const promptPayload = JSON.stringify({
+      hookEventName: 'PreInvocation',
+      conversationId: 'c',
+      cwd: dir,
+      workspacePaths: [dir],
+      lastUserInput: 'hello',
+    });
+    const run = (id, input, strict) => spawnSync(process.execPath, [BRIDGE, '--config', configPath, '--id', id, ...(strict ? ['--strict-fixture'] : [])], {
+      input,
+      encoding: 'utf8',
+      shell: false,
+      timeout: 15000,
+    });
+    const normal = run('post', postPayload, false);
+    assert.equal(normal.status, 0);
+    assert.deepEqual(JSON.parse(normal.stdout), {});
+    const strictPost = run('post', postPayload, true);
+    assert.equal(strictPost.status, 1);
+    assert.deepEqual(JSON.parse(strictPost.stdout), {});
+    const strictPrompt = run('prompt', promptPayload, true);
+    assert.equal(strictPrompt.status, 1);
+    const promptOut = JSON.parse(strictPrompt.stdout);
+    assert.match(promptOut.injectSteps[0].errorMessage.userMessage, /^hook-bridge: hook exited 1/);
+    const legitimate = run('blocked', promptPayload, true);
+    assert.equal(legitimate.status, 0);
+    const blockOut = JSON.parse(legitimate.stdout);
+    assert.equal(blockOut.terminationBehavior, 'terminate');
+    assert.equal(blockOut.injectSteps[0].errorMessage.userMessage, 'legitimate block');
+  });
+});

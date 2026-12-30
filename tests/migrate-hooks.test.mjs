@@ -12,6 +12,7 @@ import {
   buildSyntheticFixture,
   dryRunAndApply,
   fixtureArgs,
+  runMigrateCli,
   withTempDir,
   writeJson,
   writeText,
@@ -187,5 +188,27 @@ test('repository settings hooks go to claude-project, and gitignored local setti
     assert.ok(bridgeId(ignoredBridge, 'PreToolUse', 'echo repo'));
     assert.equal(bridgeId(ignoredBridge, 'Stop', 'echo private-local'), undefined);
     assert.match(messages(dry.you_check, 'project_hooks_local'), /settings\.local\.json/);
+  });
+});
+
+test('--only plugins stages only plugin-scoped hook bridge files', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    writeJson(path.join(fx.repoNormal, '.claude', 'settings.json'), {
+      hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo repo-hook' }] }] },
+    });
+    const res = runMigrateCli([
+      '--home', fx.homeDir,
+      '--gemini-config', fx.geminiConfigDir,
+      '--include-repos',
+      '--only', 'plugins',
+      '--json',
+    ]);
+    assert.equal(res.code, 0, res.stdout);
+    const targets = res.json.planned_changes.map((change) => String(change.target).replace(/\\/g, '/'));
+    assert.ok(targets.some((target) => target.includes('claude-helper-mkt-a/hook-bridge.mjs')));
+    assert.ok(targets.some((target) => target.includes('claude-helper-mkt-a/hook-bridge.json')));
+    assert.equal(targets.some((target) => target.includes('claude-user/hook-bridge')), false, JSON.stringify(targets));
+    assert.equal(targets.some((target) => target.includes('claude-project/hook-bridge')), false, JSON.stringify(targets));
   });
 });

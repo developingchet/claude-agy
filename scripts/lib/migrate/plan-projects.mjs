@@ -810,7 +810,7 @@ export function planProjectAssets(ctx) {
         let hooksChanged = false;
         if (convertedHooks.mapped) {
           needsRepoProjectPlugin = true;
-          const stagedBridge = stageHookBridgeFiles({ stageTextFile }, repoProjectPluginDir, bridge, 'claude-project hooks');
+          const stagedBridge = stageHookBridgeFiles({ stageTextFile }, repoProjectPluginDir, bridge, 'claude-project hooks', 'project');
           if (stagedBridge.changed) hooksChanged = true;
           const st = stageTextFile(
             path.join(repoProjectPluginDir, 'hooks.proposed.json'),

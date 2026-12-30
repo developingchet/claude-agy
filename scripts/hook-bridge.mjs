@@ -121,18 +121,33 @@ function bridgeDeny(reason) {
   return { decision: 'deny', reason: `${BRIDGE_LIMIT_REASON}${reason}` };
 }
 
-function blockPreInvocation(reason) {
+function blockPreInvocation(reason, isBridgeError = false) {
   return {
     terminationBehavior: 'terminate',
-    injectSteps: [{ errorMessage: { userMessage: `${BRIDGE_LIMIT_REASON}${reason}` } }],
+    injectSteps: [{ errorMessage: { userMessage: `${isBridgeError ? BRIDGE_LIMIT_REASON : ''}${reason}` } }],
   };
 }
 
 function errorOutput(claudeEvent, reason) {
   if (claudeEvent === 'PreToolUse') return bridgeDeny(reason);
-  if (claudeEvent === 'UserPromptSubmit') return blockPreInvocation(reason);
+  if (claudeEvent === 'UserPromptSubmit') return blockPreInvocation(reason, true);
   if (claudeEvent === 'Stop') return { decision: 'continue', reason: `${BRIDGE_LIMIT_REASON}${reason}` };
   return {};
+}
+
+export function bridgeFailureMessage(output) {
+  if (!output || typeof output !== 'object') return null;
+  if (typeof output.reason === 'string' && output.reason.startsWith(BRIDGE_LIMIT_REASON)) {
+    return output.reason;
+  }
+  const steps = Array.isArray(output.injectSteps) ? output.injectSteps : [];
+  for (const step of steps) {
+    const message = step && step.errorMessage && typeof step.errorMessage.userMessage === 'string'
+      ? step.errorMessage.userMessage
+      : '';
+    if (message.startsWith(BRIDGE_LIMIT_REASON)) return message;
+  }
+  return null;
 }
 
 function outputFromClaudeJson(claudeEvent, value) {
@@ -186,45 +201,59 @@ function outputFromClaudeJson(claudeEvent, value) {
 }
 
 /**
- * Translate a spawned Claude hook's result into the AGY hook stdout JSON.
+ * Translate one spawned Claude hook result and track whether the bridge itself
+ * failed (as distinct from a valid Claude hook decision to block).
  * @param {string} claudeEvent
  * @param {{ status: number | null, stdout?: string, stderr?: string, error?: any }} result
  */
-export function translateClaudeResult(claudeEvent, result) {
+function translateClaudeResultDetailed(claudeEvent, result) {
   if (!result || result.error || result.status === null || result.status === undefined) {
     const detail = result && result.error ? String(result.error.message || result.error.code || result.error) : 'hook did not run';
-    return errorOutput(claudeEvent, detail);
+    return { output: errorOutput(claudeEvent, detail), error: detail };
   }
   if (result.status === 2) {
     const reason = String(result.stderr || result.stdout || 'Claude hook blocked the action').trim().slice(0, 2000);
-    if (claudeEvent === 'PreToolUse') return bridgeDeny(reason);
-    if (claudeEvent === 'UserPromptSubmit') return blockPreInvocation(reason);
-    if (claudeEvent === 'Stop') return { decision: 'continue', reason };
-    return {};
+    if (claudeEvent === 'PreToolUse') return { output: bridgeDeny(reason), error: null };
+    if (claudeEvent === 'UserPromptSubmit') return { output: blockPreInvocation(reason), error: null };
+    if (claudeEvent === 'Stop') return { output: { decision: 'continue', reason }, error: null };
+    return { output: {}, error: null };
   }
   if (result.status !== 0) {
-    return errorOutput(claudeEvent, `hook exited ${result.status}`);
+    const reason = `hook exited ${result.status}`;
+    return { output: errorOutput(claudeEvent, reason), error: reason };
   }
   const text = String(result.stdout || '').trim();
-  if (!text) return {};
+  if (!text) return { output: {}, error: null };
   let parsed;
   try {
     parsed = JSON.parse(text);
   } catch {
     if (claudeEvent === 'SessionStart' || claudeEvent === 'UserPromptSubmit') {
-      return { injectSteps: [{ systemMessage: { systemMessage: text } }] };
+      return { output: { injectSteps: [{ systemMessage: { systemMessage: text } }] }, error: null };
     }
-    return errorOutput(claudeEvent, 'hook produced invalid JSON');
+    const reason = 'hook produced invalid JSON';
+    return { output: errorOutput(claudeEvent, reason), error: reason };
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     if (claudeEvent === 'SessionStart' || claudeEvent === 'UserPromptSubmit') {
-      return { injectSteps: [{ systemMessage: { systemMessage: text } }] };
+      return { output: { injectSteps: [{ systemMessage: { systemMessage: text } }] }, error: null };
     }
-    return errorOutput(claudeEvent, 'hook produced invalid JSON');
+    const reason = 'hook produced invalid JSON';
+    return { output: errorOutput(claudeEvent, reason), error: reason };
   }
-  return outputFromClaudeJson(claudeEvent, parsed);
+  const output = outputFromClaudeJson(claudeEvent, parsed);
+  const failure = bridgeFailureMessage(output);
+  return { output, error: failure ? failure.slice(BRIDGE_LIMIT_REASON.length) || failure : null };
 }
 
+/**
+ * Translate a spawned Claude hook's result into the AGY hook stdout JSON.
+ * @param {string} claudeEvent
+ * @param {{ status: number | null, stdout?: string, stderr?: string, error?: any }} result
+ */
+export function translateClaudeResult(claudeEvent, result) {
+  return translateClaudeResultDetailed(claudeEvent, result).output;
+}
 function scrubbedEnv(cwd) {
   /** @type {Record<string, string | undefined>} */
   const env = {};
@@ -316,22 +345,27 @@ function readStdinBounded() {
  * Handle one AGY hook invocation. Always resolves to stdout JSON intended for
  * exit code 0; errors block instead of passing through.
  */
-export function handleHook(stdinText, configPath, id) {
+function handleHookDetailed(stdinText, configPath, id) {
   const read = readBridgeConfig(configPath);
-  if (!read.ok) return bridgeDeny(read.error);
+  if (!read.ok) return { output: bridgeDeny(read.error), error: read.error };
   const entry = read.config.hooks[id];
-  if (!entry) return bridgeDeny(`unknown hook id ${String(id)}`);
+  if (!entry) {
+    const reason = `unknown hook id ${String(id)}`;
+    return { output: bridgeDeny(reason), error: reason };
+  }
   let agyPayload;
   try {
     agyPayload = JSON.parse(stdinText);
   } catch {
-    return errorOutput(entry.event, 'AGY stdin is not valid JSON');
+    const reason = 'AGY stdin is not valid JSON';
+    return { output: errorOutput(entry.event, reason), error: reason };
   }
   if (Buffer.byteLength(stdinText, 'utf8') > MAX_STDIN_BYTES) {
-    return errorOutput(entry.event, 'AGY stdin exceeds bound');
+    const reason = 'AGY stdin exceeds bound';
+    return { output: errorOutput(entry.event, reason), error: reason };
   }
   const translated = translateAgyToClaude(agyPayload, entry.event);
-  if (!translated.ok) return errorOutput(entry.event, translated.reason);
+  if (!translated.ok) return { output: errorOutput(entry.event, translated.reason), error: translated.reason };
   const timeoutSeconds = clampTimeoutSeconds(entry.timeout);
   const cwd = translated.payload.cwd || process.cwd();
   const res = runCommandWithInput(entry.command, JSON.stringify(translated.payload), {
@@ -339,14 +373,23 @@ export function handleHook(stdinText, configPath, id) {
     timeoutMs: timeoutSeconds * 1000,
   });
   if (res.error && /** @type {any} */ (res.error).code === 'ETIMEDOUT') {
-    return errorOutput(entry.event, 'Claude hook timed out');
+    const reason = 'Claude hook timed out';
+    return { output: errorOutput(entry.event, reason), error: reason };
   }
-  return translateClaudeResult(entry.event, {
+  return translateClaudeResultDetailed(entry.event, {
     status: res.status,
     stdout: res.stdout,
     stderr: res.stderr,
     error: res.error || null,
   });
+}
+
+/**
+ * Handle one AGY hook invocation. Always resolves to stdout JSON intended for
+ * exit code 0; errors block instead of passing through.
+ */
+export function handleHook(stdinText, configPath, id) {
+  return handleHookDetailed(stdinText, configPath, id).output;
 }
 
 /** @returns {{ ok: boolean, checks: number, error?: string }} */
@@ -414,11 +457,12 @@ export function preflight(configPath) {
 }
 
 function parseArgs(argv) {
-  const opts = { mode: 'run', config: null, id: null, json: false };
+  const opts = { mode: 'run', config: null, id: null, json: false, strictFixture: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--self-test') opts.mode = 'self-test';
     else if (arg === '--preflight') opts.mode = 'preflight';
+    else if (arg === '--strict-fixture') opts.strictFixture = true;
     else if (arg === '--json') opts.json = true;
     else if (arg === '--config' && i + 1 < argv.length) { opts.config = argv[++i]; }
     else if (arg === '--id' && i + 1 < argv.length) { opts.id = argv[++i]; }
@@ -455,9 +499,11 @@ if (isMain()) {
     const stdin = readStdinBounded();
     if (!opts.config || !opts.id) {
       process.stdout.write(`${JSON.stringify(bridgeDeny('missing --config or --id'))}\n`);
+      process.exitCode = opts.strictFixture ? 1 : 0;
     } else {
-      process.stdout.write(`${JSON.stringify(handleHook(stdin, opts.config, opts.id))}\n`);
+      const result = handleHookDetailed(stdin, opts.config, opts.id);
+      process.stdout.write(`${JSON.stringify(result.output)}\n`);
+      process.exitCode = opts.strictFixture && result.error ? 1 : 0;
     }
-    process.exitCode = 0;
   }
 }
