@@ -369,19 +369,19 @@ export function auditPluginConfigConflicts(resolved, parsed, host = {}) {
     issues.push({
       code: 'containment_unavailable',
       severity: 'error',
-      message: `containment is set to "bwrap", which is unavailable on this host: ${c.bwrap?.reason || 'missing bubblewrap'}.`,
+      message: `containment is set to bwrap, so every run will be refused (exit 17): ${String(c.bwrap?.reason || 'missing bubblewrap').replace(/\.+$/, '')}.`,
     });
   } else if (c && containmentMode === 'seatbelt' && !c.seatbelt?.available) {
     issues.push({
       code: 'containment_unavailable',
       severity: 'error',
-      message: `containment is set to "seatbelt", which is unavailable on this host: ${c.seatbelt?.reason || 'missing sandbox-exec'}.`,
+      message: `containment is set to seatbelt, so every run will be refused (exit 17): ${String(c.seatbelt?.reason || 'missing sandbox-exec').replace(/\.+$/, '')}.`,
     });
   } else if (c && containmentMode === 'auto' && !c.bwrap?.available && !c.seatbelt?.available) {
     issues.push({
       code: 'containment_unavailable',
       severity: 'error',
-      message: `containment is set to "auto", but neither bwrap nor seatbelt is available on ${host.platform || process.platform}.`,
+      message: `containment is set to auto, so every run will be refused (exit 17): neither bwrap nor seatbelt is available on ${host.platform || process.platform}.`,
     });
   }
   return { ok: issues.every((i) => i.severity !== 'error'), issues };
