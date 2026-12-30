@@ -205,8 +205,8 @@ test('live and turn checks exercise manifest parity with injected runners', asyn
           const config = commandArgs[commandArgs.indexOf('--config') + 1];
           const basename = path.basename(config);
           assert.equal(typeof options.input, 'string');
-          const decision = basename.includes('allow') ? 'auto_approve' : 'deny';
-          return { status: 0, stdout: JSON.stringify({ decision }), stderr: '', duration_ms: 1 };
+          const body = basename.includes('allow') ? {} : { decision: 'deny' };
+          return { status: 0, stdout: JSON.stringify(body), stderr: '', duration_ms: 1 };
         }
       }
       throw new Error(`unexpected command: ${command} ${commandArgs.join(' ')}`);
@@ -334,6 +334,45 @@ test('profileEnv resolves relative home and removes inherited wrapper overrides 
     if (saved.GOOGLE_GENERATIVE_AI_API_KEY === undefined) delete process.env.GOOGLE_GENERATIVE_AI_API_KEY;
     else process.env.GOOGLE_GENERATIVE_AI_API_KEY = saved.GOOGLE_GENERATIVE_AI_API_KEY;
   }
+});
+
+test('runTurnCheck hook-contract probe succeeds against the real hook-bridge subprocess', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    const args = ['--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir, '--json'];
+    const dry = runMigrateCli(args);
+    assert.equal(dry.code, 0, dry.stdout);
+    const applied = runMigrateCli([...args, '--apply', '--plan-id', dry.json.plan_id]);
+    assert.equal(applied.code, 0, applied.stdout);
+
+    const turn = runTurnCheck(
+      { home: fx.homeDir, geminiConfig: fx.geminiConfigDir, agyBin: 'fake-agy' },
+      (command, commandArgs, options = {}) => {
+        if (command === process.execPath && commandArgs[0].endsWith('agy.mjs')) {
+          return { status: 0, stdout: JSON.stringify({ ok: true, result: 'SKILL_FOUND good-skill: helpful standalone skill.' }), stderr: '', duration_ms: 1 };
+        }
+        const res = spawnSync(command, commandArgs, {
+          cwd: options.cwd || REPO_ROOT,
+          env: options.env || process.env,
+          encoding: 'utf8',
+          timeout: options.timeout ?? 30000,
+          shell: false,
+          windowsHide: true,
+          ...(options.input !== undefined ? { input: options.input } : {}),
+        });
+        return {
+          status: res.status,
+          stdout: res.stdout || '',
+          stderr: res.stderr || '',
+          error: res.error ? res.error.message : null,
+          duration_ms: 1,
+        };
+      }
+    );
+    const hookContract = turn.find((item) => item.name === 'hook-contract');
+    assert.ok(hookContract);
+    assert.equal(hookContract.ok, true, JSON.stringify(hookContract.failures));
+  });
 });
 
 test('runTurnCheck refuses to read skill or hook paths from an unverified manifest', async () => {
