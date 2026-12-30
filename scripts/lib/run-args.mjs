@@ -92,7 +92,6 @@ const DIFF_BASE_REF_RE = /^[A-Za-z0-9._/@~^-]+$/;
  * @property {number | null} maxTokens
  * @property {number | null} maxCost
  * @property {number | null} minQuota
- * @property {boolean} requireQuota
  * @property {number} [salvageTimeoutMs]  Grace after a result event before the turn is salvaged.
  * @property {Record<string, boolean>} explicit  Options given on the command line, so defaults leave them alone.
  */
@@ -118,7 +117,6 @@ export function parseRunArgs(argv) {
     maxTokens: null,
     maxCost: null,
     minQuota: null,
-    requireQuota: false,
     explicit: {
       model: false,
       effort: false,
@@ -293,7 +291,6 @@ export function parseRunArgs(argv) {
       case '--min-quota':
         opts.minQuota = tighterBudget(opts.minQuota, validateQuotaPercent(nextVal(), '--min-quota'), 'max');
         break;
-      case '--require-quota': noVal(); opts.requireQuota = true; break;
       case '--answer-dir': opts.answerDir = nextVal(); break;
       case '--allow-unsandboxed': noVal(); opts.allowUnsandboxed = true; break;
       case '--answer-timeout': {

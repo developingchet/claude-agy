@@ -169,7 +169,7 @@ jobs:
           node-version: 24
 
       - name: Run mutants
-        run: node scripts/mutate.mjs --file "$MUTATE_FILE" --test "$MUTATE_TEST" --max "$MUTATE_MAX" --timeout 300000
+        run: node tools/mutate.mjs --file "$MUTATE_FILE" --test "$MUTATE_TEST" --max "$MUTATE_MAX" --timeout 300000
 
   ci-ok:
     name: CI required

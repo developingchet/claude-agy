@@ -19,6 +19,12 @@
 // (`BypassSandbox`) goes to the person even when an allow rule covers it: the
 // rule allows the command, not running it with full disk and network access.
 
+import {
+  AGY_COMMAND_TOOL_RE,
+  AGY_FETCH_TOOL_RE,
+  AGY_READ_TOOL_RE,
+  AGY_WRITE_TOOL_RE,
+} from './agy-schema.mjs';
 import { decideCommand, decidePath, decideUrl } from './client-rules.mjs';
 import { answerFile, newAnswerTokens, newRequestId, waitForAnswer } from './permission-answers.mjs';
 import { DEFAULT_ANSWER_TIMEOUT_SECONDS } from './plugin-config.mjs';
@@ -59,10 +65,10 @@ import { normalizeReportedPath, resolveRealPath, win32FileName } from './workspa
  */
 
 const WRITE_KINDS = new Set(['edit', 'delete', 'move']);
-export const WRITE_TOOL_RE = /^(?:write_file|write_to_file|create_file|edit_file|replace_file_content|multi_replace_file_content|replace_in_file|delete_file|move_file|rename_file|apply_patch|multi_edit|multiedit|notebook_edit|edit_notebook|str_replace|str_replace_editor|insert_edit_into_file|create_directory|delete_directory)$/i;
-const READ_TOOL_RE = /^(?:view_file|read_file|view_file_outline|list_dir|grep_search|find_by_name)$/i;
-const COMMAND_TOOL_RE = /^(?:run_command|run_shell_command|execute_command)$/i;
-const FETCH_TOOL_RE = /^(?:read_url_content|read_url|fetch_url|web_fetch)$/i;
+export const WRITE_TOOL_RE = AGY_WRITE_TOOL_RE;
+const READ_TOOL_RE = AGY_READ_TOOL_RE;
+const COMMAND_TOOL_RE = AGY_COMMAND_TOOL_RE;
+const FETCH_TOOL_RE = AGY_FETCH_TOOL_RE;
 const PATH_KEYS = new Set(['Path', 'path', 'TargetFile', 'AbsolutePath', 'file_path', 'filePath', 'SearchPath', 'DirectoryPath', 'Destination', 'Source', 'paths', 'Paths']);
 // Argument names that carry a path whatever tool reports them: FilePath,
 // TargetDirectory, notebook_path, Uri, OldPath and the like.

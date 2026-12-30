@@ -18,7 +18,7 @@
     "typecheck": "node scripts/typecheck.mjs",
     "contract": "node --test tests/contract.test.mjs",
     "verify-parity": "node scripts/verify-parity.mjs --offline",
-    "mutate": "node scripts/mutate.mjs",
+    "mutate": "node tools/mutate.mjs",
     "test": "node --test --test-concurrency=1 tests/agy-*.test.mjs tests/migrate-*.test.mjs tests/hook-bridge*.test.mjs tests/policy*.test.mjs tests/orchestrate-*.test.mjs tests/context-*.test.mjs tests/mod.test.mjs"
   }
 }

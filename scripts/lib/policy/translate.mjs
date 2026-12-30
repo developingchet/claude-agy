@@ -5,13 +5,12 @@
 // and Antigravity's own `action(target)` syntax, which Claude Code does not
 // apply, are refused as reportable.
 
+import { AGY_PERMISSION_ACTIONS } from '../agy-schema.mjs';
 import { compileForAgy } from './compile-agy.mjs';
 import { parseClaudeRule } from './rules.mjs';
 
 /** Antigravity permission actions (https://antigravity.google/docs/permissions). */
-export const AGY_ACTIONS = Object.freeze(new Set([
-  'read_file', 'write_file', 'read_url', 'execute_url', 'download_url', 'command', 'mcp', 'unsandboxed',
-]));
+export const AGY_ACTIONS = AGY_PERMISSION_ACTIONS;
 
 /**
  * @typedef {{ok: true, rules: string[], notes: string[], unmatched?: string|null}

@@ -130,9 +130,6 @@ function applyBudgetDefaults(opts, pluginCfg, preWarnings) {
     }
     opts[optKey] = effective;
   }
-  if (opts.requireQuota && opts.minQuota === null) {
-    fail('--require-quota needs a quota minimum: pass --min-quota <percent> or set min_quota in the plugin configuration.', EXIT.USAGE_ERROR, 'USAGE_ERROR');
-  }
 }
 
 // Client enforcement runs AGY's ACP `default` mode and decides every request

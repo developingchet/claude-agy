@@ -9,6 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EXIT, emitJson, fail } from '../cli.mjs';
 import { parseQuotaGroups, readQuotaCache, writeQuotaCache } from '../budget/quota.mjs';
+import { getCacheDir } from '../models.mjs';
 import { readJsonSafe } from '../util.mjs';
 import { parseFlags } from './args.mjs';
 import { runAgySubcommand } from './child-run.mjs';
@@ -80,13 +81,50 @@ function checkPrice(f) {
  * ranks after every priced family.
  * @param {Family[]} families
  */
-function assignCostTiers(families) {
+export function assignCostTiers(families) {
   const blended = (/** @type {Family} */ f) => (f.price_usd_per_mtok ? f.price_usd_per_mtok.input + f.price_usd_per_mtok.output : null);
   const prices = [...new Set(families.map(blended).filter((v) => v !== null))].sort((a, b) => a - b);
   for (const f of families) {
     const price = blended(f);
     f.cost_tier = price === null ? prices.length + 1 : prices.indexOf(price) + 1;
   }
+}
+
+/**
+ * Validate a single router model family entry.
+ * @param {any} f
+ */
+export function validateFamily(f) {
+  if (!f || typeof f.id !== 'string' || !f.id.trim() || typeof f.slug !== 'string' || !f.slug.trim() || !Array.isArray(f.efforts) || f.efforts.length === 0) {
+    fail('Each router family needs id, slug and a non-empty efforts list');
+  }
+  if (typeof f.quota_group !== 'string' || !f.quota_group.trim()) {
+    fail(`Router family ${f.id} needs a non-empty quota_group`);
+  }
+  if (f.efforts.some((e) => !EFFORT_ORDER.includes(e))) fail(`Router family ${f.id} lists an unknown effort`);
+  if (f.price_usd_per_mtok !== undefined) checkPrice(f);
+}
+
+/**
+ * Read cached `agy models` slugs without spawning `agy`.
+ * Returns null when no usable cache file exists.
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string[] | null}
+ */
+export function readCachedModelSlugs(env = process.env) {
+  const cacheDir = getCacheDir({ env });
+  const cacheFile = path.join(cacheDir, 'models.json');
+  const res = readJsonSafe(cacheFile, { requireObject: true });
+  if (!res.ok || !res.exists || res.empty) return null;
+  const models = /** @type {any} */ (res.data)?.models;
+  if (!Array.isArray(models) || models.length === 0) return null;
+  /** @type {string[]} */
+  const slugs = [];
+  for (const entry of models) {
+    const slug = typeof entry === 'string' ? entry : (entry && typeof entry.id === 'string' ? entry.id : (entry && typeof entry.slug === 'string' ? entry.slug : ''));
+    if (slug && slug.trim()) slugs.push(slug.trim());
+  }
+  return slugs.length > 0 ? slugs : null;
 }
 
 /**
@@ -101,11 +139,7 @@ export function loadRouterConfig(file = ROUTER_CONFIG_FILE) {
   if (!Array.isArray(cfg.families) || cfg.families.length === 0) fail('Router config needs a non-empty "families" array');
   const ids = new Set();
   for (const f of cfg.families) {
-    if (!f || typeof f.id !== 'string' || typeof f.slug !== 'string' || !Array.isArray(f.efforts) || f.efforts.length === 0) {
-      fail('Each router family needs id, slug and a non-empty efforts list');
-    }
-    if (f.efforts.some((e) => !EFFORT_ORDER.includes(e))) fail(`Router family ${f.id} lists an unknown effort`);
-    if (f.price_usd_per_mtok !== undefined) checkPrice(f);
+    validateFamily(f);
     ids.add(f.id);
   }
   assignCostTiers(cfg.families);
@@ -197,16 +231,46 @@ function pickEffort(family, wanted, lower) {
 }
 
 /**
- * Recommend a route for a task.
- * @param {{text: string, readOnly?: boolean, hasVerify?: boolean, taskType?: string|null, quota?: QuotaInfo|null, config: RouterConfig}} input
+ * Pick the requested effort for a family, preferring the closest effort whose
+ * resolved slug is present in `availableSet` when a live model cache is given.
+ * @param {Family} family
+ * @param {string} wanted
+ * @param {number} lower
+ * @param {Set<string> | null} availableSet
+ * @returns {{ effort: string, model: string, matchedAvailable: boolean }}
  */
-export function decideRoute({ text, readOnly = false, hasVerify = false, taskType = null, quota = null, config }) {
+function pickEffortForAvailable(family, wanted, lower, availableSet) {
+  const preferred = pickEffort(family, wanted, lower);
+  const preferredModel = family.slug.replace('{effort}', preferred);
+  if (!availableSet || availableSet.has(preferredModel.toLowerCase())) {
+    return { effort: preferred, model: preferredModel, matchedAvailable: true };
+  }
+  const targetIdx = EFFORT_ORDER.indexOf(preferred);
+  const ranked = [...family.efforts]
+    .sort((a, b) => Math.abs(EFFORT_ORDER.indexOf(a) - targetIdx) - Math.abs(EFFORT_ORDER.indexOf(b) - targetIdx));
+  for (const effort of ranked) {
+    const candidate = family.slug.replace('{effort}', effort);
+    if (availableSet.has(candidate.toLowerCase())) {
+      return { effort, model: candidate, matchedAvailable: true };
+    }
+  }
+  return { effort: preferred, model: preferredModel, matchedAvailable: false };
+}
+
+/**
+ * Recommend a route for a task.
+ * @param {{text: string, readOnly?: boolean, hasVerify?: boolean, taskType?: string|null, quota?: QuotaInfo|null, config: RouterConfig, availableModels?: readonly string[] | null}} input
+ */
+export function decideRoute({ text, readOnly = false, hasVerify = false, taskType = null, quota = null, config, availableModels = null }) {
   const cls = taskType && TASK_TYPES.includes(taskType)
     ? { type: taskType, scores: {}, matched: {} }
     : classifyTask(text, { readOnly, hasVerify });
   const rule = config.task_types[cls.type];
   const families = new Map(config.families.map((f) => [f.id, f]));
   const groups = quota?.groups || {};
+  const availableSet = Array.isArray(availableModels) && availableModels.length > 0
+    ? new Set(availableModels.map((m) => String(m).trim().toLowerCase()).filter(Boolean))
+    : null;
   /** @type {string[]} */
   const reasons = [];
   const words = cls.matched[cls.type] || [];
@@ -221,29 +285,49 @@ export function decideRoute({ text, readOnly = false, hasVerify = false, taskTyp
       else if (remaining < config.quota.low_fraction) state = 'low';
       else state = 'ok';
     }
-    return { family, remaining, state };
+    const lower = state === 'low' ? 1 : 0;
+    const picked = pickEffortForAvailable(family, rule.effort, lower, availableSet);
+    return { family, remaining, state, picked };
   });
   for (const c of candidates) {
     reasons.push(`${c.family.id} (cost tier ${c.family.cost_tier}, ${c.family.quota_group} quota ${c.remaining === null ? 'unknown' : `${Math.round(c.remaining * 100)}% left`})`);
   }
-  let choice = candidates.find((c) => c.state === 'ok' || c.state === 'unknown') || candidates.find((c) => c.state === 'low') || null;
+  const hasAvailableMatch = (c) => !availableSet || c.picked.matchedAvailable;
+  let choice = candidates.find((c) => hasAvailableMatch(c) && (c.state === 'ok' || c.state === 'unknown'))
+    || candidates.find((c) => hasAvailableMatch(c) && c.state === 'low')
+    || null;
   if (!choice) {
-    const fallback = config.families
-      .map((family) => ({ family, remaining: groups[family.quota_group]?.remaining ?? null }))
-      .filter((c) => c.remaining === null || c.remaining > config.quota.exhausted_fraction)
-      .sort((a, b) => a.family.cost_tier - b.family.cost_tier)[0];
+    const allFamilies = config.families
+      .map((family) => ({
+        family,
+        remaining: groups[family.quota_group]?.remaining ?? null,
+        picked: pickEffortForAvailable(family, rule.effort, 0, availableSet),
+      }))
+      .filter((c) => c.remaining === null || c.remaining > config.quota.exhausted_fraction);
+    const availableFallback = availableSet
+      ? allFamilies
+        .filter((c) => c.picked.matchedAvailable)
+        .sort((a, b) => a.family.cost_tier - b.family.cost_tier)[0]
+      : null;
+    const fallback = availableFallback || allFamilies.sort((a, b) => a.family.cost_tier - b.family.cost_tier)[0];
     if (fallback) {
-      choice = { ...fallback, state: 'fallback' };
-      reasons.push(`every preferred family is out of quota; falling back to ${fallback.family.id}`);
+      choice = { ...fallback, state: availableFallback ? 'fallback' : 'fallback' };
+      reasons.push(availableFallback
+        ? `no preferred family matched cached agy models; falling back to ${fallback.family.id}`
+        : `every preferred family is out of quota; falling back to ${fallback.family.id}`);
     }
   }
   if (!choice) {
     return { ok: false, task_type: cls.type, reasons, error: 'No model family has quota left. Hint: wait for the quota windows to reset.' };
   }
-  const lower = choice.state === 'low' ? 1 : 0;
-  if (lower) reasons.push(`${choice.family.quota_group} quota is low, so effort is lowered one step`);
-  const effort = pickEffort(choice.family, rule.effort, lower);
-  const model = choice.family.slug.replace('{effort}', effort);
+  if (choice.state === 'low') reasons.push(`${choice.family.quota_group} quota is low, so effort is lowered one step`);
+  const { effort, model } = choice.picked;
+  if (availableSet && choice.picked.matchedAvailable) {
+    const defaultModel = choice.family.slug.replace('{effort}', pickEffort(choice.family, rule.effort, choice.state === 'low' ? 1 : 0));
+    if (model !== defaultModel) {
+      reasons.push(`selected ${model} from cached agy models (${defaultModel} is not listed)`);
+    }
+  }
   const runArgs = [
     '--model', model,
     ...(rule.mode === 'read-only' ? ['--read-only'] : []),
@@ -268,13 +352,14 @@ export function decideRoute({ text, readOnly = false, hasVerify = false, taskTyp
 
 /**
  * Route a task, fetching quota unless told not to.
- * @param {{text: string, readOnly?: boolean, hasVerify?: boolean, taskType?: string|null, noQuota?: boolean, configFile?: string|null, env?: NodeJS.ProcessEnv}} input
+ * @param {{text: string, readOnly?: boolean, hasVerify?: boolean, taskType?: string|null, noQuota?: boolean, configFile?: string|null, availableModels?: readonly string[] | null, env?: NodeJS.ProcessEnv}} input
  */
-export async function routeTask({ text, readOnly = false, hasVerify = false, taskType = null, noQuota = false, configFile = null, env = process.env }) {
+export async function routeTask({ text, readOnly = false, hasVerify = false, taskType = null, noQuota = false, configFile = null, availableModels = undefined, env = process.env }) {
   const config = loadRouterConfig(configFile || ROUTER_CONFIG_FILE);
   /** @type {QuotaInfo} */
   const quota = noQuota ? { source: 'skipped', groups: {} } : await fetchQuota({ cacheSeconds: config.quota.cache_seconds, env });
-  const decision = decideRoute({ text, readOnly, hasVerify, taskType, quota, config });
+  const resolvedModels = availableModels === undefined ? readCachedModelSlugs(env) : availableModels;
+  const decision = decideRoute({ text, readOnly, hasVerify, taskType, quota, config, availableModels: resolvedModels });
   return { ...decision, quota };
 }
 
