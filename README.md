@@ -1,5 +1,5 @@
 <p align="center">
-  <img src=".github/logo.webp" width="176" alt="A cyan crystal suspended inside a gyroscope">
+  <img src=".github/logo.webp" width="176" alt="Sculpted 3D Antigravity arch prism with a Claude-coral orbital accent">
 </p>
 
 # `claude-agy` (`agy` Plugin for Claude Code)
