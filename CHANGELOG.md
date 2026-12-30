@@ -1,3 +1,28 @@
+## Unreleased
+
+### Added
+
+- Shared `scripts/lib/agy-schema.mjs` defining AGY tool names, events, permission actions, and plugin MCP naming helpers, pinned against standalone `scripts/hook-bridge.mjs` by `tests/agy-schema-sync.test.mjs`.
+- Validated user pricing overrides (`AGY_MODELS_PRICING_FILE`, `$CLAUDE_AGY_HOME/models-pricing.json`, `~/.claude/agy-models.json`) and dynamic model catalog routing in `scripts/lib/orchestrate/router.mjs`.
+- Guided hook activation (`migrate.mjs --enable-hooks <id[,id...]|all> [--plugin <claude-slug>] [--smoke-test]`) with static validation, optional mock-stdin smoke tests, backups, preservation of unrelated hooks, and `plan_id` confirmation.
+- Legacy manifest repair (`migrate.mjs --repair-manifest [--prune-stale]`) that reverifies unchanged records against a fresh plan, forgets missing entries, keeps user-edited files, and backs up before removing unmodified stale files inside migration-owned namespaces.
+- Repeatable `--image <path>` attachments (plus `AGY image:` headers in the Mod) with `@path` prefixing, `--add-dir` handling for external images, credential-path checks, and `provenance.images`.
+- Instant read-only `/agy-sync` and prompt-filling `/agy-review` Mod slash commands.
+- Named `userConfig.preset` (`standard`, `client-enforced`, `contained`) and proactive `config_audit` conflict reporting in `doctor`.
+- macOS Seatbelt containment (`--contain seatbelt` via `/usr/bin/sandbox-exec`) and `--contain auto` backend dispatch across Linux/WSL2 (`bwrap`) and macOS (`seatbelt`).
+- Focused documentation guides in `docs/containment.md`, `docs/client-enforcement.md`, and `docs/migration.md`.
+
+### Changed
+
+- Moved development harnesses (`benchmark.mjs`, `mutate.mjs`, `mutate-operators.mjs`) from `scripts/` to `tools/`.
+- Migrated plugins share canonical `claude-user/hook-bridge.mjs` and `claude-project/hook-bridge.mjs` copies instead of duplicating the script into each plugin directory.
+- Trimmed `README.md` into a concise overview linking to the dedicated `docs/` guides and `docs/compatibility.md`.
+
+### Removed
+
+- Removed `--require-quota` from `scripts/agy.mjs` and run preflight.
+- Removed legacy `--experimental-json-registry`, `--link-mode`, and `--agents-mode link` flags from `scripts/migrate.mjs` (explicit exit-1 rejection; older manifests recording them remain readable for `--status`, `--sync`, and `--uninstall`).
+
 ## 0.4.0
 
 ### Added
