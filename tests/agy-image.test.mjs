@@ -34,7 +34,7 @@ test('prepareImageAttachments resolves workspace-relative and external images sa
     assert.equal(res.attachments[0].ref, '@ui.png');
     assert.match(res.attachments[1].ref, /^@.+dialog\.webp$/);
     assert.equal(addDirs.length, 1);
-    assert.equal(path.resolve(addDirs[0]), path.resolve(ext));
+    assert.equal(fs.realpathSync(addDirs[0]), fs.realpathSync(ext));
     assert.ok(warnings.some((w) => /--add-dir/.test(w)));
 
     assert.throws(
