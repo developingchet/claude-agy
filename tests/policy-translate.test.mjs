@@ -265,3 +265,32 @@ test('deny and ask file rules that compile only to wildcard patterns are flagged
   const allow = translateClaudeRule('Read(src/*.ts)', 'allow', POSIX);
   assert.ok(allow.ok && allow.unmatched === undefined, 'a pattern allow can only fail to widen');
 });
+
+test('MCP allow rules matched by PreToolUse MCP hooks are refused and plugin aliases emit alongside unprefixed rules', () => {
+  const guardedMcpMatchers = ['^mcp__(?:plugin_)?(?:payments|billing).*$'];
+  const mcpServerAliases = new Map([
+    ['github', new Set(['claude-user_github'])],
+    ['billing', new Set(['claude-user_billing'])],
+    ['api', new Set(['claude-billing-mkt_api'])],
+  ]);
+  const c = (rule, list, extra = {}) => compileForAgy(rule, { list, guardedMcpMatchers, ...extra });
+
+  assert.match(reasonOf(c('mcp__payments__charge', 'allow')), /PreToolUse hook's ask on payments/);
+  assert.match(reasonOf(c('mcp__plugin_billing__execute', 'allow')), /PreToolUse hook's ask/);
+  assert.match(reasonOf(c('mcp__claude-user_billing__execute', 'allow')), /PreToolUse hook's ask/);
+  assert.match(reasonOf(c('mcp__payments', 'allow')), /PreToolUse hook's ask/);
+  assert.match(reasonOf(c('mcp__payments__*', 'allow')), /PreToolUse hook's ask/);
+  // Without a matching PreToolUse hook, allow rules compile normally.
+  assert.deepEqual(rulesOf(compileForAgy('mcp__payments__charge', { list: 'allow' })), ['mcp(payments/charge)']);
+  // Ask and deny rules always compile, emitting plugin-prefixed aliases when present.
+  assert.deepEqual(rulesOf(c('mcp__billing__execute', 'ask', { mcpServerAliases })), ['mcp(billing/execute)', 'mcp(claude-user_billing/execute)']);
+  assert.deepEqual(rulesOf(c('mcp__billing__execute', 'deny', { mcpServerAliases })), ['mcp(billing/execute)', 'mcp(claude-user_billing/execute)']);
+  assert.deepEqual(rulesOf(c('mcp__github__list_issues', 'allow', { mcpServerAliases })), ['mcp(github/list_issues)', 'mcp(claude-user_github/list_issues)']);
+  // Refuses allow when a plugin-prefixed alias matches a hook matcher.
+  assert.match(
+    reasonOf(c('mcp__api__post', 'allow', { mcpServerAliases, guardedMcpMatchers: ['^mcp__claude-billing-mkt_api__.*$'] })),
+    /PreToolUse hook's ask on api/
+  );
+  // Catch-all `*` or non-MCP hook matchers do not block MCP allow rules.
+  assert.deepEqual(rulesOf(compileForAgy('mcp__github__list_issues', { list: 'allow', guardedMcpMatchers: ['*', 'Bash'] })), ['mcp(github/list_issues)']);
+});

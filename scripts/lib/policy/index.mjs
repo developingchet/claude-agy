@@ -25,7 +25,12 @@ export { analyseInterpreter } from './interpreters.mjs';
 export { canonicalProgram, interpreterFamily, programBaseName } from './programs.mjs';
 export { parseClaudeRule, ruleMatchesArgv } from './rules.mjs';
 export { compileRuleSet, evaluate } from './evaluate.mjs';
-export { compileForAgy } from './compile-agy.mjs';
+export {
+  collectMcpPreToolUseMatchers,
+  compileForAgy,
+  isGuardedMcpAgyRule,
+  matchesGuardedMcpHook,
+} from './compile-agy.mjs';
 export { AGY_ACTIONS, translateClaudeRule } from './translate.mjs';
 export { interpreterCanaries } from './canaries.mjs';
 export { caseInsensitiveVolume, resolveRequestPath, resolveRulePath, toPosixForm } from './paths.mjs';
