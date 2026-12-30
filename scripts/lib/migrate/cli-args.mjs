@@ -39,12 +39,15 @@ export const ONLY_GROUPS = Object.freeze({
     'plugins', 'claude_plugin', 'native_plugin_import', 'plugin_skill', 'plugin_skills_link',
     'plugin_command', 'plugin_hooks', 'plugin_hooks_unmapped', 'plugin_agent', 'plugin_mcp',
     'plugin_mcp_entry', 'plugin_mcp_support', 'plugin_symlink', 'disabled_plugin', 'plugin_scope',
+    'plugin_hook_bridge', 'plugin_hook_bridge_config',
   ],
   hooks: [
     'hooks', 'user_hooks', 'user_hooks_unmapped', 'hooks_unmapped', 'plugin_hooks',
     'plugin_hooks_unmapped', 'project_hooks', 'project_hooks_unmapped', 'project_hooks_local',
     'hooks_matcher_mcp', 'hooks_matcher_regex', 'hooks_matcher_unknown', 'hooks_matcher_dropped',
     'hooks_handler_type', 'hook_bridge', 'hook_bridge_config',
+    'project_hook_bridge', 'project_hook_bridge_config',
+    'plugin_hook_bridge', 'plugin_hook_bridge_config',
   ],
   permissions: [
     'permissions', 'permissions_proposed', 'permissions_notes', 'permissions_guide', 'permissions_merge', 'permissions_widening',
@@ -119,9 +122,19 @@ export function parseOnlyGroups(value) {
   return groups;
 }
 
-const HOOK_CATEGORIES = new Set([
-  'hooks', 'user_hooks', 'user_hooks_unmapped', 'hooks_unmapped', 'plugin_hooks',
-  'plugin_hooks_unmapped', 'project_hooks', 'project_hooks_unmapped', 'project_hooks_local',
+const HOOK_BRIDGE_CATEGORIES = Object.freeze([
+  {
+    matches: ['hooks', 'hooks_unmapped', 'user_hooks', 'user_hooks_unmapped'],
+    adds: ['hook_bridge', 'hook_bridge_config'],
+  },
+  {
+    matches: ['project_hooks', 'project_hooks_unmapped'],
+    adds: ['project_hook_bridge', 'project_hook_bridge_config'],
+  },
+  {
+    matches: ['plugin_hooks', 'plugin_hooks_unmapped'],
+    adds: ['plugin_hook_bridge', 'plugin_hook_bridge_config'],
+  },
 ]);
 
 export function onlyCategorySet(groups) {
@@ -130,9 +143,10 @@ export function onlyCategorySet(groups) {
   for (const group of groups) {
     for (const category of ONLY_GROUPS[group] || []) set.add(category);
   }
-  if ([...set].some((category) => HOOK_CATEGORIES.has(category))) {
-    set.add('hook_bridge');
-    set.add('hook_bridge_config');
+  for (const rule of HOOK_BRIDGE_CATEGORIES) {
+    if (rule.matches.some((category) => set.has(category))) {
+      for (const category of rule.adds) set.add(category);
+    }
   }
   return set;
 }

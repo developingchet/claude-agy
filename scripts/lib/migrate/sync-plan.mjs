@@ -370,8 +370,7 @@ export function buildSyncPlan(options = {}) {
     // Hook assets include plugin hooks and the bridge files they point at;
     // excluding hooks leaves every hook category and bridge untouched.
     for (const category of [...selectedCategories]) {
-      if (category === 'hooks' || category.startsWith('hooks_') || category.startsWith('hook_')
-        || category.startsWith('user_hooks') || category.startsWith('plugin_hooks') || category.startsWith('project_hooks')) {
+      if (category === 'hooks' || category.includes('hook')) {
         selectedCategories.delete(category);
       }
     }

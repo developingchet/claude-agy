@@ -14,16 +14,18 @@ import {
 import { buildMigrationPlan } from './build-plan.mjs';
 import { PLAN_ID_PATTERN } from './constants.mjs';
 import { isRegularFile, normalizePathForCompare } from './fs-utils.mjs';
+import { isBroadDirectory } from './destination-guard.mjs';
 import {
   createBackupSnapshot,
   loadManifest,
+  manifestIntegrity,
   recordCreatedFile,
   recordModifiedFile,
   saveManifest,
 } from './manifest.mjs';
 import { pickMigrationOptions, recordMigrationOptions } from './migration-options.mjs';
 import { executeNativePluginImports } from './native-import.mjs';
-import { buildExcludeList } from './path-guard.mjs';
+import { buildExcludeList, validateCliPath } from './path-guard.mjs';
 
 /**
  * Check a caller's --plan-id against the plan just rebuilt from live state.
@@ -149,6 +151,19 @@ export function executeMigrationPlan(plan, options, hooks = {}) {
   const { paths, operations } = plan;
   const extraBackupTargets = hooks.extraBackupTargets || [];
   const manifest = loadManifest(paths);
+  const loadedManifestVerified = manifestIntegrity(manifest).status === 'verified';
+  const priorProjects = loadedManifestVerified && manifest.migration_options
+    && Array.isArray(manifest.migration_options.projects)
+    ? manifest.migration_options.projects.flatMap((project) => {
+      if (typeof project !== 'string' || !project.trim()) return [];
+      try {
+        const resolved = validateCliPath(project, 'recorded project');
+        return isBroadDirectory(resolved, paths.homeDir) ? [] : [resolved];
+      } catch {
+        return [];
+      }
+    })
+    : [];
   const backupRecord = createBackupSnapshot(paths.backupsRoot, backupTargets(operations, extraBackupTargets), [
     paths.homeDir,
     paths.geminiConfigDir,
@@ -214,10 +229,7 @@ export function executeMigrationPlan(plan, options, hooks = {}) {
     if (hooks.recordOptions) {
       const recorded = { ...hooks.recordOptions };
       if (Array.isArray(hooks.registerProjects) && hooks.registerProjects.length > 0) {
-        const previous = manifest.migration_options && Array.isArray(manifest.migration_options.projects)
-          ? manifest.migration_options.projects.filter((p) => typeof p === 'string')
-          : [];
-        recorded.projects = [...new Set([...previous, ...(recorded.projects || [])])];
+        recorded.projects = [...new Set([...priorProjects, ...(recorded.projects || [])])];
       }
       recordMigrationOptions(manifest, recorded);
     }

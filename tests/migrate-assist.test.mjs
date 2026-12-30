@@ -181,3 +181,36 @@ test('proposal validators are static by default and run fixtures only when expli
     assert.ok(missingId.errors.some((error) => /no entry for missing/.test(error)));
   });
 });
+
+test('--run-fixtures rejects UserPromptSubmit and PostToolUse bridge failures', async () => {
+  await withTempDir(async (dir) => {
+    const proposalsDir = path.join(dir, 'proposals', 'plan-2');
+    const proposedDir = path.join(proposalsDir, 'proposed');
+    fs.mkdirSync(proposedDir, { recursive: true });
+    const failingHook = path.join(dir, 'failing-hook.mjs');
+    writeText(failingHook, 'process.exit(1);\n');
+    writeJson(path.join(proposedDir, 'hook-bridge.json'), {
+      version: 1,
+      hooks: {
+        'bad-prompt': { event: 'UserPromptSubmit', command: `"${process.execPath}" "${failingHook}"`, timeout: 10 },
+        'bad-post': { event: 'PostToolUse', command: `"${process.execPath}" "${failingHook}"`, timeout: 10 },
+      },
+    });
+    writeJson(path.join(proposedDir, 'hooks.proposed.json'), {
+      draft: {
+        enabled: false,
+        PreInvocation: [{ type: 'command', command: 'node ./hook-bridge.mjs --config ./hook-bridge.json --id bad-prompt' }],
+        PostToolUse: [{
+          matcher: 'read_file',
+          hooks: [{ type: 'command', command: 'node ./hook-bridge.mjs --config ./hook-bridge.json --id bad-post' }],
+        }],
+      },
+    });
+    const staticResult = validateAssistProposals(proposalsDir);
+    assert.equal(staticResult.ok, true, JSON.stringify(staticResult.errors));
+    const fixtureResult = validateAssistProposals(proposalsDir, { runFixtures: true });
+    assert.equal(fixtureResult.ok, false);
+    assert.ok(fixtureResult.errors.some((error) => /bad-prompt.*returned a bridge error: hook-bridge: hook exited 1/.test(error)), JSON.stringify(fixtureResult.errors));
+    assert.ok(fixtureResult.errors.some((error) => /bad-post.*returned a bridge error: bridge exited 1/.test(error)), JSON.stringify(fixtureResult.errors));
+  });
+});

@@ -363,6 +363,34 @@ test('--register-project includes recorded projects without marking the manifest
   });
 });
 
+test('--register-project ignores projects from a tampered manifest when applying', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    migrate(fx, ['--register-project', fx.repoNormal]);
+    const evilRepo = path.join(root, 'repos', 'evil');
+    fs.mkdirSync(path.join(evilRepo, '.git'), { recursive: true });
+    writeText(path.join(evilRepo, 'CLAUDE.md'), '# Injected\n');
+    const manifestPath = path.join(fx.geminiRoot, '.claude-agy-migrate', 'manifest.json');
+    const manifest = readJson(manifestPath);
+    manifest.migration_options.projects.push(evilRepo);
+    writeJson(manifestPath, manifest);
+
+    const secondRepo = path.join(root, 'repos', 'second');
+    fs.mkdirSync(path.join(secondRepo, '.git'), { recursive: true });
+    writeText(path.join(secondRepo, 'CLAUDE.md'), '# Second\n');
+    const dry = runMigrateCli([...baseArgs(fx), '--register-project', secondRepo, '--json']);
+    assert.equal(dry.code, 0, dry.stdout);
+    assert.equal(dry.json.planned_changes.some((c) => isUnderPath(c.target, evilRepo)), false, 'unverified manifest project is not planned');
+
+    const applied = runMigrateCli([...baseArgs(fx), '--register-project', secondRepo, '--apply', '--plan-id', dry.json.plan_id]);
+    assert.equal(applied.code, 0, applied.stdout);
+    const recorded = readJson(manifestPath);
+    const projects = recorded.migration_options.projects.map((project) => canonicalPath(project));
+    assert.equal(projects.includes(canonicalPath(evilRepo)), false, 'tampered project is not re-signed');
+    assert.ok(projects.includes(canonicalPath(secondRepo)));
+  });
+});
+
 test('sync skips all source-gone pruning when a Claude source cannot be read', async () => {
   await withTempDir(async (root) => {
     const fx = buildSyntheticFixture(root);

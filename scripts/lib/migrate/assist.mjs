@@ -166,6 +166,22 @@ function fixtureEnv(fixtureDir) {
 }
 
 /**
+ * @param {any} out
+ */
+function bridgeFailureDetail(out) {
+  if (!out || typeof out !== 'object') return null;
+  if (typeof out.reason === 'string' && out.reason.startsWith('hook-bridge: ')) return out.reason;
+  const steps = Array.isArray(out.injectSteps) ? out.injectSteps : [];
+  for (const step of steps) {
+    const message = step && step.errorMessage && typeof step.errorMessage.userMessage === 'string'
+      ? step.errorMessage.userMessage
+      : '';
+    if (message.startsWith('hook-bridge: ')) return message;
+  }
+  return null;
+}
+
+/**
  * @param {string} claudeEvent
  * @param {string} fixtureDir
  */
@@ -291,7 +307,7 @@ function validateHookDraft(dir, hooksPath, errors, runFixtures) {
     if (!runFixtures) continue;
     const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-agy-assist-fixture-'));
     try {
-      const res = spawnSync(process.execPath, [bridgeScript, '--config', bridgeConfigPath, '--id', apiId], {
+      const res = spawnSync(process.execPath, [bridgeScript, '--config', bridgeConfigPath, '--id', apiId, '--strict-fixture'], {
         cwd: fixtureDir,
         env: fixtureEnv(fixtureDir),
         input: JSON.stringify(mockAgyPayloadFor(entry.event, fixtureDir)),
@@ -302,22 +318,27 @@ function validateHookDraft(dir, hooksPath, errors, runFixtures) {
         windowsHide: true,
       });
       fixtures += 1;
-      if (res.status !== 0) {
-        errors.push(`fixture test for ${apiId} exited ${res.status}`);
-        continue;
-      }
       /** @type {any} */
       let out = null;
       try {
         out = JSON.parse(String(res.stdout || '').trim());
       } catch {
-        errors.push(`fixture test for ${apiId} printed invalid JSON`);
+        if (res.status !== 0) {
+          errors.push(`fixture test for ${apiId} returned a bridge error: bridge exited ${res.status}`);
+        } else {
+          errors.push(`fixture test for ${apiId} printed invalid JSON`);
+        }
+        continue;
+      }
+      const bridgeError = bridgeFailureDetail(out);
+      if (res.status !== 0) {
+        errors.push(`fixture test for ${apiId} returned a bridge error: ${bridgeError || `bridge exited ${res.status}`}`);
         continue;
       }
       if (!out || typeof out !== 'object' || Array.isArray(out)) {
         errors.push(`fixture test for ${apiId} did not print a JSON object`);
-      } else if (typeof out.reason === 'string' && out.reason.startsWith('hook-bridge: ')) {
-        errors.push(`fixture test for ${apiId} returned a bridge error: ${out.reason}`);
+      } else if (bridgeError) {
+        errors.push(`fixture test for ${apiId} returned a bridge error: ${bridgeError}`);
       }
     } finally {
       try { fs.rmSync(fixtureDir, { recursive: true, force: true }); } catch {}

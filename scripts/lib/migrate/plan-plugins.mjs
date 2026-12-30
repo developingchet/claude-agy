@@ -657,7 +657,7 @@ export function planInstalledPlugins(ctx) {
         parity.hooks.discovered += 1;
         let hooksChanged = false;
         if (proposedPluginHooks.mapped) {
-          const stagedBridge = stageHookBridgeFiles({ stageTextFile }, targetPluginDir, bridge, plugin.fullKey);
+          const stagedBridge = stageHookBridgeFiles({ stageTextFile }, targetPluginDir, bridge, plugin.fullKey, 'plugin');
           if (stagedBridge.files > 0) {
             pluginArtifactCount += stagedBridge.files;
             if (stagedBridge.changed) pluginPlannedCount += 1;

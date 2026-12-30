@@ -206,23 +206,25 @@ export function createHookBridge() {
  * @param {string} targetDir
  * @param {{ entries: Record<string, any> } | null | undefined} bridge
  * @param {string} label
+ * @param {'user' | 'project' | 'plugin'} [scope]
  */
-export function stageHookBridgeFiles({ stageTextFile }, targetDir, bridge, label) {
+export function stageHookBridgeFiles({ stageTextFile }, targetDir, bridge, label, scope = 'user') {
   const entries = bridge && bridge.entries ? bridge.entries : {};
   if (Object.keys(entries).length === 0) return { files: 0, changed: false };
+  const prefix = scope === 'plugin' ? 'plugin_' : scope === 'project' ? 'project_' : '';
   let changed = false;
   const source = fs.readFileSync(HOOK_BRIDGE_SCRIPT_PATH, 'utf8');
   const scriptStatus = stageTextFile(
     path.join(targetDir, 'hook-bridge.mjs'),
     source,
-    'hook_bridge',
+    `${prefix}hook_bridge`,
     `Copy the hook bridge into ${label}`
   );
   if (scriptStatus !== 'unchanged') changed = true;
   const configStatus = stageTextFile(
     path.join(targetDir, 'hook-bridge.json'),
     `${JSON.stringify({ version: 1, hooks: entries }, null, 2)}\n`,
-    'hook_bridge_config',
+    `${prefix}hook_bridge_config`,
     `Write the hook bridge command map for ${label}`
   );
   if (configStatus !== 'unchanged') changed = true;

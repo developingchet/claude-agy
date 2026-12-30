@@ -18,6 +18,7 @@ import {
   parseMcpListCheck,
   parseMcpListOutput,
   parsePluginListOutput,
+  profileEnv,
   migrationPluginDirs,
   migratedMcpTargets,
   runLiveChecks,
@@ -311,5 +312,50 @@ test('migratedMcpTargets groups global, workspace and repository plugin servers 
       { root: null, names: ['global-a'] },
       { root: repo, names: ['repo-plugin-b', 'workspace-c'] },
     ]);
+  });
+});
+
+test('profileEnv resolves relative home and removes inherited wrapper overrides and API keys', () => {
+  const saved = {
+    CLAUDE_AGY_HOME: process.env.CLAUDE_AGY_HOME,
+    GOOGLE_GENERATIVE_AI_API_KEY: process.env.GOOGLE_GENERATIVE_AI_API_KEY,
+  };
+  process.env.CLAUDE_AGY_HOME = '/inherited/hijack';
+  process.env.GOOGLE_GENERATIVE_AI_API_KEY = 'secret';
+  try {
+    const env = profileEnv({ home: './relative-profile-home' });
+    assert.equal(env.HOME, path.resolve('./relative-profile-home'));
+    assert.equal(env.USERPROFILE, path.resolve('./relative-profile-home'));
+    assert.equal('CLAUDE_AGY_HOME' in env, false);
+    assert.equal('GOOGLE_GENERATIVE_AI_API_KEY' in env, false);
+  } finally {
+    if (saved.CLAUDE_AGY_HOME === undefined) delete process.env.CLAUDE_AGY_HOME;
+    else process.env.CLAUDE_AGY_HOME = saved.CLAUDE_AGY_HOME;
+    if (saved.GOOGLE_GENERATIVE_AI_API_KEY === undefined) delete process.env.GOOGLE_GENERATIVE_AI_API_KEY;
+    else process.env.GOOGLE_GENERATIVE_AI_API_KEY = saved.GOOGLE_GENERATIVE_AI_API_KEY;
+  }
+});
+
+test('runTurnCheck refuses to read skill or hook paths from an unverified manifest', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    const args = ['--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir, '--json'];
+    const dry = runMigrateCli(args);
+    assert.equal(dry.code, 0, dry.stdout);
+    const applied = runMigrateCli([...args, '--apply', '--plan-id', dry.json.plan_id]);
+    assert.equal(applied.code, 0, applied.stdout);
+    const manifestPath = path.join(fx.geminiRoot, '.claude-agy-migrate', 'manifest.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    manifest.created_files.push({ path: path.join(fx.geminiConfigDir, 'plugins', 'claude-user', 'skills', 'injected', 'SKILL.md'), sha256: '0'.repeat(64) });
+    writeJson(manifestPath, manifest);
+    let called = false;
+    const turn = runTurnCheck(
+      { home: fx.homeDir, geminiConfig: fx.geminiConfigDir, agyBin: 'fake-agy' },
+      () => { called = true; throw new Error('runner must not be called for an unverified manifest'); }
+    );
+    assert.equal(called, false);
+    assert.deepEqual(turn.map((item) => [item.name, item.ok]), [['skill-turn', false], ['hook-contract', false]]);
+    assert.match(turn[0].error, /manifest integrity is unverified/);
+    assert.match(turn[1].failures[0], /manifest integrity is unverified/);
   });
 });
