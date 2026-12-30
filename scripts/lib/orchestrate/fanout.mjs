@@ -90,7 +90,7 @@ export function loadFanoutTasks(file) {
   let raw;
   try {
     if (fs.statSync(abs).size > FANOUT_LIMITS.maxTasksFileBytes) fail(`--tasks file is larger than ${FANOUT_LIMITS.maxTasksFileBytes} bytes`);
-    raw = fs.readFileSync(abs, 'utf8').replace(/^﻿/, '');
+    raw = fs.readFileSync(abs, 'utf8').replace(/^\uFEFF/, '');
   } catch (err) {
     if (err?.status) throw err;
     fail(`Cannot read --tasks: ${err.message}`);

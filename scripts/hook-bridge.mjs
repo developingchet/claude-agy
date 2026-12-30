@@ -213,7 +213,7 @@ function translateClaudeResultDetailed(claudeEvent, result) {
   }
   if (result.status === 2) {
     const reason = String(result.stderr || result.stdout || 'Claude hook blocked the action').trim().slice(0, 2000);
-    if (claudeEvent === 'PreToolUse') return { output: bridgeDeny(reason), error: null };
+    if (claudeEvent === 'PreToolUse') return { output: { decision: 'deny', reason }, error: null };
     if (claudeEvent === 'UserPromptSubmit') return { output: blockPreInvocation(reason), error: null };
     if (claudeEvent === 'Stop') return { output: { decision: 'continue', reason }, error: null };
     return { output: {}, error: null };

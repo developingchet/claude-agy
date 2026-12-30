@@ -3,9 +3,9 @@
   "clis": {
     "agy": {
       "display_name": "Antigravity",
-      "recorded_at": "2026-12-16",
+      "recorded_at": "2026-12-30",
       "platform": "win32",
-      "version": "1.5.31",
+      "version": "1.6.6",
       "help_ok": true,
       "help_args": [
         "--help"
@@ -18,12 +18,15 @@
         "--dangerously-skip-permissions",
         "--disable-slash-commands",
         "--effort",
+        "--hub",
+        "--hub-port",
         "--input-format",
         "--json-schema",
         "--log-file",
         "--mode",
         "--model",
         "--new-project",
+        "--no-server",
         "--output-format",
         "--print",
         "--print-timeout",
@@ -34,6 +37,7 @@
         "--remote-control",
         "--resume",
         "--sandbox",
+        "--server",
         "--settings"
       ],
       "required_flags": [

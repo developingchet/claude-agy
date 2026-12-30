@@ -1,3 +1,12 @@
+## Unreleased
+
+### Fixed
+
+- A legitimate Claude `PreToolUse` exit-2 block no longer carries the `hook-bridge: ` prefix, so `--assist --run-fixtures` accepts it and user hook denials are not reported as bridge errors.
+- Nested `CLAUDE.md` discovery uses batched `git ls-files` calls instead of spawning `git check-ignore` for every directory, and `doctor` checks repository-scoped `claude-*` hook bridge maps too.
+- The optional session-start migration hint has a 4-second timeout and forwards `CLAUDE_AGY_HOME` as `--home`.
+- Capability baseline and compatibility page refreshed to AGY 1.6.6, and the literal BOM characters in the task and fanout prompt regexes are now `\uFEFF` escapes.
+
 ## 0.3.0
 
 ### Added

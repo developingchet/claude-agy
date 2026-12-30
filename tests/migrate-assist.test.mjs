@@ -214,3 +214,26 @@ test('--run-fixtures rejects UserPromptSubmit and PostToolUse bridge failures', 
     assert.ok(fixtureResult.errors.some((error) => /bad-post.*returned a bridge error: bridge exited 1/.test(error)), JSON.stringify(fixtureResult.errors));
   });
 });
+
+test('--run-fixtures accepts a legitimate PreToolUse exit-2 block without a bridge error', async () => {
+  await withTempDir(async (dir) => {
+    const proposalsDir = path.join(dir, 'proposals', 'plan-3');
+    const proposedDir = path.join(proposalsDir, 'proposed');
+    fs.mkdirSync(proposedDir, { recursive: true });
+    const blockingHook = path.join(dir, 'blocking-hook.mjs');
+    writeText(blockingHook, "process.stderr.write('blocked by policy'); process.exit(2);\n");
+    writeJson(path.join(proposedDir, 'hook-bridge.json'), {
+      version: 1,
+      hooks: { 'block-pre': { event: 'PreToolUse', command: `"${process.execPath}" "${blockingHook}"`, timeout: 10 } },
+    });
+    writeJson(path.join(proposedDir, 'hooks.proposed.json'), {
+      draft: {
+        enabled: false,
+        PreToolUse: [{ matcher: 'read_file', hooks: [{ type: 'command', command: 'node ./hook-bridge.mjs --config ./hook-bridge.json --id block-pre' }] }],
+      },
+    });
+    const result = validateAssistProposals(proposalsDir, { runFixtures: true });
+    assert.equal(result.ok, true, JSON.stringify(result.errors));
+    assert.equal(result.fixtures_run, 1);
+  });
+});

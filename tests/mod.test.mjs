@@ -221,6 +221,7 @@ function createModHarness({
     env: {
       async get(name) {
         if (name === 'TEMP' || name === 'TMPDIR' || name === 'TMP') return tempDir;
+        if (Object.prototype.hasOwnProperty.call(extraEnv, name)) return extraEnv[name];
         return undefined;
       },
     },
@@ -647,7 +648,20 @@ test('Mod 2b. optional session-start migration sync hint runs the read-only chec
     const migrateCalls = enabled.processRuns.filter((r) => r.argv.some((a) => String(a).endsWith('migrate.mjs')));
     assert.equal(migrateCalls.length, 1);
     assert.deepEqual(migrateCalls[0].argv.slice(-3), ['--sync', '--check', '--json']);
+    assert.equal(migrateCalls[0].init.timeoutMs, 4000);
     assert.equal(enabled.toasts.length, 0, 'no manifest means no drift toast');
+
+    const withHome = createModHarness({
+      cwd: dir,
+      tempDir: dir,
+      options: { migration_sync_hint: true },
+      extraEnv: { ...env, CLAUDE_AGY_HOME: homeDir },
+    });
+    await withHome.dispatch('session.start', { cwd: dir, surface: 'terminal', isInteractive: true }, async (e) => ({ cwd: e.cwd }));
+    const homeCalls = withHome.processRuns.filter((r) => r.argv.some((a) => String(a).endsWith('migrate.mjs')));
+    assert.equal(homeCalls.length, 1);
+    assert.ok(homeCalls[0].argv.includes('--home'));
+    assert.equal(homeCalls[0].argv[homeCalls[0].argv.indexOf('--home') + 1], homeDir);
 
     const disabled = createModHarness({ cwd: dir, tempDir: dir, options: {}, extraEnv: env });
     await disabled.dispatch('session.start', { cwd: dir, surface: 'terminal', isInteractive: true }, async (e) => ({ cwd: e.cwd }));

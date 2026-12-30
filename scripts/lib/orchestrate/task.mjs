@@ -89,7 +89,7 @@ function readTaskText(opts) {
     const abs = assertNotPrivateFile(validateFilePath(opts.promptFile, '--prompt-file'), '--prompt-file');
     try { text = fs.readFileSync(abs, 'utf8'); } catch (err) { fail(`Cannot read --prompt-file: ${err.message}`); }
   }
-  text = String(text).replace(/^﻿/, '');
+  text = String(text).replace(/^\uFEFF/, '');
   if (!text.trim()) fail('Task prompt is empty');
   if (text.includes('\0')) fail('Task prompt contains a NUL byte');
   return text;
