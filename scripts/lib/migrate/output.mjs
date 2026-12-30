@@ -87,6 +87,23 @@ export function buildPromoteCommand(options, planId) {
   return parts.join(' ');
 }
 
+export function buildEnableHooksCommand(options, planId) {
+  const parts = ['node', shellQuote(MIGRATE_SCRIPT_PATH), '--enable-hooks', shellQuote(options.enableHooks)];
+  if (options.plugin) parts.push('--plugin', shellQuote(options.plugin));
+  if (options.smokeTest) parts.push('--smoke-test');
+  parts.push(...locationArgs(options));
+  if (planId) parts.push('--apply', '--plan-id', planId);
+  return parts.join(' ');
+}
+
+export function buildRepairCommand(options, planId) {
+  const parts = ['node', shellQuote(MIGRATE_SCRIPT_PATH), '--repair-manifest'];
+  if (options.pruneStale) parts.push('--prune-stale');
+  parts.push(...locationArgs(options));
+  if (planId) parts.push('--apply', '--plan-id', planId);
+  return parts.join(' ');
+}
+
 function shouldUseHumanOutput(options) {
   return !options.json && (options.human || Boolean(process.stdout.isTTY));
 }

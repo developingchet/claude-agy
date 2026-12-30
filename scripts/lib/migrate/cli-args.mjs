@@ -221,6 +221,15 @@ Options:
   --promote-proposal <plan-id>     Plan (or with --apply --plan-id, execute) promotion of a validated
                                    hook proposal from proposals/<plan-id>/proposed/ into its claude-*
                                    plugin directory, keeping hooks disabled (never writes hooks.json)
+  --enable-hooks <id,...|all>      Preview (or with --apply --plan-id, enable) reviewed hook
+                                   definitions from hooks.proposed.json into hooks.json
+  --plugin <claude-slug>           Target plugin directory for --enable-hooks (default: claude-user)
+  --smoke-test                     With --enable-hooks: run isolated mock-stdin bridge fixtures before
+                                   allowing activation
+  --repair-manifest                Preview (or with --apply --plan-id, apply) re-verification of
+                                   legacy unverified manifest records against current sources
+  --prune-stale                    With --repair-manifest: back up and remove unmodified stale
+                                   unverified files no longer produced by the plan
   --take-source <path>             With --sync, replace one edited destination with the conversion of its
                                    changed source (repeatable; the edited file is backed up first)
   --original-flags                 With --sync, for a manifest that does not record its flags: the scope
@@ -269,6 +278,11 @@ Options:
  * @property {boolean} assist
  * @property {boolean} runFixtures
  * @property {string | null} promoteProposal
+ * @property {string | null} enableHooks
+ * @property {string | null} plugin
+ * @property {boolean} smokeTest
+ * @property {boolean} repairManifest
+ * @property {boolean} pruneStale
  * @property {boolean} json
  * @property {boolean} help
  */
@@ -312,6 +326,11 @@ export function parseCliArgs(argv) {
     assist: false,
     runFixtures: false,
     promoteProposal: null,
+    enableHooks: null,
+    plugin: null,
+    smokeTest: false,
+    repairManifest: false,
+    pruneStale: false,
     human: false,
     json: false,
     help: false,
@@ -321,6 +340,8 @@ export function parseCliArgs(argv) {
     '--plan-id',
     '--restore',
     '--promote-proposal',
+    '--enable-hooks',
+    '--plugin',
     '--only',
     '--agents-mode',
     '--apply-permissions',
@@ -491,6 +512,27 @@ export function parseCliArgs(argv) {
         opts.promoteProposal = val;
         break;
       }
+      case '--enable-hooks': {
+        const val = takeValue().trim();
+        if (!val) throw new Error('--enable-hooks requires a hook ID, comma-separated list, or "all"');
+        opts.enableHooks = val;
+        break;
+      }
+      case '--plugin': {
+        const val = takeValue().trim();
+        if (!val) throw new Error('--plugin requires a claude-* plugin slug');
+        opts.plugin = val;
+        break;
+      }
+      case '--smoke-test':
+        opts.smokeTest = true;
+        break;
+      case '--repair-manifest':
+        opts.repairManifest = true;
+        break;
+      case '--prune-stale':
+        opts.pruneStale = true;
+        break;
       case '--human':
         opts.human = true;
         break;
@@ -523,11 +565,23 @@ export function parseCliArgs(argv) {
   if (opts.check && opts.apply) {
     throw new Error('--check is read-only and cannot be combined with --apply');
   }
-  if (opts.assist && (opts.apply || opts.sync || opts.status || opts.uninstall || opts.restore || opts.promoteProposal)) {
-    throw new Error('--assist is dry-run only and cannot be combined with --apply, --sync, --status, --uninstall, --restore, or --promote-proposal');
+  if (opts.assist && (opts.apply || opts.sync || opts.status || opts.uninstall || opts.restore || opts.promoteProposal || opts.enableHooks || opts.repairManifest)) {
+    throw new Error('--assist is dry-run only and cannot be combined with --apply, --sync, --status, --uninstall, --restore, --promote-proposal, --enable-hooks, or --repair-manifest');
   }
-  if (opts.promoteProposal && (opts.sync || opts.status || opts.uninstall || opts.restore)) {
-    throw new Error('--promote-proposal cannot be combined with --sync, --status, --uninstall, or --restore');
+  if (opts.promoteProposal && (opts.sync || opts.status || opts.uninstall || opts.restore || opts.enableHooks || opts.repairManifest)) {
+    throw new Error('--promote-proposal cannot be combined with --sync, --status, --uninstall, --restore, --enable-hooks, or --repair-manifest');
+  }
+  if (opts.enableHooks && (opts.sync || opts.status || opts.uninstall || opts.restore || opts.repairManifest)) {
+    throw new Error('--enable-hooks cannot be combined with --sync, --status, --uninstall, --restore, or --repair-manifest');
+  }
+  if (opts.repairManifest && (opts.sync || opts.status || opts.uninstall || opts.restore)) {
+    throw new Error('--repair-manifest cannot be combined with --sync, --status, --uninstall, or --restore');
+  }
+  if ((opts.plugin || opts.smokeTest) && !opts.enableHooks) {
+    throw new Error('--plugin and --smoke-test apply only to --enable-hooks');
+  }
+  if (opts.pruneStale && !opts.repairManifest) {
+    throw new Error('--prune-stale applies only to --repair-manifest');
   }
   if (opts.runFixtures && !opts.assist) {
     throw new Error('--run-fixtures applies only to --assist');

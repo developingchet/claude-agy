@@ -24,7 +24,7 @@ const AGY_EVENT_FOR_CLAUDE = Object.freeze({
   UserPromptSubmit: 'PreInvocation',
   Stop: 'Stop',
 });
-const BRIDGE_INVOCATION_RE = /^node\s+(?:\.\/|\.\.\/claude-user\/|\.\.\/claude-project\/)hook-bridge\.mjs\s+--config\s+\.\/hook-bridge\.json\s+--id\s+([A-Za-z0-9._-]+)$/;
+export const BRIDGE_INVOCATION_RE = /^node\s+(?:\.\/|\.\.\/claude-user\/|\.\.\/claude-project\/)hook-bridge\.mjs\s+--config\s+\.\/hook-bridge\.json\s+--id\s+([A-Za-z0-9._-]+)$/;
 
 /**
  * @param {Record<string, any>} paths
@@ -266,7 +266,7 @@ function mockAgyPayloadFor(entry, fixtureDir) {
  * @param {boolean} runFixtures
  * @param {AnyRecord | null} [gapsDoc]
  */
-function validateHookDraft(dir, hooksPath, errors, runFixtures, gapsDoc = null) {
+export function validateHookDraft(dir, hooksPath, errors, runFixtures, gapsDoc = null) {
   const bridgeConfigPath = path.join(dir, 'hook-bridge.json');
   let hooksDoc;
   try {
