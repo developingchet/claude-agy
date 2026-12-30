@@ -5,7 +5,7 @@
 export const SANDBOX_NOTE = 'Auto mode\'s terminal sandbox on write runs; `agy acp --sandbox` under client enforcement';
 
 // `run --contain` wraps the whole CLI process.
-export const CONTAINMENT_NOTE = 'bwrap (Linux/WSL2); docker refused';
+export const CONTAINMENT_NOTE = 'bwrap (Linux/WSL2), seatbelt (macOS), auto; docker refused';
 
 /**
  * @typedef {object} KnownIssue

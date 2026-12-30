@@ -23,6 +23,7 @@ import { DOCKER_CONTAINMENT_REFUSAL } from '../plugin-config.mjs';
 import { isTestIsolation } from '../util.mjs';
 import { buildBwrapArgs, layoutParentMounts, normalizeMountPath } from './bwrap-args.mjs';
 import { probeBwrap, refuseContainment, resolveBwrapBinary } from './resolve.mjs';
+import { buildSeatbeltProfile, probeSeatbelt, resolveSeatbeltBinary } from './seatbelt.mjs';
 import { CREDENTIAL_PATHS, cliStateLayout, otherCliStatePaths } from './state-dirs.mjs';
 
 // Replaced by an empty tmpfs when they exist; the home directory is added
@@ -52,7 +53,7 @@ const ENV_ALLOWLIST = new Set([
 
 /**
  * @typedef {object} ContainmentPlan
- * @property {'bwrap'} mode
+ * @property {'bwrap' | 'seatbelt'} mode
  * @property {string} binary              Real path of bubblewrap.
  * @property {string | null} version
  * @property {string} homeDir             HOME as the CLI sees it.
@@ -237,12 +238,28 @@ export function prepareContainment(ctx) {
   const { mode, profile, env, homeDir, platform } = ctx;
   if (mode === 'off') return null;
   if (mode === 'docker') fail(DOCKER_CONTAINMENT_REFUSAL, EXIT.USAGE_ERROR, 'USAGE_ERROR');
-  if (mode !== 'bwrap') fail(`Invalid containment "${mode}". Hint: Expected "off" or "bwrap".`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
-  if (platform !== 'linux') {
+  let resolvedMode = mode;
+  if (mode === 'auto') {
+    const wslAuto = ctx.wsl ?? getWslInfo({ env, platform });
+    if (platform === 'linux' && !(wslAuto.isWsl && wslAuto.wslVersion === 1)) {
+      resolvedMode = 'bwrap';
+    } else if (platform === 'darwin') {
+      resolvedMode = 'seatbelt';
+    } else {
+      refuseContainment(`--contain auto found no OS containment backend for ${platform}; use AGY's terminal sandbox, --enforce client, or WSL2 with bubblewrap.`);
+    }
+  }
+  if (resolvedMode !== 'bwrap' && resolvedMode !== 'seatbelt') {
+    fail(`Invalid containment "${mode}". Hint: Expected "off", "bwrap", "seatbelt", or "auto".`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
+  }
+  if (resolvedMode === 'bwrap' && platform !== 'linux') {
     refuseContainment(`--contain bwrap needs a Linux or WSL2 host with bubblewrap; this host is ${platform}.`);
   }
+  if (resolvedMode === 'seatbelt' && platform !== 'darwin') {
+    refuseContainment(`--contain seatbelt needs macOS (darwin); this host is ${platform}.`);
+  }
   const wsl = ctx.wsl ?? getWslInfo({ env, platform });
-  if (wsl.isWsl && wsl.wslVersion === 1) {
+  if (resolvedMode === 'bwrap' && wsl.isWsl && wsl.wslVersion === 1) {
     refuseContainment('--contain bwrap needs WSL2; WSL1 has no Linux namespaces.');
   }
   const fsProbe = ctx.fsProbe ?? HOST_FS;
@@ -289,8 +306,12 @@ export function prepareContainment(ctx) {
     }
   }
 
-  const binary = (ctx.resolveBinary ?? resolveBwrapBinary)({ env });
-  const probe = (ctx.probe ?? probeBwrap)(binary, { env });
+  const binary = resolvedMode === 'seatbelt'
+    ? (ctx.resolveBinary ?? resolveSeatbeltBinary)({ platform, env })
+    : (ctx.resolveBinary ?? resolveBwrapBinary)({ env });
+  const probe = resolvedMode === 'seatbelt'
+    ? (ctx.probe ?? probeSeatbelt)(binary, { env })
+    : (ctx.probe ?? probeBwrap)(binary, { env });
   if (!probe.ok) refuseContainment(`${probe.reason}.`);
 
   const hiddenRoots = [...HIDDEN_ROOTS.filter((dir) => fsProbe.isDirectory(dir)), ...homeNames];
@@ -298,7 +319,7 @@ export function prepareContainment(ctx) {
     .map((file) => fsProbe.realpath(file))
     .filter((real) => path.posix.isAbsolute(real) && hiddenRoots.some((root) => isWithin(real, root)) && fsProbe.isFile(real));
   return Object.freeze({
-    mode: /** @type {const} */ ('bwrap'),
+    mode: /** @type {'bwrap' | 'seatbelt'} */ (resolvedMode),
     binary,
     version: probe.version,
     homeDir: home,
@@ -579,6 +600,25 @@ export function containInvocation(plan, inv, fsProbe = HOST_FS) {
     cwd,
   };
   const env = inv.env ? containedEnv(inv.env, [...plan.envKeys, ...(inv.keepEnv ?? [])]) : undefined;
+  if (plan.mode === 'seatbelt') {
+    const profile = buildSeatbeltProfile({
+      writableDirs,
+      stateDirs: plan.stateMounts.map((m) => m.dest),
+      credentialPaths: plan.credentialPaths,
+      protectedReadOnlyPaths: [
+        ...plan.protectedMounts.map((m) => m.dest),
+        ...plan.protectedEmptyDirs,
+        ...plan.watchedFiles,
+        ...gitProtectPaths,
+        ...gitProtectEmptyDirs,
+      ],
+    });
+    return {
+      command: plan.binary,
+      args: ['-p', profile, '--', command, ...prefixArgs, ...inv.args],
+      env,
+    };
+  }
   const args = buildBwrapArgs(layout, [command, ...prefixArgs, ...inv.args]);
   assertNoLinkedParents(layout, fsProbe);
   return { command: plan.binary, args, env };

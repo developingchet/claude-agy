@@ -25,6 +25,17 @@
     "wsl"
   ],
   "userConfig": {
+    "preset": {
+      "type": "string",
+      "title": "Configuration preset",
+      "description": "Named starting profile: standard (default), client-enforced (ACP in AGY default mode decided by Claude Code rules), or contained (auto OS containment with secret redaction). Explicit options override preset defaults without loosening floors. Project settings cannot set it.",
+      "options": [
+        "standard",
+        "client-enforced",
+        "contained"
+      ],
+      "default": "standard"
+    },
     "default_model": {
       "type": "string",
       "title": "Default AGY model",
@@ -123,10 +134,12 @@
     "containment": {
       "type": "string",
       "title": "OS containment for delegated runs",
-      "description": "off (default): the CLI runs with its own modes and sandbox only. bwrap: run the whole CLI under bubblewrap on a Linux or WSL2 host, with the workspace writable, the rest of the filesystem read-only and the home directory hidden except the CLI's own state; the network stays available. A host without bubblewrap refuses the run (exit 17). The CLI's own sign-in and history stay readable inside. Project settings cannot set this; --contain off and CLAUDE_PLUGIN_OPTION_CONTAINMENT=off do not lower it, but whoever controls the environment can select other settings.",
+      "description": "off (default): the CLI runs with its own modes and sandbox only. bwrap: run under bubblewrap (Linux/WSL2). seatbelt: run under macOS sandbox-exec (darwin). auto: select bwrap on Linux/WSL2, seatbelt on macOS, or refuse on Windows. The network stays shared and the CLI's own sign-in and history stay readable inside. A host without the selected backend refuses the run (exit 17). Project settings cannot set this; --contain off and CLAUDE_PLUGIN_OPTION_CONTAINMENT=off do not lower it, but whoever controls the environment can select other settings.",
       "options": [
         "off",
-        "bwrap"
+        "bwrap",
+        "seatbelt",
+        "auto"
       ],
       "default": "off"
     },
