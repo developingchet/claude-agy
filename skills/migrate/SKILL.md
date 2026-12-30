@@ -33,11 +33,9 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/migrate.mjs" --status [--json | --human]
 ### Turn 1 — Dry-Run Plan (Read-Only)
 
 1. Parse flags (default copies skills/agents to `~/.gemini/config/plugins/` (`claude-user/skills/`, `plugins/claude-<slug>/skills/`, `claude-user/agents/`), while rules/`CLAUDE.md`/`AGENTS.md` use `@[...]` pointers; `--use-native-import` opts into the official `agy plugin import claude` flow):
-   - `--experimental-json-registry` — Opt into live `skills.json` / `agents.json` pointers.
-   - `--link-mode <copy|auto>` — `copy` (default) copies assets; `auto` uses the documented JSON registry pointers where available and copies the rest. Filesystem `junction`/`symlink` link modes are refused: on AGY 1.6.5 a junctioned plugin skill folder was counted by `plugin validate` but skipped by `plugin list` and not loaded (see `docs/compatibility.md`).
    - `--only <list>` — Filter: `skills,commands,rules,instructions,mcp,plugins,agents,hooks,memory,permissions,settings` (`instructions` aliases `claude_md`).
    - `--include-repos` / `--project <dir>` — Include repo `CLAUDE.md` (root, nested as glob-scoped rules, and gitignored-target `CLAUDE.local.md`), `.claude/rules`, `.claude/commands`, `.claude/skills`, `.mcp.json`, repo permissions and hooks, and `.claude/agents` (if enabled). A project- or local-scoped plugin maps into its repository's `.agents/plugins/claude-<slug>/` only when that repository is selected. `--project <dir>` **implies `--include-repos`**.
-   - `--include-agents` / `--agents-mode <convert|link>` — Opt into user and repository agents; plugin agents convert with their plugin. Agent `skills:` map to AGY `skills:` with unresolved names warned. `--agents-mode` **implies `--include-agents`** (`link` needs `--experimental-json-registry` or downgrades to `convert`).
+   - `--include-agents` / `--agents-mode convert` — Opt into user and repository agents; plugin agents convert with their plugin. Agent `skills:` map to AGY `skills:` with unresolved names warned. `--agents-mode` **implies `--include-agents`** (`link` was removed).
    - `--include-user-memory` — Home auto-memory only (24 KB chunks; repo memory never copied to git repos).
    - `--apply-permissions <off|deny-ask|all>` — `off` (default, review-only), `deny-ask` (tightening-only), `all` (user-scoped allow plus ask/deny; refuses broad wildcards). Repository-only allow rules stay in `project_allow_review_only` and are never merged user-wide.
    - `--uninstall` / `--restore <backup-id>` — Preview rollback or backup restore.

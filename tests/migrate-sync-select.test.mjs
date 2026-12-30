@@ -5,6 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
+import { loadManifest, saveManifest } from '../scripts/lib/migrate/manifest.mjs';
+import { resolveRuntimePaths } from '../scripts/lib/migrate/path-guard.mjs';
 import {
   buildSyntheticFixture,
   runMigrateCli,
@@ -210,14 +212,25 @@ test('sync prunes workspace MCP servers whose source is gone and keeps an edited
   });
 });
 
-test('sync prunes stale registry entries and keeps an edited one', async () => {
+test('sync prunes stale legacy registry entries and keeps an edited one', async () => {
+  const seedLegacyEntry = (fx, applied, skillsJsonPath, entryPath) => {
+    const doc = readJson(skillsJsonPath);
+    const entry = { path: entryPath, exclude: [] };
+    doc.entries.push(entry);
+    writeJson(skillsJsonPath, doc);
+    const paths = resolveRuntimePaths({ home: fx.homeDir, geminiConfig: fx.geminiConfigDir });
+    const manifest = loadManifest(paths);
+    manifest.modified_json_entries.push({ file: skillsJsonPath, path_key: 'entries', entry, created_file: false });
+    saveManifest(paths.manifestPath, manifest);
+  };
+
   await withTempDir(async (root) => {
     const fx = buildSyntheticFixture(root);
-    migrate(fx, ['--experimental-json-registry']);
+    const appliedMig = migrate(fx);
     const skillsJson = path.join(fx.geminiConfigDir, 'skills.json');
-    assert.ok(readJson(skillsJson).entries.some((e) => e.path.endsWith('/mkt-b/helper/2.0.0/skills')));
+    const legacyPath = path.join(plugMktB(fx), 'skills').replace(/\\/g, '/');
+    seedLegacyEntry(fx, appliedMig, skillsJson, legacyPath);
 
-    fs.rmSync(path.join(plugMktB(fx), 'skills'), { recursive: true, force: true });
     const dry = sync(fx);
     assert.equal(dry.code, 0, dry.stdout);
     const removal = dry.json.planned_changes.find((c) => c.type === 'remove_json_entry');
@@ -228,19 +241,19 @@ test('sync prunes stale registry entries and keeps an edited one', async () => {
     const entries = readJson(skillsJson).entries;
     assert.equal(entries.some((e) => e.path.endsWith('/mkt-b/helper/2.0.0/skills')), false);
     assert.ok(entries.some((e) => e.path === '/foreign/custom/skills'));
-    assert.ok(entries.some((e) => e.path.endsWith('/.claude/skills')));
     assert.equal(
       readManifest(fx).modified_json_entries.some((e) => e.entry?.path?.includes('mkt-b')),
       false
     );
 
     const fx2 = buildSyntheticFixture(path.join(root, 'edited'));
-    migrate(fx2, ['--experimental-json-registry']);
+    const appliedMig2 = migrate(fx2);
     const skillsJson2 = path.join(fx2.geminiConfigDir, 'skills.json');
+    const legacyPath2 = path.join(plugMktB(fx2), 'skills').replace(/\\/g, '/');
+    seedLegacyEntry(fx2, appliedMig2, skillsJson2, legacyPath2);
     const doc = readJson(skillsJson2);
     doc.entries.find((e) => e.path.endsWith('/mkt-b/helper/2.0.0/skills')).exclude.push('by-hand');
     writeJson(skillsJson2, doc);
-    fs.rmSync(path.join(plugMktB(fx2), 'skills'), { recursive: true, force: true });
     const kept = sync(fx2);
     assert.equal(kept.code, 0, kept.stdout);
     assert.ok((kept.json.you_check || []).some((item) => item.category === 'sync_prune_kept' && /mkt-b/.test(item.message)));

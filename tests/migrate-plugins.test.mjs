@@ -142,11 +142,10 @@ test('migrate 5: top-level <plugin>/skills symlink pointing outside plugin.insta
 });
 
 // ---------------------------------------------------------------------------
-// 7. Default copies skills; --experimental-json-registry emits live pointers
+// 7. Skills copy into AGY plugin directories (skills.json untouched)
 // ---------------------------------------------------------------------------
-test('migrate 7: default copies skills into AGY directories while --experimental-json-registry registers live pointers', async () => {
+test('migrate 7: default copies skills into AGY plugin directories without modifying skills.json', async () => {
   await withTempDir(async (root) => {
-    // Default: no skills.json entries, skills materialized under plugins/
     const fxDefault = buildSyntheticFixture(path.join(root, 'default'));
     const defaultArgs = ['--home', fxDefault.homeDir, '--gemini-config', fxDefault.geminiConfigDir];
     const dryDefault = runMigrateCli(defaultArgs);
@@ -165,47 +164,6 @@ test('migrate 7: default copies skills into AGY directories while --experimental
     );
     const defaultSkillsJson = JSON.parse(fs.readFileSync(path.join(fxDefault.geminiConfigDir, 'skills.json'), 'utf8'));
     assert.deepEqual(defaultSkillsJson.entries, [{ path: '/foreign/custom/skills', exclude: [] }]);
-
-    // Opt-in registry: POSIX-slash live pointers, zero skill copies
-    const fxRegistry = buildSyntheticFixture(path.join(root, 'registry'));
-    const registryArgs = [
-      '--home', fxRegistry.homeDir,
-      '--gemini-config', fxRegistry.geminiConfigDir,
-      '--experimental-json-registry',
-    ];
-    const dryRegistry = runMigrateCli(registryArgs);
-    assert.equal(dryRegistry.code, 0, `Dry-run registry failed: ${dryRegistry.stdout}`);
-    const applyRegistry = runMigrateCli([...registryArgs, '--apply', '--plan-id', dryRegistry.json.plan_id]);
-    assert.equal(applyRegistry.code, 0, `Apply registry failed: ${applyRegistry.stdout}`);
-
-    const registrySkillsJson = JSON.parse(
-      fs.readFileSync(path.join(fxRegistry.geminiConfigDir, 'skills.json'), 'utf8'),
-    );
-    assert.equal(registrySkillsJson.entries.length, 4);
-    assert.equal(registrySkillsJson.entries[0].path, '/foreign/custom/skills');
-    const claudeEntry = registrySkillsJson.entries.find((e) => e.path.endsWith('/.claude/skills'));
-    assert.ok(claudeEntry, 'Expected standalone ~/.claude/skills live pointer in skills.json');
-    assert.equal(claudeEntry.path.includes('\\'), false, 'skills.json path must use POSIX forward slashes');
-    for (const denied of SELF_DELEGATION_DENYLIST) {
-      assert.ok(claudeEntry.exclude.includes(denied), `skills.json exclude must contain "${denied}"`);
-    }
-    assert.ok(
-      registrySkillsJson.entries.some((e) => !e.path.includes('\\') && e.path.endsWith('/mkt-a/helper/1.0.0/skills')),
-    );
-    assert.ok(
-      registrySkillsJson.entries.some((e) => !e.path.includes('\\') && e.path.endsWith('/mkt-b/helper/2.0.0/skills')),
-    );
-    const registryPlugins = path.join(fxRegistry.geminiConfigDir, 'plugins');
-    assert.equal(
-      fs.existsSync(path.join(registryPlugins, 'claude-helper-mkt-a', 'skills', 'lint', 'SKILL.md')),
-      false,
-      'Registry mode must not copy plugin skills',
-    );
-    assert.equal(
-      fs.existsSync(path.join(registryPlugins, 'claude-helper-mkt-b')),
-      false,
-      'Skills-only plugin must not create a plugin directory in registry mode',
-    );
   });
 });
 
@@ -260,9 +218,6 @@ test('migrate 17: 0-byte AGY mcp_config/skills/agents/settings parse cleanly wit
       '--gemini-settings',
       geminiSettingsPath,
       '--include-agents',
-      '--agents-mode',
-      'link',
-      '--experimental-json-registry',
       '--apply-permissions',
       'deny-ask',
     ];

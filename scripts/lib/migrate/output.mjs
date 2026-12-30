@@ -39,7 +39,6 @@ export function scopeFlagArgs(options) {
   if (options.agentsMode && options.agentsMode !== 'convert') {
     parts.push('--agents-mode', options.agentsMode);
   }
-  if (options.experimentalJsonRegistry) parts.push('--experimental-json-registry');
   if (options.includeUserMemory) parts.push('--include-user-memory');
   if (options.applyPermissions && options.applyPermissions !== 'off') {
     parts.push('--apply-permissions', options.applyPermissions);

@@ -1,69 +1,68 @@
-// Link modes: copy stays default, auto uses the documented JSON registry
-// pointers, and filesystem junction/symlink links are refused.
+// Removed link-mode and JSON registry flags fail closed, while legacy
+// manifests recording them remain readable for status and sync.
 
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
 import {
+  loadManifest,
+  saveManifest,
+} from '../scripts/lib/migrate/manifest.mjs';
+import {
   buildSyntheticFixture,
   runMigrateCli,
   withTempDir,
-  writeText,
 } from './helpers/migrate-fixtures.mjs';
 
-const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
-
-test('--link-mode refuses junction and symlink and reports why', async () => {
+test('removed --link-mode, --experimental-json-registry, and --agents-mode link are rejected', async () => {
   await withTempDir(async (root) => {
     const fx = buildSyntheticFixture(root);
-    for (const mode of ['junction', 'symlink']) {
-      const res = runMigrateCli(['--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir, '--link-mode', mode]);
+    const base = ['--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir];
+
+    for (const mode of ['junction', 'symlink', 'copy', 'auto']) {
+      const res = runMigrateCli([...base, '--link-mode', mode]);
       assert.equal(res.code, 1);
-      assert.match(res.json.error, /not offered/);
-      assert.match(res.json.error, /1\.6\.5/);
+      assert.match(res.json.error, /--link-mode .* was removed/);
     }
+
+    const reg = runMigrateCli([...base, '--experimental-json-registry']);
+    assert.equal(reg.code, 1);
+    assert.match(reg.json.error, /--experimental-json-registry was removed/);
+
+    const linkAgent = runMigrateCli([...base, '--agents-mode', 'link']);
+    assert.equal(linkAgent.code, 1);
+    assert.match(linkAgent.json.error, /--agents-mode link was removed/);
   });
 });
 
-test('--link-mode auto enables registry pointers while the default copies', async () => {
+test('legacy manifests with experimental_json_registry or agents_mode link still load for --status and --sync', async () => {
   await withTempDir(async (root) => {
-    const copyFx = buildSyntheticFixture(path.join(root, 'copy'));
-    const copyArgs = ['--home', copyFx.homeDir, '--gemini-config', copyFx.geminiConfigDir];
-    const copyDry = runMigrateCli(copyArgs);
-    assert.equal(copyDry.code, 0, copyDry.stdout);
-    const copyApply = runMigrateCli([...copyArgs, '--apply', '--plan-id', copyDry.json.plan_id]);
-    assert.equal(copyApply.code, 0, copyApply.stdout);
-    assert.deepEqual(readJson(path.join(copyFx.geminiConfigDir, 'skills.json')).entries, [
-      { path: '/foreign/custom/skills', exclude: [] },
-    ]);
-
-    const autoFx = buildSyntheticFixture(path.join(root, 'auto'));
-    writeText(
-      path.join(autoFx.claudeDir, 'skills', 'extra-skill', 'SKILL.md'),
-      '---\nname: extra-skill\ndescription: Extra skill.\n---\n'
-    );
-    const autoArgs = ['--home', autoFx.homeDir, '--gemini-config', autoFx.geminiConfigDir, '--link-mode', 'auto'];
-    const dry = runMigrateCli(autoArgs);
+    const fx = buildSyntheticFixture(root);
+    const base = ['--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir];
+    const dry = runMigrateCli(base);
     assert.equal(dry.code, 0, dry.stdout);
-    const applied = runMigrateCli([...autoArgs, '--apply', '--plan-id', dry.json.plan_id]);
+    const applied = runMigrateCli([...base, '--apply', '--plan-id', dry.json.plan_id]);
     assert.equal(applied.code, 0, applied.stdout);
-    const entries = readJson(path.join(autoFx.geminiConfigDir, 'skills.json')).entries;
-    assert.ok(entries.some((e) => e.path.endsWith('/.claude/skills')));
-    assert.ok(entries.some((e) => e.path.endsWith('/mkt-a/helper/1.0.0/skills')));
-    const manifest = readJson(path.join(autoFx.geminiRoot, '.claude-agy-migrate', 'manifest.json'));
-    assert.equal(manifest.migration_options.experimental_json_registry, true);
 
-    const sync = runMigrateCli(['--home', autoFx.homeDir, '--gemini-config', autoFx.geminiConfigDir, '--sync']);
+    const paths = {
+      homeDir: fx.homeDir,
+      stateDir: path.join(fx.geminiRoot, '.claude-agy-migrate'),
+      geminiConfigDir: fx.geminiConfigDir,
+      manifestKeyPath: path.join(fx.homeDir, '.local', 'state', 'claude-agy', 'migrate', 'manifest.key'),
+      manifestPath: applied.json.manifest_path,
+    };
+    const manifest = loadManifest(paths);
+    manifest.migration_options.experimental_json_registry = true;
+    manifest.migration_options.agents_mode = 'link';
+    saveManifest(paths.manifestPath, manifest);
+
+    const status = runMigrateCli([...base, '--status']);
+    assert.equal(status.code, 0, status.stdout);
+    assert.equal(status.json.ok, true);
+
+    const sync = runMigrateCli([...base, '--sync']);
     assert.equal(sync.code, 0, sync.stdout);
-    assert.deepEqual(sync.json.planned_changes, []);
-
-    // --sync keeps its recorded scope lock and refuses a new --link-mode.
-    const locked = runMigrateCli([
-      '--home', autoFx.homeDir, '--gemini-config', autoFx.geminiConfigDir, '--sync', '--link-mode', 'copy',
-    ]);
-    assert.equal(locked.code, 1);
-    assert.match(locked.json.error, /remove --link-mode/);
+    assert.equal(sync.json.ok, true);
   });
 });

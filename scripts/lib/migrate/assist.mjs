@@ -24,7 +24,7 @@ const AGY_EVENT_FOR_CLAUDE = Object.freeze({
   UserPromptSubmit: 'PreInvocation',
   Stop: 'Stop',
 });
-const BRIDGE_INVOCATION_RE = /^node\s+\.\/hook-bridge\.mjs\s+--config\s+\.\/hook-bridge\.json\s+--id\s+([A-Za-z0-9._-]+)$/;
+const BRIDGE_INVOCATION_RE = /^node\s+(?:\.\/|\.\.\/claude-user\/|\.\.\/claude-project\/)hook-bridge\.mjs\s+--config\s+\.\/hook-bridge\.json\s+--id\s+([A-Za-z0-9._-]+)$/;
 
 /**
  * @param {Record<string, any>} paths

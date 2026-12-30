@@ -619,13 +619,6 @@ test('migration skips skills already discovered natively by AGY and sync removes
     assert.equal(fs.existsSync(path.join(fx.repoNormal, '.agents', 'plugins', 'claude-project', 'skills', 'proj-dup', 'SKILL.md')), false);
     assert.ok(dry.stays_behind.some((s) => s.category === 'project_skill_already_in_agy' && s.name === 'proj-dup'));
 
-    // --experimental-json-registry excludes overlapping skills from skills.json.
-    const regDry = runMigrateCli(fixtureArgs(fx, '--experimental-json-registry'));
-    assert.equal(regDry.code, 0, regDry.stdout);
-    const skillsMerge = regDry.json.operations.json_merges.find((m) => m.category === 'standalone_skills');
-    assert.ok(skillsMerge && skillsMerge.entry.exclude.includes('good-skill'));
-    assert.equal(skillsMerge.entry.exclude.includes('unique-skill'), false);
-
     // When a previously migrated skill later appears in ~/.agents/skills/, --sync removes the duplicate copy.
     writeText(path.join(fx.homeDir, '.agents', 'skills', 'unique-skill', 'SKILL.md'), '---\nname: unique-skill\ndescription: Now native\n---\n');
     const syncRes = sync(fx);

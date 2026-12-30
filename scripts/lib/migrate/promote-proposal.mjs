@@ -109,17 +109,22 @@ export function buildPromoteProposalPlan(options = {}) {
   const hooksContent = fs.readFileSync(hooksPath, 'utf8');
   const bridgeConfigContent = fs.readFileSync(bridgeConfigPath, 'utf8');
   const bridgeScriptContent = fs.readFileSync(HOOK_BRIDGE_SCRIPT_PATH, 'utf8');
+  const usesSharedUserBridge = targetPluginName !== 'claude-user'
+    && /\bnode\s+\.\.\/claude-user\/hook-bridge\.mjs\b/.test(hooksContent);
+  const bridgeDest = usesSharedUserBridge
+    ? path.resolve(path.join(paths.pluginsDir, 'claude-user', 'hook-bridge.mjs'))
+    : path.resolve(path.join(targetPluginDir, 'hook-bridge.mjs'));
   const staged = [
-    { name: 'hooks.proposed.json', content: hooksContent, category: targetPluginName === 'claude-user' ? 'user_hooks' : 'plugin_hooks' },
-    { name: 'hook-bridge.json', content: bridgeConfigContent, category: targetPluginName === 'claude-user' ? 'hook_bridge_config' : 'plugin_hook_bridge_config' },
-    { name: 'hook-bridge.mjs', content: bridgeScriptContent, category: targetPluginName === 'claude-user' ? 'hook_bridge' : 'plugin_hook_bridge' },
+    { dest: path.resolve(path.join(targetPluginDir, 'hooks.proposed.json')), name: 'hooks.proposed.json', content: hooksContent, category: targetPluginName === 'claude-user' ? 'user_hooks' : 'plugin_hooks' },
+    { dest: path.resolve(path.join(targetPluginDir, 'hook-bridge.json')), name: 'hook-bridge.json', content: bridgeConfigContent, category: targetPluginName === 'claude-user' ? 'hook_bridge_config' : 'plugin_hook_bridge_config' },
+    { dest: bridgeDest, name: 'hook-bridge.mjs', content: bridgeScriptContent, category: (targetPluginName === 'claude-user' || usesSharedUserBridge) ? 'hook_bridge' : 'plugin_hook_bridge' },
   ];
 
   const filesToWrite = [];
   const plannedChanges = [];
   const warnings = [];
   for (const item of staged) {
-    const dest = path.resolve(path.join(targetPluginDir, item.name));
+    const dest = item.dest;
     const refusal = unsafeDestinationReason(dest, paths);
     if (refusal) {
       return { ok: /** @type {const} */ (false), exitCode: 1, error: `Refusing destination ${dest}: ${refusal}.` };

@@ -20,8 +20,6 @@ export const SCOPE_FLAGS = Object.freeze([
   '--include-user-memory',
   '--apply-permissions',
   '--use-native-import',
-  '--experimental-json-registry',
-  '--link-mode',
   '--project',
   '--register-project',
   '--exclude',
@@ -37,7 +35,6 @@ export const SCOPE_FLAGS = Object.freeze([
  * @property {boolean} include_user_memory
  * @property {string} apply_permissions
  * @property {boolean} use_native_import
- * @property {boolean} experimental_json_registry
  * @property {string[]} projects
  * @property {string[]} excludes
  * @property {string[] | null} only
@@ -57,7 +54,6 @@ export function pickMigrationOptions(options) {
     include_user_memory: options.includeUserMemory === true,
     apply_permissions: VALID_APPLY_PERMISSIONS.includes(options.applyPermissions) ? options.applyPermissions : 'off',
     use_native_import: options.useNativeImport === true,
-    experimental_json_registry: options.experimentalJsonRegistry === true,
     projects: Array.isArray(options.projects) ? options.projects.map(String) : [],
     excludes: Array.isArray(options.excludes) ? options.excludes.map(String) : [],
     only: options.only instanceof Set && options.only.size > 0 ? [...options.only].sort() : null,
@@ -76,7 +72,7 @@ export function recordMigrationOptions(manifest, recorded) {
   if (previous && !deepEqual(previous, recorded)) {
     const previousProjects = Array.isArray(previous.projects) ? previous.projects : [];
     const recordedProjects = Array.isArray(recorded.projects) ? recorded.projects : [];
-    const { projects: _previousProjects, apply_permissions: _previousPerms, ...previousScope } = previous;
+    const { projects: _previousProjects, apply_permissions: _previousPerms, experimental_json_registry: _prevJson, link_mode: _prevLink, ...previousScope } = /** @type {Record<string, any>} */ (previous);
     const { projects: _recordedProjects, apply_permissions: _recordedPerms, ...recordedScope } = recorded;
     const expandedProjectsOnly = deepEqual(previousScope, recordedScope)
       && previousProjects.every((project) => recordedProjects.includes(project));
@@ -117,7 +113,7 @@ export function restoreMigrationOptions(raw, parseOnly, homeDir) {
     throw new Error('Recorded migration flags are not an object');
   }
   const record = /** @type {Record<string, any>} */ (raw);
-  if (!VALID_AGENTS_MODES.includes(record.agents_mode)) {
+  if (record.agents_mode !== 'convert' && record.agents_mode !== 'link') {
     throw new Error(`Recorded --agents-mode "${record.agents_mode}" is not valid`);
   }
   if (!VALID_APPLY_PERMISSIONS.includes(record.apply_permissions)) {
@@ -131,12 +127,11 @@ export function restoreMigrationOptions(raw, parseOnly, homeDir) {
   return {
     includeRepos: requireBoolean(record, 'include_repos'),
     includeAgents: requireBoolean(record, 'include_agents'),
-    agentsMode: record.agents_mode,
+    agentsMode: 'convert',
     agentsModeExplicit: requireBoolean(record, 'agents_mode_explicit'),
     includeUserMemory: requireBoolean(record, 'include_user_memory'),
     applyPermissions: record.apply_permissions,
     useNativeImport: requireBoolean(record, 'use_native_import'),
-    experimentalJsonRegistry: requireBoolean(record, 'experimental_json_registry'),
     projects: requireStringArray(record, 'projects').map((p) => {
       const resolved = validateCliPath(p, 'recorded --project');
       if (isBroadDirectory(resolved, homeDir)) {

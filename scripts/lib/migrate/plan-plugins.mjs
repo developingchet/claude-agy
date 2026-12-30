@@ -86,8 +86,8 @@ function pluginRepository(plugin, resolvedRepos) {
 export function planInstalledPlugins(ctx) {
   const { agentDecisions, copiedPluginFiles, denySetLower, enabledPluginsMap, guardedMcpMatchers, knownSkillNames,
     mcpCtx, migratedMcpPrefixMap, migratedMcpServerAliases, nativePluginImports, parity, paths, resolvedRepos,
-    skillReferences, skippedDenied, stageJsonArrayPointer, stageTextFile, staysBehind, unchangedFiles, unchangedItems,
-    unreadableSources, useJsonRegistry, useNativeImport, warnings, youCheck } = ctx;
+    skillReferences, skippedDenied, stageTextFile, staysBehind, unchangedFiles, unchangedItems,
+    unreadableSources, useNativeImport, warnings, youCheck } = ctx;
   const installedPlugins = discoverInstalledPlugins(paths, enabledPluginsMap, warnings, unreadableSources);
   parity.plugins.discovered = installedPlugins.length;
   const usedPluginSlugsByDir = new Map();
@@ -227,13 +227,12 @@ export function planInstalledPlugins(ctx) {
     }
 
     let pluginArtifactCount = 0;
-    let pluginLivePointerCount = 0;
     let pluginPlannedCount = 0;
     /** @type {Record<string, string> | null} */
     let pluginMcpPrefix = null;
     const createdSkillSlugs = new Set();
 
-    // Plugin skills: live pointer when --experimental-json-registry is set, otherwise copied
+    // Plugin skills are copied into the migrated AGY plugin directory.
     const pluginSkillsSrc = path.join(plugin.installPath, 'skills');
     if (pathExists(pluginSkillsSrc)) {
       const skillsReal = resolveContainedRealpath(pluginRootReal, pluginSkillsSrc);
@@ -289,45 +288,28 @@ export function planInstalledPlugins(ctx) {
           nonDeniedSkillFiles.push(sf);
         }
 
-        if (useJsonRegistry) {
-          if (nonDeniedSkillFiles.length > 0) {
-            const posixPluginSkills = toPosixPath(pluginSkillsSrc);
-            const ptrStatus = stageJsonArrayPointer(
-              paths.skillsJsonPath,
-              pluginSkillsSrc,
-              'plugin_skills_link',
-              `Register live plugin skills directory (${posixPluginSkills}) from ${plugin.fullKey} in skills.json (zero copy)`,
-              'skills_json'
-            );
-            pluginLivePointerCount += 1;
-            if (ptrStatus === 'planned') {
-              pluginPlannedCount += 1;
-            }
-          }
-        } else {
-          for (const sf of nonDeniedSkillFiles) {
-            const buf = fs.readFileSync(sf.source);
-            const hash = sha256Hex(buf);
-            const targetResolved = path.resolve(sf.target);
-            if (isSameCopy(targetResolved, sf.source, hash)) {
-              unchangedItems.push({
-                category: 'plugin_skill',
-                target: targetResolved,
-                detail: `Plugin skill file ${sf.relPath} already up to date`,
-              });
-              unchangedFiles.push({ target: targetResolved, category: 'plugin_skill', sha256: hash });
-              pluginArtifactCount += 1;
-            } else {
-              copiedPluginFiles.push({
-                source: sf.source,
-                target: targetResolved,
-                sha256: hash,
-                category: 'plugin_skill',
-                detail: `Copy plugin skill file ${sf.relPath} from ${plugin.fullKey}`,
-              });
-              pluginArtifactCount += 1;
-              pluginPlannedCount += 1;
-            }
+        for (const sf of nonDeniedSkillFiles) {
+          const buf = fs.readFileSync(sf.source);
+          const hash = sha256Hex(buf);
+          const targetResolved = path.resolve(sf.target);
+          if (isSameCopy(targetResolved, sf.source, hash)) {
+            unchangedItems.push({
+              category: 'plugin_skill',
+              target: targetResolved,
+              detail: `Plugin skill file ${sf.relPath} already up to date`,
+            });
+            unchangedFiles.push({ target: targetResolved, category: 'plugin_skill', sha256: hash });
+            pluginArtifactCount += 1;
+          } else {
+            copiedPluginFiles.push({
+              source: sf.source,
+              target: targetResolved,
+              sha256: hash,
+              category: 'plugin_skill',
+              detail: `Copy plugin skill file ${sf.relPath} from ${plugin.fullKey}`,
+            });
+            pluginArtifactCount += 1;
+            pluginPlannedCount += 1;
           }
         }
       }
@@ -681,24 +663,31 @@ export function planInstalledPlugins(ctx) {
           for (const matcher of collectMcpPreToolUseMatchers(src.hooks)) guardedMcpMatchers.add(matcher);
         }
       }
+      const parentPluginsDir = path.dirname(targetPluginDir);
+      const isUserPlugin = normalizePathForCompare(parentPluginsDir) === normalizePathForCompare(paths.pluginsDir);
+      const sharedBridgeDir = isUserPlugin ? ctx.claudeUserPluginDir : path.join(parentPluginsDir, 'claude-project');
+      const bridgeScriptRef = isUserPlugin ? '../claude-user/hook-bridge.mjs' : '../claude-project/hook-bridge.mjs';
       const bridge = createHookBridge();
       const proposedPluginHooks = convertHooksObject(
         pluginHookSources,
         warnings,
         path.join(targetPluginDir, 'hooks.proposed.json'),
-        { hookId: agyPluginName, pluginRoot: toPosixPath(plugin.installPath), bridge }
+        { hookId: agyPluginName, pluginRoot: toPosixPath(plugin.installPath), bridge, bridgeScriptRef }
       );
       if (proposedPluginHooks.mapped || proposedPluginHooks.unmapped) {
         parity.hooks.discovered += 1;
         let hooksChanged = false;
         if (proposedPluginHooks.mapped) {
           const stagedBridge = stageHookBridgeFiles(
-            { stageTextFile },
+            { stageTextFile, stagedBridgePaths: ctx.stagedBridgePaths },
             targetPluginDir,
             bridge,
             plugin.fullKey,
             'plugin',
-            { serverPrefixMap: { 'claude-user_': '', ...(pluginMcpPrefix || {}) } }
+            {
+              serverPrefixMap: { 'claude-user_': '', ...(pluginMcpPrefix || {}) },
+              sharedBridgeTarget: path.join(sharedBridgeDir, 'hook-bridge.mjs'),
+            }
           );
           if (stagedBridge.files > 0) {
             pluginArtifactCount += stagedBridge.files;
@@ -742,12 +731,6 @@ export function planInstalledPlugins(ctx) {
         `Create isolated AGY plugin manifest for ${plugin.fullKey} (${agyPluginName})`
       );
       if (st !== 'unchanged' || pluginPlannedCount > 0) {
-        parity.plugins.planned += 1;
-      } else {
-        parity.plugins.unchanged += 1;
-      }
-    } else if (pluginLivePointerCount > 0) {
-      if (pluginPlannedCount > 0) {
         parity.plugins.planned += 1;
       } else {
         parity.plugins.unchanged += 1;

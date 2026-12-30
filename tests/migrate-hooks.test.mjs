@@ -248,9 +248,10 @@ test('--only plugins stages only plugin-scoped hook bridge files', async () => {
     ]);
     assert.equal(res.code, 0, res.stdout);
     const targets = res.json.planned_changes.map((change) => String(change.target).replace(/\\/g, '/'));
-    assert.ok(targets.some((target) => target.includes('claude-helper-mkt-a/hook-bridge.mjs')));
+    assert.ok(targets.some((target) => target.includes('claude-user/hook-bridge.mjs')), JSON.stringify(targets));
+    assert.equal(targets.some((target) => target.includes('claude-helper-mkt-a/hook-bridge.mjs')), false, JSON.stringify(targets));
     assert.ok(targets.some((target) => target.includes('claude-helper-mkt-a/hook-bridge.json')));
-    assert.equal(targets.some((target) => target.includes('claude-user/hook-bridge')), false, JSON.stringify(targets));
+    assert.equal(targets.some((target) => target.includes('claude-user/hook-bridge.json')), false, JSON.stringify(targets));
     assert.equal(targets.some((target) => target.includes('claude-project/hook-bridge')), false, JSON.stringify(targets));
   });
 });
