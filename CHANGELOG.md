@@ -1,15 +1,22 @@
-# Changelog
-
-## Unreleased
+## 0.3.0
 
 ### Added
 
+- Migration covers AGY 1.6.5 customizations: named hook definitions, tool matchers, review-only `hooks.unmapped.proposed.json`, agent `skills:` mapped to AGY skill paths, plugin and repository agents, repository skills, nested `CLAUDE.md` glob rules, `CLAUDE.local.md` only when its rule target is gitignored, project and local plugins mapped into their repository, read-only managed settings, project MCP approval settings and repository hooks.
+- Claude command hooks migrate disabled and run through `scripts/hook-bridge.mjs` with `hook-bridge.json`, translating AGY payloads and exit-0 JSON decisions to Claude hook input and results. Unmapped tools, bridge errors and timeouts deny, and `doctor` reports `hook_bridge` health.
+- `--sync` accepts asset-group selections (`--sync-preset all|no-plugins|no-mcp|no-mcp-plugins`, `--sync-only`, `--sync-exclude`) remembered in the manifest; `--sync --check` exits 0 in sync, 2 on drift or conflict, 1 on error; stale workspace MCP servers, registry entries, `AGENTS.md` lines and (with `--prune-allow-permissions` or `--prune-all-permissions`) merged permission rules are pruned after verified, unmodified checks; `--register-project` records additional repositories. `doctor` adds `migration_sync`, and the off-by-default `migration_sync_hint` setting shows a session-start toast when drift exists.
+- `--assist` writes deterministic gaps and a drafting prompt under `proposals/<plan-id>/` and validates drafts statically; `--run-fixtures` runs bridged hooks in a minimal-environment fixture after human review, and drafted hooks stay disabled. `--link-mode copy|auto` records the AGY 1.6.5 migration findings in `docs/compatibility.md` and refuses junction and symlink link modes.
+- `DESKTOP_PERMISSIONS_GUIDE.md` sits beside `MIGRATION_NOTES.md` with desktop UI steps, CLI `settings.json` copy-paste JSON, rule lists and a static `--sync` diff. `scripts/verify-parity.mjs` runs offline checks by default and opt-in `--live` and `--turn` checks.
 - Reference pages for calling `agy` directly (`docs/native-cli.md`), model selection (`docs/models.md`) and MCP servers and profiles (`docs/mcp-and-profiles.md`).
 
 ### Fixed
 
 - A model `agy` 1.6.4 refuses with `invalid model selection` exits `14` (`MODEL_UNAVAILABLE`) instead of `2`.
 - `doctor` lists stdio MCP servers marked `disabled` and warns about them, because `agy` 1.6.4 still starts them.
+- Sync skips all source-gone pruning while a Claude source is unreadable, removes disabled repository-scoped `claude-*` plugins, and resolves repository roots through symlinks or short names when checking removal namespaces.
+- `--register-project` includes verified recorded projects in the plan, carries over only validated projects from a verified manifest, and expanding the project set does not mark the manifest mixed.
+- `--assist` never executes drafted commands without `--run-fixtures`, refuses a drafted `hook-bridge.mjs`, and rejects bridge failures for every hook event. Hook bridge plain-text output from `SessionStart` and `UserPromptSubmit` is injected as context, and multiline hook commands are rejected.
+- `--only plugins` stages only plugin-scoped hook bridge files, hook accounting and prune counts report under their own groups, and the desktop permissions guide no longer embeds live AGY settings that caused false drift. Nested `CLAUDE.md` globs are repository-root-scoped and gitignored directories are skipped.
 
 ## 0.2.0
 
