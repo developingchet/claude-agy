@@ -71,3 +71,37 @@ test('agy run --image passes @path prefix and records provenance.images', async 
     assert.match(JSON.stringify(recorded), /@screen\.png/);
   });
 });
+
+test('prepareImageAttachments refuses credentials through symlinked home or credential directories', async () => {
+  await withTempDir(async (dir) => {
+    const cwd = path.join(dir, 'repo');
+    const realHome = path.join(dir, 'real-home');
+    const linkedHome = path.join(dir, 'linked-home');
+    const extCreds = path.join(dir, 'ext-creds');
+    fs.mkdirSync(cwd, { recursive: true });
+    fs.mkdirSync(path.join(realHome, '.ssh'), { recursive: true });
+    fs.mkdirSync(extCreds, { recursive: true });
+
+    const secret = path.join(realHome, '.ssh', 'secret.png');
+    const extSecret = path.join(extCreds, 'key.png');
+    fs.writeFileSync(secret, PNG_STUB);
+    fs.writeFileSync(extSecret, PNG_STUB);
+
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    fs.symlinkSync(realHome, linkedHome, linkType);
+    fs.symlinkSync(extCreds, path.join(realHome, '.aws'), linkType);
+
+    assert.throws(
+      () => prepareImageAttachments([path.join(linkedHome, '.ssh', 'secret.png')], cwd, [], {}, linkedHome, []),
+      /credential/,
+    );
+    assert.throws(
+      () => prepareImageAttachments([secret], cwd, [], {}, linkedHome, []),
+      /credential/,
+    );
+    assert.throws(
+      () => prepareImageAttachments([extSecret], cwd, [], {}, realHome, []),
+      /credential/,
+    );
+  });
+});

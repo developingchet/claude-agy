@@ -443,12 +443,30 @@ const ALLOWED_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 
 function isInsideCredentialDir(realFilePath, homeDir) {
-  const norm = (p) => (process.platform === 'win32' ? p.replace(/\\/g, '/').toLowerCase() : p.replace(/\\/g, '/'));
+  if (!homeDir) return false;
+  const norm = (p) => (process.platform === 'win32' ? p.replace(/\\/g, '/').toLowerCase() : p.replace(/\\/g, '/')).replace(/\/+$/, '');
   const target = norm(realFilePath);
-  const baseHome = homeDir ? norm(path.resolve(homeDir)) : '';
-  for (const rel of CREDENTIAL_PATHS) {
-    if (!baseHome) continue;
-    const credPath = `${baseHome.replace(/\/+$/, '')}/${rel.replace(/^\/+/, '')}`;
+  const resolvedHome = path.resolve(homeDir);
+  const homes = new Set([resolvedHome]);
+  try {
+    homes.add(fs.realpathSync(resolvedHome));
+  } catch {
+    // homeDir may not exist in synthetic calls.
+  }
+  const candidates = new Set();
+  for (const base of homes) {
+    for (const rel of CREDENTIAL_PATHS) {
+      const joined = path.resolve(base, rel);
+      candidates.add(norm(joined));
+      try {
+        candidates.add(norm(fs.realpathSync(joined)));
+      } catch {
+        // Missing credential path; lexical check still applies.
+      }
+    }
+  }
+  for (const credPath of candidates) {
+    if (!credPath) continue;
     if (target === credPath || target.startsWith(`${credPath}/`)) return true;
   }
   return false;
