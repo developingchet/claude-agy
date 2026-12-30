@@ -373,3 +373,41 @@ test('project and local scoped plugins map into their selected repository, not t
     );
   });
 });
+
+test('sync removes files of a repository-scoped plugin when its Claude plugin is disabled', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    const projPlugin = path.join(fx.repoNormal, '.claude', 'plugins', 'projplug');
+    writeJson(path.join(projPlugin, '.claude-plugin', 'plugin.json'), { name: 'projplug' });
+    writeText(path.join(projPlugin, 'skills', 'proj-skill', 'SKILL.md'), '---\nname: proj-skill\ndescription: Project skill\n---\n');
+    const installedPath = path.join(fx.claudeDir, 'plugins', 'installed_plugins.json');
+    const installed = JSON.parse(fs.readFileSync(installedPath, 'utf8'));
+    installed.plugins['projplug@mkt'] = [{ scope: 'project', installPath: projPlugin, projectPath: fx.repoNormal }];
+    writeJson(installedPath, installed);
+    const settingsPath = path.join(fx.claudeDir, 'settings.json');
+    const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    settings.enabledPlugins['projplug@mkt'] = true;
+    writeJson(settingsPath, settings);
+
+    const args = ['--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir, '--include-repos', '--json'];
+    const dry = runMigrateCli(args);
+    assert.equal(dry.code, 0, dry.stdout);
+    const applied = runMigrateCli([...args, '--apply', '--plan-id', dry.json.plan_id]);
+    assert.equal(applied.code, 0, applied.stdout);
+    const repoPluginDir = path.join(fx.repoNormal, '.agents', 'plugins', 'claude-projplug-mkt');
+    const skillPath = path.join(repoPluginDir, 'skills', 'proj-skill', 'SKILL.md');
+    assert.equal(fs.existsSync(skillPath), true);
+
+    settings.enabledPlugins['projplug@mkt'] = false;
+    writeJson(settingsPath, settings);
+    const syncDry = runMigrateCli(['--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir, '--sync', '--json']);
+    assert.equal(syncDry.code, 0, syncDry.stdout);
+    const removals = syncDry.json.planned_changes.filter((c) => c.type === 'remove_file');
+    assert.ok(removals.some((c) => path.resolve(c.target) === path.resolve(skillPath)), JSON.stringify(syncDry.json.planned_changes));
+    const syncApplied = runMigrateCli([
+      '--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir, '--sync', '--apply', '--plan-id', syncDry.json.plan_id, '--json',
+    ]);
+    assert.equal(syncApplied.code, 0, syncApplied.stdout);
+    assert.equal(fs.existsSync(skillPath), false);
+  });
+});

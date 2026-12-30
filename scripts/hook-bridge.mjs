@@ -211,6 +211,15 @@ export function translateClaudeResult(claudeEvent, result) {
   try {
     parsed = JSON.parse(text);
   } catch {
+    if (claudeEvent === 'SessionStart' || claudeEvent === 'UserPromptSubmit') {
+      return { injectSteps: [{ systemMessage: { systemMessage: text } }] };
+    }
+    return errorOutput(claudeEvent, 'hook produced invalid JSON');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    if (claudeEvent === 'SessionStart' || claudeEvent === 'UserPromptSubmit') {
+      return { injectSteps: [{ systemMessage: { systemMessage: text } }] };
+    }
     return errorOutput(claudeEvent, 'hook produced invalid JSON');
   }
   return outputFromClaudeJson(claudeEvent, parsed);
@@ -271,6 +280,7 @@ function validateConfigDoc(value) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return `hook ${id} must be an object`;
     if (!CLAUDE_EVENTS.includes(entry.event)) return `hook ${id} has unsupported event ${String(entry.event)}`;
     if (typeof entry.command !== 'string' || !entry.command.trim()) return `hook ${id} has no command`;
+    if (/[\r\n]/.test(entry.command)) return `hook ${id} command must not contain line breaks`;
     if (entry.timeout !== undefined && !Number.isFinite(Number(entry.timeout))) return `hook ${id} has an invalid timeout`;
   }
   return null;

@@ -39,7 +39,6 @@ export const ONLY_GROUPS = Object.freeze({
     'plugins', 'claude_plugin', 'native_plugin_import', 'plugin_skill', 'plugin_skills_link',
     'plugin_command', 'plugin_hooks', 'plugin_hooks_unmapped', 'plugin_agent', 'plugin_mcp',
     'plugin_mcp_entry', 'plugin_mcp_support', 'plugin_symlink', 'disabled_plugin', 'plugin_scope',
-    'hook_bridge', 'hook_bridge_config',
   ],
   hooks: [
     'hooks', 'user_hooks', 'user_hooks_unmapped', 'hooks_unmapped', 'plugin_hooks',
@@ -120,11 +119,20 @@ export function parseOnlyGroups(value) {
   return groups;
 }
 
+const HOOK_CATEGORIES = new Set([
+  'hooks', 'user_hooks', 'user_hooks_unmapped', 'hooks_unmapped', 'plugin_hooks',
+  'plugin_hooks_unmapped', 'project_hooks', 'project_hooks_unmapped', 'project_hooks_local',
+]);
+
 export function onlyCategorySet(groups) {
   if (!groups || groups.size === 0) return null;
   const set = new Set();
   for (const group of groups) {
     for (const category of ONLY_GROUPS[group] || []) set.add(category);
+  }
+  if ([...set].some((category) => HOOK_CATEGORIES.has(category))) {
+    set.add('hook_bridge');
+    set.add('hook_bridge_config');
   }
   return set;
 }
@@ -198,8 +206,11 @@ Options:
                                    (widens access; requires --plan-id confirmation)
   --assist                         Dry-run only: write deterministic gaps and a drafting prompt to
                                    <state-dir>/proposals/<plan-id>/ for an assistant to fill, and validate
-                                   any proposals already under proposed/ (permissions through the policy
-                                   translator, hook schema, and one fixture run per bridged hook)
+                                   proposals under proposed/ statically (policy translator, hook schema and
+                                   bridge preflight; drafted commands are not executed)
+  --run-fixtures                   With --assist, after human review: run each bridged hook entry once
+                                   with mock stdin in a minimal-environment temp fixture and require
+                                   exit 0 JSON without a bridge error
   --take-source <path>             With --sync, replace one edited destination with the conversion of its
                                    changed source (repeatable; the edited file is backed up first)
   --original-flags                 With --sync, for a manifest that does not record its flags: the scope
@@ -248,6 +259,7 @@ Options:
  * @property {Set<string> | null} only
  * @property {boolean} human
  * @property {boolean} assist
+ * @property {boolean} runFixtures
  * @property {boolean} json
  * @property {boolean} help
  */
@@ -291,6 +303,7 @@ export function parseCliArgs(argv) {
     restore: null,
     only: null,
     assist: false,
+    runFixtures: false,
     human: false,
     json: false,
     help: false,
@@ -465,6 +478,9 @@ export function parseCliArgs(argv) {
       case '--assist':
         opts.assist = true;
         break;
+      case '--run-fixtures':
+        opts.runFixtures = true;
+        break;
       case '--human':
         opts.human = true;
         break;
@@ -502,6 +518,9 @@ export function parseCliArgs(argv) {
   }
   if (opts.assist && (opts.apply || opts.sync || opts.status || opts.uninstall || opts.restore)) {
     throw new Error('--assist is dry-run only and cannot be combined with --apply, --sync, --status, --uninstall, or --restore');
+  }
+  if (opts.runFixtures && !opts.assist) {
+    throw new Error('--run-fixtures applies only to --assist');
   }
   if (!opts.sync && (opts.syncPreset || opts.syncOnly || opts.syncExclude || opts.pruneAllowPermissions || opts.pruneAllPermissions)) {
     throw new Error('--sync-preset, --sync-only, --sync-exclude, --prune-allow-permissions and --prune-all-permissions apply only to --sync');

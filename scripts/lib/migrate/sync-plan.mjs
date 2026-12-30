@@ -9,6 +9,8 @@
  * deleted, and adds removals for files whose source is gone.
  */
 
+import path from 'node:path';
+
 import { buildMigrationPlan } from './build-plan.mjs';
 import { onlyCategorySet, parseOnlyGroups } from './cli-args.mjs';
 import { computePlanId, isRegularFile, normalizePathForCompare } from './fs-utils.mjs';
@@ -296,8 +298,19 @@ function selectionRows(fullPlan, selectedPlan, prune) {
     if (amount) extra.set(group, (extra.get(group) || 0) + amount);
   };
   add('mcp', (prune.workspace_mcp_servers || []).length);
-  add('skills', (prune.registry_entries || []).length);
-  add('claude_md', (prune.agents_lines || []).reduce((sum, item) => sum + item.lines.length, 0));
+  for (const entry of prune.registry_entries || []) {
+    const registryFile = path.basename(entry.file || '').toLowerCase();
+    add(registryFile === 'agents.json' ? 'agents' : 'skills', 1);
+  }
+  for (const item of prune.agents_lines || []) {
+    if (Array.isArray(item.line_categories)) {
+      for (const category of item.line_categories) {
+        add(category === 'project_claude_rule' ? 'rules' : 'claude_md', 1);
+      }
+    } else {
+      add('claude_md', (item.lines || []).length);
+    }
+  }
   const permissionRemoved = prune.permission_rules || { allow: [], ask: [], deny: [] };
   add('permissions', permissionRemoved.allow.length + permissionRemoved.ask.length + permissionRemoved.deny.length);
   return ASSET_GROUPS.map((group) => {
@@ -349,6 +362,16 @@ export function buildSyncPlan(options = {}) {
     // excludes them even when their skill, command or agent kind is selected.
     for (const category of [...selectedCategories]) {
       if (category.startsWith('plugin_') || category === 'claude_plugin' || category === 'native_plugin_import') {
+        selectedCategories.delete(category);
+      }
+    }
+  }
+  if (!selection.selectedGroups.includes('hooks')) {
+    // Hook assets include plugin hooks and the bridge files they point at;
+    // excluding hooks leaves every hook category and bridge untouched.
+    for (const category of [...selectedCategories]) {
+      if (category === 'hooks' || category.startsWith('hooks_') || category.startsWith('hook_')
+        || category.startsWith('user_hooks') || category.startsWith('plugin_hooks') || category.startsWith('project_hooks')) {
         selectedCategories.delete(category);
       }
     }

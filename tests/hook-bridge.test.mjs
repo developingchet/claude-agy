@@ -120,6 +120,11 @@ test('Claude hook results translate to AGY decisions and fail closed on errors',
     stdout: JSON.stringify({ hookSpecificOutput: { additionalContext: 'ctx' } }),
   });
   assert.equal(inject.injectSteps[0].systemMessage.systemMessage, 'ctx');
+  const plainSession = translateClaudeResult('SessionStart', { status: 0, stdout: 'remember the workspace rules' });
+  assert.deepEqual(plainSession, { injectSteps: [{ systemMessage: { systemMessage: 'remember the workspace rules' } }] });
+  const plainPrompt = translateClaudeResult('UserPromptSubmit', { status: 0, stdout: 'extra prompt context' });
+  assert.deepEqual(plainPrompt, { injectSteps: [{ systemMessage: { systemMessage: 'extra prompt context' } }] });
+  assert.equal(translateClaudeResult('PreToolUse', { status: 0, stdout: 'plain text is invalid here' }).decision, 'deny');
 });
 
 test('the bridge CLI translates stdin, runs the Claude hook and always exits 0 with JSON', async () => {
@@ -207,6 +212,11 @@ test('self-test and preflight report bridge health without running hook commands
     const badPath = path.join(dir, 'bad.json');
     writeJson(badPath, { version: 1, hooks: { x: { event: 'Bogus', command: 'echo' } } });
     assert.equal(preflight(badPath).ok, false);
+    const multilinePath = path.join(dir, 'multiline.json');
+    writeJson(multilinePath, { version: 1, hooks: { x: { event: 'PreToolUse', command: 'echo one\necho two' } } });
+    const multiline = preflight(multilinePath);
+    assert.equal(multiline.ok, false);
+    assert.match(multiline.error, /must not contain line breaks/);
   });
 });
 

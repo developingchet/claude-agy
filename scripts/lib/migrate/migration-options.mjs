@@ -74,7 +74,15 @@ export function pickMigrationOptions(options) {
 export function recordMigrationOptions(manifest, recorded) {
   const previous = manifest.migration_options;
   if (previous && !deepEqual(previous, recorded)) {
-    manifest.migration_options_mixed = true;
+    const previousProjects = Array.isArray(previous.projects) ? previous.projects : [];
+    const recordedProjects = Array.isArray(recorded.projects) ? recorded.projects : [];
+    const { projects: _previousProjects, ...previousScope } = previous;
+    const { projects: _recordedProjects, ...recordedScope } = recorded;
+    const expandedProjectsOnly = deepEqual(previousScope, recordedScope)
+      && previousProjects.every((project) => recordedProjects.includes(project));
+    if (!expandedProjectsOnly) {
+      manifest.migration_options_mixed = true;
+    }
   }
   manifest.migration_options = recorded;
 }

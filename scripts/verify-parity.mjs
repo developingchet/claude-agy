@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { SCRUB_ENV_KEYS } from './lib/migrate/constants.mjs';
 import { isRegularFile, normalizePathForCompare, readJsonSafe } from './lib/migrate/fs-utils.mjs';
 import { loadManifest, manifestIntegrity } from './lib/migrate/manifest.mjs';
 import { resolveRuntimePaths } from './lib/migrate/path-guard.mjs';
@@ -19,7 +20,7 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 const MIGRATE_SCRIPT = path.join(REPO_ROOT, 'scripts', 'migrate.mjs');
 const WRAPPER_SCRIPT = path.join(REPO_ROOT, 'scripts', 'agy.mjs');
 const BRIDGE_SCRIPT = path.join(REPO_ROOT, 'scripts', 'hook-bridge.mjs');
-const TEST_PATTERNS = [/^agy-.*\.test\.mjs$/, /^migrate-.*\.test\.mjs$/, /^policy.*\.test\.mjs$/, /^orchestrate-.*\.test\.mjs$/, /^context-.*\.test\.mjs$/, /^mod\.test\.mjs$/];
+const TEST_PATTERNS = [/^agy-.*\.test\.mjs$/, /^migrate-.*\.test\.mjs$/, /^hook-bridge.*\.test\.mjs$/, /^policy.*\.test\.mjs$/, /^orchestrate-.*\.test\.mjs$/, /^context-.*\.test\.mjs$/, /^mod\.test\.mjs$/];
 const OFFLINE_NAMES = Object.freeze(['check-syntax', 'validate-manifest', 'check-docs', 'test', 'typecheck', 'contract']);
 
 const USAGE_TEXT = `Usage: node scripts/verify-parity.mjs [options]
@@ -187,10 +188,25 @@ export function runOfflineChecks(options = {}, runner = runCommand) {
   return results;
 }
 
+const SCRUB_ENV_SET = new Set(SCRUB_ENV_KEYS.map((key) => key.toUpperCase()));
+
 function agyEnv() {
-  const env = { ...process.env };
-  for (const name of ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY']) {
-    delete env[name];
+  /** @type {Record<string, string | undefined>} */
+  const env = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined || SCRUB_ENV_SET.has(key.toUpperCase())) continue;
+    env[key] = value;
+  }
+  return env;
+}
+
+/** Environment for child AGY and wrapper calls: scrubbed and pointed at an
+ * overridden home profile when --home is given. */
+function profileEnv(options = {}) {
+  const env = agyEnv();
+  if (options.home) {
+    env.HOME = options.home;
+    env.USERPROFILE = options.home;
   }
   return env;
 }
@@ -268,40 +284,58 @@ function mcpNameStatus(parsed, name) {
   return matches.some((line) => /\bdisabled\b/i.test(line) && !/\benabled\b/i.test(line)) ? 'disabled' : 'present';
 }
 
-function migrationPluginDirs(manifest, paths) {
+/**
+ * Plugin directories under ~/.gemini/config/plugins/claude-* and repository
+ * .agents/plugins/claude-* that hold files recorded in a migration manifest.
+ * Repository-scoped plugins carry their repository root so live checks run
+ * agy in that workspace.
+ * @param {Record<string, any>} manifest
+ * @param {Record<string, any>} paths
+ */
+export function migrationPluginDirs(manifest, paths) {
   const pluginsRoot = normalizePathForCompare(paths.pluginsDir);
-  const dirs = new Set();
+  /** @type {Map<string, { dir: string, root: string | null }>} */
+  const dirs = new Map();
+  const add = (dir, root) => {
+    if (!fs.existsSync(dir)) return;
+    dirs.set(normalizePathForCompare(dir), { dir, root });
+  };
   const records = [...manifest.created_files, ...manifest.modified_files, ...manifest.created_dirs];
   for (const rec of records) {
     const file = rec && typeof rec.path === 'string' ? path.resolve(rec.path) : null;
     if (!file) continue;
     const norm = normalizePathForCompare(file);
-    if (!norm.startsWith(`${pluginsRoot}/`)) continue;
-    const rest = file.slice(paths.pluginsDir.length + 1);
-    const slug = rest.split(path.sep)[0];
-    if (!slug || !slug.startsWith('claude-')) continue;
-    const dir = path.join(paths.pluginsDir, slug);
-    if (isRegularFile(path.join(dir, 'plugin.json')) || fs.existsSync(dir)) dirs.add(dir);
-  }
-  return [...dirs].sort();
-}
-
-function migratedMcpTargets(manifest, paths) {
-  const globalRoot = path.resolve(paths.pluginsDir);
-  const globalFiles = new Set();
-  for (const rec of [...manifest.created_files, ...manifest.modified_files]) {
-    const file = rec && typeof rec.path === 'string' ? path.resolve(rec.path) : null;
-    if (!file || path.basename(file) !== 'mcp_config.json') continue;
-    if (normalizePathForCompare(file).startsWith(`${normalizePathForCompare(globalRoot)}/`)) {
-      globalFiles.add(file);
-    } else if (path.basename(path.dirname(path.dirname(file))) !== 'plugins') {
-      // Workspace .agents/mcp_config.json files are read through workspace_mcp_servers.
+    if (norm.startsWith(`${pluginsRoot}/`)) {
+      const rest = file.slice(paths.pluginsDir.length + 1);
+      const slug = rest.split(path.sep)[0];
+      if (!slug || !slug.startsWith('claude-')) continue;
+      add(path.join(paths.pluginsDir, slug), null);
+      continue;
+    }
+    const parts = file.split(path.sep);
+    for (let i = 0; i < parts.length - 2; i += 1) {
+      if (parts[i] !== '.agents' || parts[i + 1] !== 'plugins') continue;
+      const slug = parts[i + 2];
+      if (!slug || !slug.startsWith('claude-')) continue;
+      const root = parts.slice(0, i).join(path.sep) || path.parse(file).root;
+      const dir = parts.slice(0, i + 3).join(path.sep);
+      add(dir, root);
+      break;
     }
   }
-  const workspaceFiles = new Set();
-  for (const rec of manifest.workspace_mcp_servers || []) {
-    if (rec && typeof rec.file === 'string') workspaceFiles.add(path.resolve(rec.file));
-  }
+  return [...dirs.values()].sort((a, b) => a.dir.localeCompare(b.dir));
+}
+
+/**
+ * MCP servers a migration wrote, grouped by the directory agy must run in:
+ * global plugin configs (root null), workspace .agents/mcp_config.json files,
+ * and repository-scoped plugin mcp_config.json files under .agents/plugins.
+ * @param {Record<string, any>} manifest
+ * @param {Record<string, any>} paths
+ */
+export function migratedMcpTargets(manifest, paths) {
+  const globalRoot = path.resolve(paths.pluginsDir);
+  const globalRootNorm = normalizePathForCompare(globalRoot);
   const namesFrom = (files) => {
     const names = new Set();
     for (const file of files) {
@@ -312,17 +346,48 @@ function migratedMcpTargets(manifest, paths) {
       if (!servers || typeof servers !== 'object' || Array.isArray(servers)) continue;
       for (const name of Object.keys(servers)) names.add(name);
     }
-    return [...names].sort();
+    return names;
   };
-  const globalNames = namesFrom(globalFiles);
-  const targets = [];
-  const uniqueGlobal = [...new Set(globalNames)].sort();
-  if (uniqueGlobal.length > 0) targets.push({ root: null, names: uniqueGlobal });
-  for (const file of workspaceFiles) {
-    const names = namesFrom(new Set([file]));
-    if (names.length > 0) targets.push({ root: path.dirname(path.dirname(file)), names, file });
+  /** @type {Map<string, { root: string | null, names: Set<string> }>} */
+  const byRoot = new Map();
+  const addNames = (root, names) => {
+    if (names.size === 0) return;
+    const key = root || '';
+    let bucket = byRoot.get(key);
+    if (!bucket) {
+      bucket = { root, names: new Set() };
+      byRoot.set(key, bucket);
+    }
+    for (const name of names) bucket.names.add(name);
+  };
+  const globalFiles = new Set();
+  const repoPluginFiles = new Map();
+  for (const rec of [...manifest.created_files, ...manifest.modified_files]) {
+    const file = rec && typeof rec.path === 'string' ? path.resolve(rec.path) : null;
+    if (!file || path.basename(file) !== 'mcp_config.json') continue;
+    if (normalizePathForCompare(file).startsWith(`${globalRootNorm}/`)) {
+      globalFiles.add(file);
+      continue;
+    }
+    const parts = file.split(path.sep);
+    for (let i = 0; i < parts.length - 3; i += 1) {
+      if (parts[i] !== '.agents' || parts[i + 1] !== 'plugins' || !parts[i + 2].startsWith('claude-')) continue;
+      const root = parts.slice(0, i).join(path.sep) || path.parse(file).root;
+      if (!repoPluginFiles.has(root)) repoPluginFiles.set(root, new Set());
+      repoPluginFiles.get(root).add(file);
+      break;
+    }
   }
-  return targets;
+  addNames(null, namesFrom(globalFiles));
+  for (const [root, files] of repoPluginFiles) addNames(root, namesFrom(files));
+  for (const rec of manifest.workspace_mcp_servers || []) {
+    if (!rec || typeof rec.file !== 'string') continue;
+    const file = path.resolve(rec.file);
+    addNames(path.dirname(path.dirname(file)), namesFrom(new Set([file])));
+  }
+  return [...byRoot.values()]
+    .map((entry) => ({ root: entry.root, names: [...entry.names].sort() }))
+    .sort((a, b) => (a.root || '').localeCompare(b.root || ''));
 }
 
 export function parseMcpListCheck(outputsByRoot) {
@@ -376,35 +441,48 @@ export function runLiveChecks(options = {}, runner = runCommand) {
   });
 
   const cwd = options.cwd ? path.resolve(options.cwd) : REPO_ROOT;
-  const env = agyEnv();
-  const pluginRes = runner(options.agyBin, ['plugin', 'list', '--json'], { cwd, env, timeout: 120000 });
-  const listedPlugins = parsePluginListOutput(pluginRes.stdout);
+  const env = profileEnv(options);
   const expectedPlugins = integrity.status === 'verified' ? migrationPluginDirs(manifest, paths) : [];
   const pluginFailures = [];
-  if (pluginRes.status !== 0 || pluginRes.error || listedPlugins.length === 0) {
-    if (expectedPlugins.length > 0 || pluginRes.status !== 0) {
-      pluginFailures.push(`agy plugin list --json failed (exit ${pluginRes.status}): ${tail(pluginRes.stderr || pluginRes.stdout, 500)}`);
+  const listByRoot = new Map();
+  const pluginListFor = (root) => {
+    if (!listByRoot.has(root)) {
+      const res = runner(options.agyBin, ['plugin', 'list', '--json'], { cwd: root, env, timeout: 120000 });
+      listByRoot.set(root, { res, listed: parsePluginListOutput(res.stdout) });
+    }
+    return listByRoot.get(root);
+  };
+  const listRoots = new Set(expectedPlugins.length > 0 ? expectedPlugins.map((entry) => entry.root || cwd) : [cwd]);
+  for (const root of listRoots) {
+    const { res, listed } = pluginListFor(root);
+    if (res.status !== 0 || res.error) {
+      pluginFailures.push(`agy plugin list --json failed in ${root} (exit ${res.status}): ${tail(res.stderr || res.stdout, 500)}`);
+    } else if (expectedPlugins.some((entry) => (entry.root || cwd) === root) && listed.length === 0) {
+      pluginFailures.push(`agy plugin list --json in ${root} returned no plugins`);
     }
   }
-  for (const dir of expectedPlugins) {
+  for (const { dir, root } of expectedPlugins) {
+    const runRoot = root || cwd;
+    const { listed } = pluginListFor(runRoot);
     const normDir = normalizePathForCompare(dir);
-    const listed = listedPlugins.find((item) => (item.path && normalizePathForCompare(path.resolve(item.path)) === normDir)
+    const listedEntry = listed.find((item) => (item.path && normalizePathForCompare(path.resolve(runRoot, item.path)) === normDir)
       || item.name === path.basename(dir));
-    if (!listed) {
-      pluginFailures.push(`migrated plugin ${dir} is missing from agy plugin list --json`);
-    } else if (!listed.enabled) {
-      pluginFailures.push(`migrated plugin ${dir} is disabled in agy plugin list --json`);
+    if (!listedEntry) {
+      pluginFailures.push(`migrated plugin ${dir} is missing from agy plugin list --json in ${runRoot}`);
+    } else if (!listedEntry.enabled) {
+      pluginFailures.push(`migrated plugin ${dir} is disabled in agy plugin list --json in ${runRoot}`);
     }
-    const valRes = runner(options.agyBin, ['plugin', 'validate', '--json', dir], { cwd, env, timeout: 120000 });
+    const valRes = runner(options.agyBin, ['plugin', 'validate', '--json', dir], { cwd: runRoot, env, timeout: 120000 });
     if (valRes.status !== 0 || valRes.error) {
       pluginFailures.push(`agy plugin validate --json ${dir} failed (exit ${valRes.status}): ${tail(valRes.stderr || valRes.stdout, 500)}`);
     }
   }
+  const listedCount = [...listByRoot.values()].reduce((sum, entry) => sum + entry.listed.length, 0);
   results.push({
     name: 'plugin-parity',
     ok: pluginFailures.length === 0,
     manifest_plugins: expectedPlugins.length,
-    listed_plugins: listedPlugins.length,
+    listed_plugins: listedCount,
     failures: pluginFailures,
   });
 
@@ -448,7 +526,7 @@ function findMigratedSkill(manifest, paths) {
     const file = rec && typeof rec.path === 'string' ? path.resolve(rec.path) : null;
     if (!file || path.basename(file) !== 'SKILL.md') continue;
     const norm = normalizePathForCompare(file);
-    if (!norm.startsWith(`${normalizePathForCompare(paths.pluginsDir)}/`)) continue;
+    if (!norm.startsWith(`${normalizePathForCompare(paths.pluginsDir)}/`) && !norm.includes('/.agents/plugins/claude-')) continue;
     if (!isRegularFile(file)) continue;
     const fm = parseSkillFrontmatter(fs.readFileSync(file, 'utf8'));
     if (fm.name && fm.description) {
@@ -494,9 +572,11 @@ export function runTurnCheck(options = {}, runner = runCommand) {
         'If you cannot load that skill, reply exactly SKILL_MISSING.',
       ].join('\n');
       fs.writeFileSync(promptPath, `${prompt}\n`, 'utf8');
+      const turnEnv = profileEnv(options);
+      if (options.agyBin) turnEnv.AGY_BIN = options.agyBin;
       const res = runner(process.execPath, [WRAPPER_SCRIPT, 'run', '--read-only', '--prompt-file', promptPath, '--timeout', '120s'], {
         cwd: REPO_ROOT,
-        env: process.env,
+        env: turnEnv,
         timeout: 180000,
       });
       const text = `${res.stdout}\n${res.stderr}`.toLowerCase();

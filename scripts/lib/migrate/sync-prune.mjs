@@ -278,14 +278,14 @@ function permissionPrune({
 function agentsLinesPrune({
   manifest, paths, selectedPlan, selectedCategories, allSelected, youCheck, verified,
 }) {
-  /** @type {{ ops: any[], pruned: Array<{ file: string, lines: string[] }> }} */
+  /** @type {{ ops: any[], pruned: Array<{ file: string, lines: string[], line_categories: Array<string | null> }> }} */
   const result = { ops: [], pruned: [] };
   if (!verified) return result;
   const expected = new Map();
   for (const item of selectedPlan.expected_agents_md_lines || []) {
     expected.set(normalizePathForCompare(item.path), new Set((item.lines || []).map((line) => String(line).trim())));
   }
-  /** @type {Map<string, { file: string, lines: string[], containment_root?: string }>} */
+  /** @type {Map<string, { file: string, lines: string[], line_categories: Array<string | null>, containment_root?: string }>} */
   const groups = new Map();
   for (const rec of manifest.appended_lines || []) {
     if (!rec || typeof rec.file !== 'string' || typeof rec.line !== 'string') continue;
@@ -302,10 +302,13 @@ function agentsLinesPrune({
     let group = groups.get(fileNorm);
     if (!group) {
       const repoRoot = repoRootFor(file, selectedPlan);
-      group = { file, lines: [], ...(repoRoot ? { containment_root: repoRoot } : {}) };
+      group = { file, lines: [], line_categories: [], ...(repoRoot ? { containment_root: repoRoot } : {}) };
       groups.set(fileNorm, group);
     }
-    if (!group.lines.includes(rec.line)) group.lines.push(rec.line);
+    if (!group.lines.includes(rec.line)) {
+      group.lines.push(rec.line);
+      group.line_categories.push(typeof rec.category === 'string' ? rec.category : null);
+    }
   }
   for (const group of groups.values()) {
     result.ops.push({
@@ -314,7 +317,7 @@ function agentsLinesPrune({
       detail: `Remove ${group.lines.length} AGENTS.md reference line(s) whose Claude Code source is gone`,
       ...(group.containment_root ? { containment_root: group.containment_root } : {}),
     });
-    result.pruned.push({ file: group.file, lines: group.lines });
+    result.pruned.push({ file: group.file, lines: group.lines, line_categories: group.line_categories });
   }
   return result;
 }
@@ -334,6 +337,24 @@ function agentsLinesPrune({
 export function planSyncPruning({
   manifest, paths, selectedPlan, options, selectedCategories, allSelected, youCheck, warnings,
 }) {
+  const unreadable = Array.isArray(selectedPlan.unreadable_sources) ? selectedPlan.unreadable_sources : [];
+  if (unreadable.length > 0) {
+    youCheck.push({
+      category: 'sync_prune_unreadable_sources',
+      target: unreadable[0],
+      message: `Skipped all source-gone pruning because ${unreadable.length} Claude Code source file(s) could not be read: ${unreadable.slice(0, 10).join(', ')}${unreadable.length > 10 ? ', ...' : ''}. A missing source may still exist until those files are repaired; run --sync again after fixing them.`,
+    });
+    return {
+      workspace_mcp_servers: [],
+      registry_entries: [],
+      permission_rules: { allow: [], ask: [], deny: [] },
+      agents_lines: [],
+      json_entry_removals: [],
+      permission_rule_removals: [],
+      agents_line_removals: [],
+      permission_stale: { allow: [], ask: [], deny: [] },
+    };
+  }
   const verified = manifestIntegrity(manifest).status === 'verified';
   const workspace = workspaceMcpPrune({
     manifest, paths, selectedPlan, selectedCategories, allSelected, youCheck, verified,
