@@ -849,9 +849,16 @@ async function probeProcessSupport($) {
 async function showMigrationSyncHint($, cwd) {
   try {
     const scriptPath = joinPath($.plugin.root, 'scripts/migrate.mjs');
-    const res = await $.process.run(['node', scriptPath, '--sync', '--check', '--json'], {
+    const argv = ['node', scriptPath, '--sync', '--check', '--json'];
+    let configuredHome = '';
+    try {
+      const value = await $.env.get('CLAUDE_AGY_HOME');
+      if (typeof value === 'string' && value.trim()) configuredHome = value.trim();
+    } catch {}
+    if (configuredHome) argv.push('--home', configuredHome);
+    const res = await $.process.run(argv, {
       cwd,
-      timeoutMs: 15000,
+      timeoutMs: 4000,
     });
     if (!res || res.exitCode !== 2) return;
     /** @type {any} */

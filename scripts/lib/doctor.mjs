@@ -225,9 +225,20 @@ function probeMigrationSync(homeDir) {
   };
 }
 
+function gitWorktreeRoot(cwd) {
+  let cursor = path.resolve(cwd);
+  for (;;) {
+    if (fs.existsSync(path.join(cursor, '.git'))) return cursor;
+    const parent = path.dirname(cursor);
+    if (parent === cursor) return null;
+    cursor = parent;
+  }
+}
+
 // Health of the migrated-hook bridge: its built-in self-test plus a
-// read-only preflight of each installed plugin's bridge command map.
-function probeHookBridge(homeDir, skipHostGeminiAudits) {
+// read-only preflight of each installed plugin's bridge command map, and of
+// migration-owned plugins in the current repository's .agents/plugins.
+function probeHookBridge(homeDir, skipHostGeminiAudits, cwd = process.cwd()) {
   const bridgePath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'hook-bridge.mjs');
   const failures = [];
   let selfTestOk = false;
@@ -246,13 +257,19 @@ function probeHookBridge(homeDir, skipHostGeminiAudits) {
   }
   let configsChecked = 0;
   if (!skipHostGeminiAudits) {
-    const pluginsDir = path.join(homeDir, '.gemini', 'config', 'plugins');
-    let pluginDirs = [];
-    try {
-      pluginDirs = fs.readdirSync(pluginsDir, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory())
-        .map((entry) => path.join(pluginsDir, entry.name));
-    } catch {}
+    const pluginRoots = [{ dir: path.join(homeDir, '.gemini', 'config', 'plugins'), claudeOnly: false }];
+    const repoRoot = gitWorktreeRoot(cwd);
+    if (repoRoot) pluginRoots.push({ dir: path.join(repoRoot, '.agents', 'plugins'), claudeOnly: true });
+    const pluginDirs = [];
+    for (const root of pluginRoots) {
+      try {
+        for (const entry of fs.readdirSync(root.dir, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          if (root.claudeOnly && !entry.name.startsWith('claude-')) continue;
+          pluginDirs.push(path.join(root.dir, entry.name));
+        }
+      } catch {}
+    }
     for (const dir of pluginDirs) {
       const configPath = path.join(dir, 'hook-bridge.json');
       if (!fs.existsSync(configPath)) continue;
@@ -376,7 +393,7 @@ export async function cmdDoctor(rest = []) {
     permissions_audit: permissionsAudit,
     containment,
     migration_sync: probeMigrationSync(homeDir),
-    hook_bridge: probeHookBridge(homeDir, skipHostGeminiAudits),
+    hook_bridge: probeHookBridge(homeDir, skipHostGeminiAudits, process.cwd()),
     ambient_env_vars_scrubbed: detectAmbientEnvVars(),
     warnings,
   };

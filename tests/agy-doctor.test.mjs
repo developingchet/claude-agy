@@ -535,3 +535,23 @@ test('agy version, help, configuration and listing commands run from an empty di
     }
   });
 });
+
+test('doctor reports a broken repository-scoped hook bridge map', async () => {
+  await withTempDir(async (dir) => {
+    const repo = path.join(dir, 'repo');
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    const home = path.join(dir, 'home');
+    fs.mkdirSync(home, { recursive: true });
+    const pluginDir = path.join(repo, '.agents', 'plugins', 'claude-project');
+    fs.mkdirSync(pluginDir, { recursive: true });
+    fs.writeFileSync(path.join(pluginDir, 'hook-bridge.json'), JSON.stringify({
+      version: 1,
+      hooks: { broken: { event: 'Bogus', command: 'echo' } },
+    }));
+    const res = await runWrapperAsync(['doctor'], { cwd: repo, env: { CLAUDE_AGY_HOME: home } });
+    assert.equal(res.code, EXIT.SUCCESS, res.stderr);
+    assert.equal(res.json?.hook_bridge?.ok, false);
+    assert.equal(res.json?.hook_bridge?.configs_checked, 1);
+    assert.ok((res.json?.hook_bridge?.failures || []).some((item) => /claude-project\/hook-bridge\.json/.test(item)));
+  });
+});

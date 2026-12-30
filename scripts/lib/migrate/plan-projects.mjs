@@ -31,6 +31,7 @@ import {
   safeSlug,
   sha256Hex,
 } from './fs-utils.mjs';
+import { runGitSync } from '../git-snapshot.mjs';
 import { convertHooksObject, createHookBridge, stageHookBridgeFiles } from './hooks.mjs';
 import { loadManifest, manifestIntegrity } from './manifest.mjs';
 import {
@@ -47,14 +48,55 @@ const AGENTS_LINE_CATEGORY = Object.freeze({ claude_md: 'project_claude_md', rul
 const NESTED_SCAN_SKIP_DIRS = new Set(['.git', 'node_modules', '.agents', '.serena', '.claude']);
 
 /**
- * Nested CLAUDE.md and CLAUDE.local.md files below a repository root. The
- * repository-root CLAUDE.md is handled separately; symlinked instruction files
- * are reported, not followed.
- * @param {string} repoRoot
+ * Add one repository-relative path from a git file listing to the nested
+ * instruction lists. Symlinked instruction files are reported, not followed;
+ * paths in the directories the scan skips and root CLAUDE.md are ignored.
+ * @param {string} relPath
+ * @param {string} repoRootReal
+ * @param {object[]} warnings
+ * @param {object[]} nested
+ * @param {object[]} local
+ */
+function addNestedClaudeCandidate(relPath, repoRootReal, warnings, nested, local) {
+  const rel = String(relPath).replace(/\\/g, '/');
+  if (!rel || rel.endsWith('/')) return;
+  const parts = rel.split('/');
+  if (parts.slice(0, -1).some((segment) => NESTED_SCAN_SKIP_DIRS.has(segment))) return;
+  const name = parts[parts.length - 1];
+  if (name !== 'CLAUDE.md' && name !== 'CLAUDE.local.md') return;
+  const full = path.join(repoRootReal, ...parts);
+  let lstat;
+  try {
+    lstat = fs.lstatSync(full);
+  } catch {
+    return;
+  }
+  if (lstat.isSymbolicLink()) {
+    warnings.push({
+      category: 'claude_md_symlink',
+      target: full,
+      message: `Skipped ${rel}: it is a symbolic link or junction.`,
+    });
+    return;
+  }
+  if (!lstat.isFile()) return;
+  if (name === 'CLAUDE.md') {
+    if (parts.length === 1) return;
+    nested.push({ source: full, relPosix: rel });
+  } else {
+    local.push({ source: full, relPosix: rel });
+  }
+}
+
+/**
+ * Filesystem walk for repositories where git cannot list files (for example
+ * tests with a bare .git directory). Git repositories use two batched
+ * ls-files calls instead, so ignored directories are neither walked nor
+ * checked with one process per directory.
  * @param {string} repoRootReal
  * @param {object[]} warnings
  */
-function discoverNestedClaudeInstructionFiles(repoRoot, repoRootReal, warnings) {
+function walkNestedClaudeInstructionFiles(repoRootReal, warnings) {
   const nested = [];
   const local = [];
   /** @type {Array<{ dir: string, rel: string }>} */
@@ -91,7 +133,6 @@ function discoverNestedClaudeInstructionFiles(repoRoot, repoRootReal, warnings) 
       }
       if (lstat.isDirectory()) {
         if (NESTED_SCAN_SKIP_DIRS.has(name)) continue;
-        if (isIgnoredByGit(repoRoot, relNext)) continue;
         stack.push({ dir: full, rel: relNext });
         continue;
       }
@@ -109,6 +150,47 @@ function discoverNestedClaudeInstructionFiles(repoRoot, repoRootReal, warnings) 
   return { nested, local };
 }
 
+/**
+ * Nested CLAUDE.md and CLAUDE.local.md files below a repository root. The
+ * repository-root CLAUDE.md is handled separately; symlinked instruction files
+ * are reported, not followed. In a git work tree one batched listing finds
+ * tracked and untracked non-ignored instruction files, and one finds ignored
+ * CLAUDE.local.md files outside ignored directories; a non-git repository uses
+ * the filesystem walk.
+ * @param {string} repoRoot
+ * @param {string} repoRootReal
+ * @param {object[]} warnings
+ */
+function discoverNestedClaudeInstructionFiles(repoRoot, repoRootReal, warnings) {
+  const probe = runGitSync(repoRoot, ['rev-parse', '--is-inside-work-tree'], process.env);
+  if (probe.status === 0 && String(probe.stdout || '').trim() === 'true') {
+    const listed = runGitSync(repoRoot, [
+      'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--',
+      'CLAUDE.md', 'CLAUDE.local.md', ':(glob)**/CLAUDE.md', ':(glob)**/CLAUDE.local.md',
+    ], process.env);
+    if (listed.status === 0) {
+      const ignored = runGitSync(repoRoot, [
+        'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory', '--',
+        'CLAUDE.local.md', ':(glob)**/CLAUDE.local.md',
+      ], process.env);
+      const paths = new Set();
+      for (const output of [listed.stdout, ignored.status === 0 ? ignored.stdout : '']) {
+        for (const entry of String(output || '').split('\0')) {
+          if (entry) paths.add(entry);
+        }
+      }
+      const nested = [];
+      const local = [];
+      for (const rel of [...paths].sort()) {
+        addNestedClaudeCandidate(rel, repoRootReal, warnings, nested, local);
+      }
+      nested.sort((a, b) => a.relPosix.localeCompare(b.relPosix));
+      local.sort((a, b) => a.relPosix.localeCompare(b.relPosix));
+      return { nested, local };
+    }
+  }
+  return walkNestedClaudeInstructionFiles(repoRootReal, warnings);
+}
 /**
  * Hook sources in a repository's .claude/settings.json and, unless it is
  * gitignored, .claude/settings.local.json. Gitignored local settings hold
