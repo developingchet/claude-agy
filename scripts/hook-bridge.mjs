@@ -28,19 +28,77 @@ const SCRUB_ENV_KEYS = new Set([
   'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN',
 ]);
 const BRIDGE_LIMIT_REASON = 'hook-bridge: ';
+const MAX_MATCHER_CHARS = 4096;
+const MAX_SERVER_PREFIXES = 128;
+const MAX_SERVER_PREFIX_CHARS = 128;
+const SERVER_PREFIX_KEY_RE = /^[A-Za-z0-9_-]+_$/;
+const MCP_SERVER_NAME = /^[A-Za-z0-9_-]+$/;
+const MCP_TOOL_NAME = /^[A-Za-z0-9_.-]+$/;
+// AGY prefixes plugin-scoped MCP servers as `<plugin-name>_<server-name>`.
+// By default, migrated `claude-user` servers normalize back to Claude's bare name.
+export const DEFAULT_SERVER_PREFIX_MAP = Object.freeze({ 'claude-user_': '' });
 
+/**
+ * Normalize an AGY plugin-prefixed MCP server name back to its Claude name.
+ * Fails closed when stripping a prefix would leave an empty or invalid name.
+ * @param {string} rawServer
+ * @param {Record<string, string> | undefined | null} prefixMap
+ * @returns {{ ok: true, server: string } | { ok: false, reason: string }}
+ */
+function normalizeMcpServerName(rawServer, prefixMap) {
+  const map = prefixMap && typeof prefixMap === 'object' && !Array.isArray(prefixMap)
+    ? prefixMap
+    : DEFAULT_SERVER_PREFIX_MAP;
+  const prefixes = Object.keys(map).sort((a, b) => b.length - a.length);
+  for (const prefix of prefixes) {
+    if (rawServer === prefix) {
+      return { ok: false, reason: `unmapped AGY MCP name ${rawServer}` };
+    }
+    if (rawServer.startsWith(prefix)) {
+      const replacement = typeof map[prefix] === 'string' ? map[prefix] : '';
+      const mapped = `${replacement}${rawServer.slice(prefix.length)}`;
+      if (!MCP_SERVER_NAME.test(mapped) || mapped.includes('__')) {
+        return { ok: false, reason: `unmapped AGY MCP name ${rawServer}` };
+      }
+      return { ok: true, server: mapped };
+    }
+  }
+  return { ok: true, server: rawServer };
+}
+
+/**
+ * Evaluate a Claude hook matcher regex against a mapped Claude tool name.
+ * Absent, empty, or `*` matchers match every tool name.
+ * @param {string | undefined | null} matcher
+ * @param {string} toolName
+ * @returns {boolean}
+ */
+export function matchesClaudeMatcher(matcher, toolName) {
+  if (matcher === undefined || matcher === null) return true;
+  const trimmed = String(matcher).trim();
+  if (trimmed === '' || trimmed === '*') return true;
+  return new RegExp(trimmed).test(toolName);
+}
+
+/**
+ * @param {unknown} value
+ * @param {string} name
+ * @returns {{ ok: true, value: string } | { ok: false, reason: string }}
+ */
 function requireString(value, name) {
   if (typeof value !== 'string') return { ok: false, reason: `unmapped AGY parameter ${name}` };
   return { ok: true, value };
 }
 
 /**
- * Map one AGY tool call to the Claude tool name and tool_input fields the
- * Phase 0 probe established. Unknown tools or missing required parameters are
- * refused rather than passed through with raw AGY keys.
+ * Map one AGY tool call to the Claude tool name and tool_input fields.
+ * Unknown tools or missing required parameters are refused rather than passed
+ * through with raw AGY keys.
  * @param {any} toolCall
+ * @param {{ serverPrefixMap?: Record<string, string> }} [options]
+ * @returns {{ ok: true, toolName: string, toolInput: Record<string, any> } | { ok: false, reason: string }}
  */
-export function mapAgyToolCall(toolCall) {
+export function mapAgyToolCall(toolCall, options = {}) {
   const name = toolCall && typeof toolCall.name === 'string' ? toolCall.name : '';
   const args = toolCall && toolCall.args && typeof toolCall.args === 'object' ? toolCall.args : {};
   if (name === 'run_command') {
@@ -73,6 +131,89 @@ export function mapAgyToolCall(toolCall) {
       toolInput: { file_path: file.value, old_string: oldString.value, new_string: newString.value },
     };
   }
+  if (name === 'search_web') {
+    const query = requireString(args.query ?? args.Query, 'search_web.query');
+    if (!query.ok) return query;
+    const domain = typeof args.domain === 'string' ? args.domain : (typeof args.Domain === 'string' ? args.Domain : '');
+    return {
+      ok: true,
+      toolName: 'WebSearch',
+      toolInput: { query: query.value, ...(domain ? { allowed_domains: [domain] } : {}) },
+    };
+  }
+  if (name === 'invoke_subagent') {
+    const prompt = requireString(args.Prompt ?? args.prompt, 'invoke_subagent.Prompt');
+    if (!prompt.ok) return prompt;
+    const role = typeof args.Role === 'string' ? args.Role : (typeof args.role === 'string' ? args.role : '');
+    const typeName = typeof args.TypeName === 'string' ? args.TypeName : (typeof args.typeName === 'string' ? args.typeName : '');
+    return {
+      ok: true,
+      toolName: 'Agent',
+      toolInput: {
+        prompt: prompt.value,
+        ...(role ? { description: role } : {}),
+        ...(typeName ? { subagent_type: typeName } : {}),
+      },
+    };
+  }
+  if (name === 'grep_search') {
+    const pattern = requireString(args.Query ?? args.query ?? args.Pattern ?? args.pattern, 'grep_search.Query');
+    if (!pattern.ok) return pattern;
+    const searchPath = typeof args.SearchPath === 'string'
+      ? args.SearchPath
+      : (typeof args.Path === 'string' ? args.Path : (typeof args.path === 'string' ? args.path : ''));
+    return {
+      ok: true,
+      toolName: 'Grep',
+      toolInput: { pattern: pattern.value, ...(searchPath ? { path: searchPath } : {}) },
+    };
+  }
+  if (name === 'find_by_name') {
+    const rawPattern = typeof args.Pattern === 'string'
+      ? args.Pattern
+      : (typeof args.pattern === 'string' ? args.pattern : null);
+    const searchDir = typeof args.SearchDirectory === 'string'
+      ? args.SearchDirectory
+      : (typeof args.Path === 'string' ? args.Path : (typeof args.path === 'string' ? args.path : null));
+    if (rawPattern === null && searchDir === null) {
+      return { ok: false, reason: 'unmapped AGY parameter find_by_name.Pattern' };
+    }
+    return {
+      ok: true,
+      toolName: 'Glob',
+      toolInput: { pattern: rawPattern ?? '*', ...(searchDir ? { path: searchDir } : {}) },
+    };
+  }
+  if (name === 'list_dir') {
+    const dir = requireString(args.DirectoryPath ?? args.Path ?? args.path, 'list_dir.DirectoryPath');
+    if (!dir.ok) return dir;
+    return { ok: true, toolName: 'LS', toolInput: { path: dir.value } };
+  }
+  if (name === 'read_url_content') {
+    const url = requireString(args.Url ?? args.url ?? args.URL, 'read_url_content.Url');
+    if (!url.ok) return url;
+    return { ok: true, toolName: 'WebFetch', toolInput: { url: url.value } };
+  }
+  if (name === 'call_mcp_tool') {
+    const server = typeof args.ServerName === 'string' ? args.ServerName : '';
+    const tool = typeof args.ToolName === 'string' ? args.ToolName : '';
+    if (!MCP_SERVER_NAME.test(server) || server.includes('__') || !MCP_TOOL_NAME.test(tool)) {
+      return { ok: false, reason: `unmapped AGY MCP name ${server || '(missing server)'}/${tool || '(missing tool)'}` };
+    }
+    if (args.Arguments !== undefined && (typeof args.Arguments !== 'object' || args.Arguments === null || Array.isArray(args.Arguments))) {
+      return { ok: false, reason: 'unmapped AGY parameter call_mcp_tool.Arguments' };
+    }
+    const normalized = normalizeMcpServerName(
+      server,
+      options && Object.prototype.hasOwnProperty.call(options, 'serverPrefixMap') ? options.serverPrefixMap : undefined
+    );
+    if (!normalized.ok) return normalized;
+    return {
+      ok: true,
+      toolName: `mcp__${normalized.server}__${tool}`,
+      toolInput: args.Arguments ?? {},
+    };
+  }
   return { ok: false, reason: `unmapped AGY tool ${name || '(missing name)'}` };
 }
 
@@ -81,8 +222,10 @@ export function mapAgyToolCall(toolCall) {
  * Claude's fields are produced; raw AGY keys never cross over.
  * @param {any} agyPayload
  * @param {string} claudeEvent
+ * @param {{ serverPrefixMap?: Record<string, string> }} [options]
+ * @returns {{ ok: true, payload: Record<string, any> } | { ok: false, reason: string }}
  */
-export function translateAgyToClaude(agyPayload, claudeEvent) {
+export function translateAgyToClaude(agyPayload, claudeEvent, options = {}) {
   if (!CLAUDE_EVENTS.includes(claudeEvent)) {
     return { ok: false, reason: `unsupported Claude event ${claudeEvent}` };
   }
@@ -98,7 +241,7 @@ export function translateAgyToClaude(agyPayload, claudeEvent) {
     hook_event_name: claudeEvent,
   };
   if (claudeEvent === 'PreToolUse' || claudeEvent === 'PostToolUse') {
-    const mapped = mapAgyToolCall(payload.toolCall);
+    const mapped = mapAgyToolCall(payload.toolCall, options);
     if (!mapped.ok) return mapped;
     claude.tool_name = mapped.toolName;
     claude.tool_input = mapped.toolInput;
@@ -161,14 +304,16 @@ function outputFromClaudeJson(claudeEvent, value) {
   if (claudeEvent === 'PreToolUse') {
     if (typeof specific.permissionDecision === 'string') {
       const decision = specific.permissionDecision.toLowerCase();
-      if (decision === 'allow') return { ...(reason ? { reason } : {}), decision: 'auto_approve' };
+      // allow means "no objection": AGY's own permission rules still decide,
+      // so a Claude allow never skips an AGY ask or deny rule.
+      if (decision === 'allow') return {};
       if (decision === 'deny') return { ...(reason ? { reason } : {}), decision: 'deny' };
       if (decision === 'ask') return { ...(reason ? { reason } : {}), decision: 'ask' };
       return bridgeDeny(`unsupported permissionDecision ${specific.permissionDecision}`);
     }
     if (typeof value.decision === 'string') {
       const legacy = value.decision.toLowerCase();
-      if (legacy === 'approve') return { ...(reason ? { reason } : {}), decision: 'auto_approve' };
+      if (legacy === 'approve') return {};
       if (legacy === 'block') return { ...(reason ? { reason } : {}), decision: 'deny' };
     }
     if (typeof specific.additionalContext === 'string' && specific.additionalContext) {
@@ -254,7 +399,11 @@ function translateClaudeResultDetailed(claudeEvent, result) {
 export function translateClaudeResult(claudeEvent, result) {
   return translateClaudeResultDetailed(claudeEvent, result).output;
 }
-function scrubbedEnv(cwd) {
+/**
+ * @param {string} cwd
+ * @param {Record<string, any> | null} [entry]
+ */
+function scrubbedEnv(cwd, entry = null) {
   /** @type {Record<string, string | undefined>} */
   const env = {};
   for (const [key, value] of Object.entries(process.env)) {
@@ -262,7 +411,10 @@ function scrubbedEnv(cwd) {
     env[key] = value;
   }
   if (cwd) env.CLAUDE_PROJECT_DIR = cwd;
-  if (typeof process.env.PLUGIN_ROOT === 'string' && process.env.PLUGIN_ROOT && !env.CLAUDE_PLUGIN_ROOT) {
+  if (entry && typeof entry.plugin_root === 'string' && entry.plugin_root.trim()) {
+    env.CLAUDE_PLUGIN_ROOT = entry.plugin_root.trim();
+    env.PLUGIN_ROOT = entry.plugin_root.trim();
+  } else if (typeof process.env.PLUGIN_ROOT === 'string' && process.env.PLUGIN_ROOT && !env.CLAUDE_PLUGIN_ROOT) {
     env.CLAUDE_PLUGIN_ROOT = process.env.PLUGIN_ROOT;
   }
   return env;
@@ -281,7 +433,12 @@ function clampTimeoutSeconds(value) {
   return Math.min(Math.max(Math.floor(n), 1), 600);
 }
 
-function runCommandWithInput(command, stdinText, { cwd, timeoutMs }) {
+/**
+ * @param {string} command
+ * @param {string} stdinText
+ * @param {{ cwd: string, timeoutMs: number, entry?: Record<string, any> | null }} options
+ */
+function runCommandWithInput(command, stdinText, { cwd, timeoutMs, entry = null }) {
   const shell = shellFor();
   const win = process.platform === 'win32';
   // cmd.exe receives the command as one verbatim argument wrapped in quotes;
@@ -290,7 +447,7 @@ function runCommandWithInput(command, stdinText, { cwd, timeoutMs }) {
   const args = win ? [...shell.prefix, `"${command}"`] : [...shell.prefix, command];
   return spawnSync(shell.executable, args, {
     cwd: cwd && fs.existsSync(cwd) ? cwd : process.cwd(),
-    env: scrubbedEnv(cwd),
+    env: scrubbedEnv(cwd, entry),
     input: stdinText,
     encoding: 'utf8',
     timeout: timeoutMs,
@@ -304,6 +461,27 @@ function runCommandWithInput(command, stdinText, { cwd, timeoutMs }) {
 function validateConfigDoc(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return 'config must be a JSON object';
   if (value.version !== BRIDGE_CONFIG_VERSION) return `config version must be ${BRIDGE_CONFIG_VERSION}`;
+  if (value.server_prefix_map !== undefined) {
+    if (!value.server_prefix_map || typeof value.server_prefix_map !== 'object' || Array.isArray(value.server_prefix_map)) {
+      return 'config.server_prefix_map must be an object';
+    }
+    const entries = Object.entries(value.server_prefix_map);
+    if (entries.length > MAX_SERVER_PREFIXES) {
+      return `config.server_prefix_map exceeds maximum entries (${MAX_SERVER_PREFIXES})`;
+    }
+    for (const [prefix, replacement] of entries) {
+      if (prefix.length > MAX_SERVER_PREFIX_CHARS || !SERVER_PREFIX_KEY_RE.test(prefix) || prefix.includes('__')) {
+        return `config.server_prefix_map has invalid prefix key ${prefix}`;
+      }
+      if (
+        typeof replacement !== 'string'
+        || replacement.length > MAX_SERVER_PREFIX_CHARS
+        || (replacement !== '' && (!SERVER_PREFIX_KEY_RE.test(replacement) || replacement.includes('__')))
+      ) {
+        return `config.server_prefix_map has invalid replacement for ${prefix}`;
+      }
+    }
+  }
   if (!value.hooks || typeof value.hooks !== 'object' || Array.isArray(value.hooks)) return 'config.hooks must be an object';
   for (const [id, entry] of Object.entries(value.hooks)) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return `hook ${id} must be an object`;
@@ -311,6 +489,24 @@ function validateConfigDoc(value) {
     if (typeof entry.command !== 'string' || !entry.command.trim()) return `hook ${id} has no command`;
     if (/[\r\n]/.test(entry.command)) return `hook ${id} command must not contain line breaks`;
     if (entry.timeout !== undefined && !Number.isFinite(Number(entry.timeout))) return `hook ${id} has an invalid timeout`;
+    if (entry.matcher !== undefined) {
+      if (typeof entry.matcher !== 'string') return `hook ${id} matcher must be a string`;
+      if (/[\r\n]/.test(entry.matcher)) return `hook ${id} matcher must not contain line breaks`;
+      if (entry.matcher.length > MAX_MATCHER_CHARS) return `hook ${id} matcher exceeds maximum length`;
+      const trimmed = entry.matcher.trim();
+      if (trimmed !== '' && trimmed !== '*') {
+        try {
+          new RegExp(trimmed);
+        } catch {
+          return `hook ${id} has an invalid matcher regex`;
+        }
+      }
+    }
+    if (entry.plugin_root !== undefined) {
+      if (typeof entry.plugin_root !== 'string' || !entry.plugin_root.trim() || /[\r\n\0]/.test(entry.plugin_root)) {
+        return `hook ${id} has an invalid plugin_root`;
+      }
+    }
   }
   return null;
 }
@@ -364,13 +560,27 @@ function handleHookDetailed(stdinText, configPath, id) {
     const reason = 'AGY stdin exceeds bound';
     return { output: errorOutput(entry.event, reason), error: reason };
   }
-  const translated = translateAgyToClaude(agyPayload, entry.event);
+  const translateOpts = read.config.server_prefix_map !== undefined
+    ? { serverPrefixMap: read.config.server_prefix_map }
+    : {};
+  const translated = translateAgyToClaude(agyPayload, entry.event, translateOpts);
   if (!translated.ok) return { output: errorOutput(entry.event, translated.reason), error: translated.reason };
+  if ((entry.event === 'PreToolUse' || entry.event === 'PostToolUse') && entry.matcher !== undefined) {
+    let matched = false;
+    try {
+      matched = matchesClaudeMatcher(entry.matcher, translated.payload.tool_name);
+    } catch {
+      const reason = `invalid matcher regex for hook ${String(id)}`;
+      return { output: errorOutput(entry.event, reason), error: reason };
+    }
+    if (!matched) return { output: {}, error: null };
+  }
   const timeoutSeconds = clampTimeoutSeconds(entry.timeout);
   const cwd = translated.payload.cwd || process.cwd();
   const res = runCommandWithInput(entry.command, JSON.stringify(translated.payload), {
     cwd,
     timeoutMs: timeoutSeconds * 1000,
+    entry,
   });
   if (res.error && /** @type {any} */ (res.error).code === 'ETIMEDOUT') {
     const reason = 'Claude hook timed out';
@@ -409,8 +619,28 @@ export function selfTest() {
       return t.ok && t.payload.tool_name === 'Read' && t.payload.tool_input.file_path === 'x' && !('workspacePaths' in t.payload);
     },
     () => {
+      const mapped = mapAgyToolCall({ name: 'call_mcp_tool', args: { ServerName: 'payments', ToolName: 'charge', Arguments: { path: '/x' } } });
+      return mapped.ok && mapped.toolName === 'mcp__payments__charge' && mapped.toolInput.path === '/x';
+    },
+    () => {
+      const mapped = mapAgyToolCall({ name: 'call_mcp_tool', args: { ServerName: 'claude-user_payments', ToolName: 'charge', Arguments: {} } });
+      const matcher = '^mcp__(?:plugin_)?(?:payments|billing).*$';
+      return mapped.ok && mapped.toolName === 'mcp__payments__charge' && matchesClaudeMatcher(matcher, mapped.toolName);
+    },
+    () => {
+      const matcher = '^mcp__(?:plugin_)?(?:payments|billing).*$';
+      return matchesClaudeMatcher(matcher, 'mcp__payments__charge')
+        && !matchesClaudeMatcher(matcher, 'mcp__github__list_issues');
+    },
+    () => {
+      const web = mapAgyToolCall({ name: 'search_web', args: { query: 'example domain' } });
+      const agent = mapAgyToolCall({ name: 'invoke_subagent', args: { Prompt: 'Inspect files', Role: 'Helper', TypeName: 'research' } });
+      return web.ok && web.toolName === 'WebSearch' && web.toolInput.query === 'example domain'
+        && agent.ok && agent.toolName === 'Agent' && agent.toolInput.subagent_type === 'research';
+    },
+    () => {
       const out = translateClaudeResult('PreToolUse', { status: 0, stdout: JSON.stringify({ hookSpecificOutput: { permissionDecision: 'allow' } }) });
-      return out.decision === 'auto_approve';
+      return out.decision === undefined;
     },
     () => translateClaudeResult('PreToolUse', { status: 2, stderr: 'no' }).decision === 'deny',
     () => translateClaudeResult('PreToolUse', { status: 0, stdout: '{bad' }).decision === 'deny',
@@ -424,7 +654,7 @@ export function selfTest() {
           timeoutMs: 10000,
         });
         const out = translateClaudeResult('PreToolUse', { status: res.status, stdout: res.stdout, stderr: res.stderr, error: res.error || null });
-        return out.decision === 'auto_approve';
+        return out.decision === undefined;
       } finally {
         try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
       }

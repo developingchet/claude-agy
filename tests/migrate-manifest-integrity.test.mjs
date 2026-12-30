@@ -272,6 +272,45 @@ test('a manifest key path that is not a file or holds no key is refused before a
   });
 });
 
+test('clean apply leaves zero unverified records and sync clears all unverified records when files match', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    migrate(fx);
+    const freshCheck = cli(fx, ['--sync', '--check', '--json']);
+    assert.equal(freshCheck.code, 0, freshCheck.stdout);
+    assert.equal(freshCheck.json.in_sync, true);
+    assert.equal(freshCheck.json.manifest_integrity, 'verified');
+    assert.equal(freshCheck.json.unverified_records, 0);
+    const freshManifest = readManifest(fx);
+    assert.equal(freshManifest.created_files.some((r) => r.unverified === true), false);
+    assert.equal(freshManifest.modified_files.some((r) => r.unverified === true), false);
+    assert.equal(freshManifest.workspace_mcp_servers.some((r) => r.unverified === true), false);
+    assert.equal(freshManifest.backups.some((r) => r.unverified === true), false);
+
+    // Strip the MAC to simulate a manifest written before signing. Every file
+    // already matches disk (both text files and copied skills), so one sync
+    // apply must reverify every record and leave zero unverified records.
+    forge(fx, (m) => { delete m.integrity; });
+    const dry = cli(fx, ['--sync', '--json']);
+    assert.equal(dry.code, 0, dry.stdout);
+    assert.equal(dry.json.manifest_integrity, 'unverified');
+    const reverifiedTargets = dry.json.sync.reverified.map((r) => path.resolve(r.target));
+    assert.ok(reverifiedTargets.includes(skillDest(fx)), 'copied unchanged skill must be reverified');
+    assert.ok(
+      reverifiedTargets.some((t) => path.basename(t) === 'plugin.json'),
+      'unchanged plugin.json must be reverified'
+    );
+    const applied = cli(fx, ['--sync', '--apply', '--plan-id', dry.json.plan_id]);
+    assert.equal(applied.code, 0, applied.stdout);
+
+    const after = cli(fx, ['--sync', '--check', '--json']);
+    assert.equal(after.code, 0, after.stdout);
+    assert.equal(after.json.in_sync, true);
+    assert.equal(after.json.manifest_integrity, 'verified');
+    assert.equal(after.json.unverified_records, 0);
+  });
+});
+
 test('the manifest key path follows the platform state directory and must lie outside the AGY profile', async () => {
   const linux = (home, env) => resolveManifestKeyPath(home, { platform: 'linux', env });
   assert.equal(linux({ homeDir: '/h', homeOverridden: false }, { XDG_STATE_HOME: '/s' }), '/s/claude-agy/migrate/manifest.key');

@@ -226,8 +226,8 @@ export function planCredentialsAndSessions(ctx) {
  * Custom agents (~/.claude/agents/*.md) — opt-in via --include-agents (--agents-mode convert|link)
  */
 export function planCustomAgents(ctx) {
-  const { claudeDirReal, claudeUserPluginDir, deferredRepoStayAgents, denySetLower,
-    effectiveAgentsMode, flags, options, parity, paths, skillReferences, skippedDenied,
+  const { agentDecisions, claudeDirReal, claudeUserPluginDir, deferredRepoStayAgents, denySetLower,
+    effectiveAgentsMode, existingAgyAgentNames, flags, options, parity, paths, skillReferences, skippedDenied,
     stageJsonArrayPointer, stageTextFile, staysBehind, usedUserAgentSlugs, warnings, youCheck } = ctx;
   const agentsDir = path.join(paths.claudeDir, 'agents');
   const stayingAgentPaths = [...deferredRepoStayAgents];
@@ -263,6 +263,8 @@ export function planCustomAgents(ctx) {
       } else if (effectiveAgentsMode === 'link') {
         const droppedLowerMap = new Map(AGENT_DROPPED_FIELDS.map((f) => [f.toLowerCase(), f]));
         const foundIgnoredFields = new Set();
+        /** @type {string[]} */
+        const duplicateAgentExcludes = [];
         let nonDeniedCount = 0;
 
         for (const af of mdAgentFiles) {
@@ -275,6 +277,18 @@ export function planCustomAgents(ctx) {
               name: relNoExt,
               source: af.source,
               reason: 'Excluded via self-delegation / recursive-import denylist.',
+            });
+            continue;
+          }
+          const existingLoc = existingAgyAgentNames ? existingAgyAgentNames.get(baseSlug.toLowerCase()) : null;
+          if (existingLoc) {
+            duplicateAgentExcludes.push(relNoExt, path.basename(af.relPath));
+            staysBehind.push({
+              category: 'agent_already_in_agy',
+              name: relNoExt,
+              source: af.source,
+              existing_location: existingLoc,
+              reason: `Agent "${relNoExt}" is already natively discovered by AGY in ${existingLoc}; excluded from agents.json to avoid duplicate entries.`,
             });
             continue;
           }
@@ -303,7 +317,8 @@ export function planCustomAgents(ctx) {
             agentsDir,
             'custom_agents_link',
             `Register live Claude custom agents directory (${posixAgentsDir}) in agents.json with self-delegation exclude list (zero copy)`,
-            'agents_json'
+            'agents_json',
+            duplicateAgentExcludes
           );
           if (ptrStatus === 'planned') parity.agents.planned += nonDeniedCount;
           else parity.agents.unchanged += nonDeniedCount;
@@ -322,6 +337,17 @@ export function planCustomAgents(ctx) {
             });
             continue;
           }
+          const existingLoc = existingAgyAgentNames ? existingAgyAgentNames.get(baseSlug.toLowerCase()) : null;
+          if (existingLoc) {
+            staysBehind.push({
+              category: 'agent_already_in_agy',
+              name: relNoExt,
+              source: af.source,
+              existing_location: existingLoc,
+              reason: `Agent "${relNoExt}" is already natively discovered by AGY in ${existingLoc}; skipped copying into claude-user to avoid duplicate entries.`,
+            });
+            continue;
+          }
           const { slug: finalSlug, collided } = allocateUniqueSlug(baseSlug, usedUserAgentSlugs);
           if (collided) {
             warnings.push({
@@ -336,7 +362,7 @@ export function planCustomAgents(ctx) {
             af.source,
             warnings,
             youCheck,
-            { skillReferences }
+            { skillReferences, agentDecisions, category: 'custom_agent' }
           );
           if (!converted) continue;
           flags.needsClaudeUserPlugin = true;

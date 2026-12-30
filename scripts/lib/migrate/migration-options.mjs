@@ -76,8 +76,8 @@ export function recordMigrationOptions(manifest, recorded) {
   if (previous && !deepEqual(previous, recorded)) {
     const previousProjects = Array.isArray(previous.projects) ? previous.projects : [];
     const recordedProjects = Array.isArray(recorded.projects) ? recorded.projects : [];
-    const { projects: _previousProjects, ...previousScope } = previous;
-    const { projects: _recordedProjects, ...recordedScope } = recorded;
+    const { projects: _previousProjects, apply_permissions: _previousPerms, ...previousScope } = previous;
+    const { projects: _recordedProjects, apply_permissions: _recordedPerms, ...recordedScope } = recorded;
     const expandedProjectsOnly = deepEqual(previousScope, recordedScope)
       && previousProjects.every((project) => recordedProjects.includes(project));
     if (!expandedProjectsOnly) {

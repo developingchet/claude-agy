@@ -7,7 +7,9 @@ import path from 'node:path';
 
 import {
   AGENT_DROPPED_FIELDS,
+  AGENT_FIELD_DROP_REASONS,
   AGENT_MODEL_MAP,
+  AGENT_TOOL_DROP_REASONS,
   AGENT_TOOL_MAP,
   AGY_RULE_MAX_BYTES,
 } from './constants.mjs';
@@ -117,6 +119,30 @@ export function resolveAgentSkillReferences(references, knownSkillNames, warning
 }
 
 /**
+ * Explain why a Claude agent tool entry has no AGY subagent equivalent.
+ * @param {string} rawTool
+ * @returns {string}
+ */
+export function explainDroppedAgentTool(rawTool) {
+  if (Object.prototype.hasOwnProperty.call(AGENT_TOOL_DROP_REASONS, rawTool)) {
+    return AGENT_TOOL_DROP_REASONS[rawTool];
+  }
+  if (/^(?:Agent|Task)\(/.test(rawTool)) {
+    return 'Scoped Claude subagent allowlist cannot be narrowed in AGY invoke_subagent without widening access.';
+  }
+  if (/^Workflow\(/.test(rawTool)) {
+    return 'Scoped Claude Workflow tool has no AGY subagent tool equivalent.';
+  }
+  if (/^mcp__/.test(rawTool)) {
+    return 'Claude MCP tool restriction has no AGY subagent tools entry.';
+  }
+  if (/^[A-Za-z0-9_-]+:[A-Za-z0-9_:-]+$/.test(rawTool)) {
+    return 'Claude plugin or namespaced tool has no AGY subagent tool equivalent.';
+  }
+  return 'No AGY subagent tool equivalent.';
+}
+
+/**
  * Translate a Claude Code agent into an AGY subagent, or return null when its
  * tool restriction cannot be carried over: AGY gives an agent without a
  * `tools` field its default tools, so an agent whose listed tools have no
@@ -126,7 +152,7 @@ export function resolveAgentSkillReferences(references, knownSkillNames, warning
  * @param {string} sourcePath
  * @param {object[]} warnings
  * @param {object[]} [youCheck]
- * @param {{ skillReferences?: any[], knownSkills?: Set<string> }} [options]
+ * @param {{ skillReferences?: any[], knownSkills?: Set<string>, agentDecisions?: any[], category?: string }} [options]
  */
 export function convertCustomAgentMarkdown(slug, rawContent, sourcePath, warnings, youCheck = [], options = {}) {
   const normalized = stripBom(rawContent);
@@ -134,6 +160,20 @@ export function convertCustomAgentMarkdown(slug, rawContent, sourcePath, warning
 
   const agentName = extractYamlScalar(parsed, 'name') || slug;
   const description = extractYamlScalar(parsed, 'description') || `Migrated from Claude Code custom agent ${agentName}.`;
+  const decisionList = Array.isArray(options.agentDecisions) ? options.agentDecisions : null;
+  const decisionCategory = typeof options.category === 'string' && options.category ? options.category : 'custom_agent';
+  const recordDecision = (kind, item, decision, reason) => {
+    if (!decisionList) return;
+    decisionList.push({
+      agent: agentName,
+      source: sourcePath,
+      category: decisionCategory,
+      kind,
+      item,
+      decision,
+      reason,
+    });
+  };
 
   // Map tools. `*` stands for every tool, like leaving the field out.
   const listedTools = extractYamlStringList(parsed, 'tools');
@@ -151,15 +191,21 @@ export function convertCustomAgentMarkdown(slug, rawContent, sourcePath, warning
         mappedTools.push(mapped);
       }
     } else {
+      const reason = explainDroppedAgentTool(rawTool);
+      recordDecision('tool', rawTool, 'drop', reason);
       warnings.push({
         category: 'agent_tool',
         target: sourcePath,
-        message: `Custom agent "${agentName}" dropped unknown/unmapped Claude tool "${rawTool}".`,
+        message: `Custom agent "${agentName}" dropped unknown/unmapped Claude tool "${rawTool}": ${reason}`,
       });
     }
   }
 
   if (restrictsTools && mappedTools.length === 0) {
+    const reason = rawTools.length > 0
+      ? `Limited to tools AGY has no equivalent for (${rawTools.join(', ')}); without a tools list AGY would grant default tools.`
+      : 'Declares an empty tools list; without a tools list AGY would grant default tools.';
+    recordDecision('agent_skipped', agentName, 'skip_agent', reason);
     const item = {
       category: 'agent_tools_unmapped',
       target: sourcePath,
@@ -170,14 +216,23 @@ export function convertCustomAgentMarkdown(slug, rawContent, sourcePath, warning
     return null;
   }
 
-  // Map model
+  // Map model (short aliases plus standard Claude family model IDs).
   const rawModel = extractYamlScalar(parsed, 'model');
+  /** @type {string | null} */
   let mappedModel = null;
   if (rawModel) {
     const lowerModel = rawModel.toLowerCase();
     if (Object.prototype.hasOwnProperty.call(AGENT_MODEL_MAP, lowerModel)) {
       mappedModel = AGENT_MODEL_MAP[lowerModel];
+    } else if (/^claude-(?:opus-|(?:\d+(?:[.-]\d+)*)-opus(?:-|$))/.test(lowerModel)) {
+      mappedModel = AGENT_MODEL_MAP.opus;
+    } else if (/^claude-(?:haiku-|(?:\d+(?:[.-]\d+)*)-haiku(?:-|$))/.test(lowerModel)) {
+      mappedModel = AGENT_MODEL_MAP.haiku;
+    } else if (/^claude-(?:sonnet-|(?:\d+(?:[.-]\d+)*)-sonnet(?:-|$))/.test(lowerModel)) {
+      mappedModel = AGENT_MODEL_MAP.sonnet;
     } else {
+      const reason = `Model ID "${rawModel}" is not in the Claude-to-AGY model alias map; AGY will inherit its default model.`;
+      recordDecision('model', rawModel, 'omit_model', reason);
       warnings.push({
         category: 'agent_model',
         target: sourcePath,
@@ -216,10 +271,12 @@ export function convertCustomAgentMarkdown(slug, rawContent, sourcePath, warning
     const canonical = droppedLowerMap.get(key.toLowerCase());
     if (canonical && !emittedDropped.has(canonical)) {
       emittedDropped.add(canonical);
+      const reason = AGENT_FIELD_DROP_REASONS[canonical] || 'Unsupported Claude-only frontmatter field.';
+      recordDecision('field', canonical, 'drop', reason);
       warnings.push({
         category: 'agent_field',
         target: sourcePath,
-        message: `Custom agent "${agentName}" dropped unsupported Claude-only field "${canonical}" during AGY translation.`,
+        message: `Custom agent "${agentName}" dropped unsupported Claude-only field "${canonical}" during AGY translation: ${reason}`,
       });
     }
   }

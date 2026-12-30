@@ -78,11 +78,13 @@ function resolveSyncOptions(options, manifest, paths) {
     });
   }
   const applyPermissions = explicitPermissions ? options.applyPermissions : 'off';
+  const recordedApplyPermissions = explicitPermissions ? options.applyPermissions : restored.applyPermissions;
+  const recordedOptions = { ...restored, applyPermissions: recordedApplyPermissions };
   return {
     ok: /** @type {const} */ (true),
-    options: { ...options, ...restored, applyPermissions },
+    options: { ...options, ...restored, applyPermissions, notesApplyPermissions: recordedApplyPermissions },
     source: 'manifest',
-    record: pickMigrationOptions(restored),
+    record: pickMigrationOptions(recordedOptions),
     notes,
   };
 }
@@ -139,12 +141,13 @@ function bindEntryTargets(expected, entries, pruneOperations = null) {
   }
 }
 
-function syncHashPayload(recorded, operations, expected, trust, selectedGroups) {
+function syncHashPayload(recorded, operations, expected, trust, selectedGroups, effectiveApplyPermissions) {
   return {
     mode: 'sync',
     manifest_integrity: trust.status,
     unverified_records: trust.unverifiedRecords,
     migration_options: recorded,
+    effective_apply_permissions: effectiveApplyPermissions,
     sync_selection: selectedGroups,
     files_to_write: operations.files_to_write.map((f) => ({
       path: f.path, action: f.action, content: f.content, containment_root: f.containment_root || null,
@@ -394,7 +397,7 @@ export function buildSyncPlan(options = {}) {
   });
 
   const takeSource = new Set((options.takeSource || []).map((p) => normalizePathForCompare(p)));
-  const files = classifyFileWrites(base.operations, index.tracked, takeSource, base.paths);
+  const files = classifyFileWrites(base.operations, index.tracked, takeSource, base.paths, base.unchanged_files || []);
   const unusedTake = (options.takeSource || []).filter((p) => !files.takenSources.has(normalizePathForCompare(p)));
   if (unusedTake.length > 0) {
     return refuse(`--take-source names no destination that --sync reports as an edited or foreign file: ${unusedTake.join(', ')}`);
@@ -443,6 +446,7 @@ export function buildSyncPlan(options = {}) {
     json_entry_removals: prune.json_entry_removals,
     permission_merges: entries.permissionMerges,
     permission_rule_removals: prune.permission_rule_removals,
+    guarded_mcp_matchers: base.operations?.guarded_mcp_matchers || [],
     native_plugin_imports: [],
     agents_md_appends: entries.agentsMdAppends,
     agents_line_removals: prune.agents_line_removals,
@@ -451,7 +455,7 @@ export function buildSyncPlan(options = {}) {
     reverified: files.reverified,
   };
   const recorded = pickMigrationOptions(syncOptions);
-  const planId = computePlanId(syncHashPayload(recorded, operations, expected, trust, selection.selectedGroups));
+  const planId = computePlanId(syncHashPayload(resolved.record, operations, expected, trust, selection.selectedGroups, syncOptions.applyPermissions));
   const report = {
     ...files.report,
     added: [
@@ -485,8 +489,9 @@ export function buildSyncPlan(options = {}) {
     selection,
     sync_selection: selectionReport,
     flags_source: resolved.source,
-    migration_flags: recorded,
+    migration_flags: resolved.record,
     record_options: resolved.record,
+    agent_decisions: base.agent_decisions || [],
     plan_repos: base.resolved_repos || [],
     operations,
     expected_hashes: expected,

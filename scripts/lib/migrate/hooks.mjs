@@ -29,8 +29,7 @@ const AGY_EVENT_ORDER = Object.freeze([
 // before any name it contains.
 const CLAUDE_TOOL_ENTRIES = Object.entries(AGENT_TOOL_MAP).sort((a, b) => b[0].length - a[0].length);
 const PLAIN_ALTERNATION_RE = /^[A-Za-z0-9_|\-\s]+$/;
-const MCP_SERVER_TOOL_RE = /^mcp__([A-Za-z0-9_-]+)__([A-Za-z0-9_-]+)$/;
-const MCP_SERVER_RE = /^mcp__([A-Za-z0-9_-]+)$/;
+const MCP_NAME_RE = /(?<![A-Za-z0-9_])mcp__/;
 
 /** @param {string} text */
 function escapeRegExp(text) {
@@ -42,52 +41,141 @@ function escapeRegExp(text) {
  * @param {string} category
  * @param {string} target
  * @param {string} message
+ * @param {Record<string, any> | null} [meta]
  */
-function warn(warnings, category, target, message) {
-  warnings.push({ category, target, message });
-}
-
-// AGY names the standard MCP tool call_mcp_tool and eager tools
-// mcp_<server>_<tool>; Claude names them mcp__<server>__<tool>.
-/** @param {string} token @returns {string | null} */
-function mcpTokenToAgy(token) {
-  const exact = MCP_SERVER_TOOL_RE.exec(token);
-  if (exact) return `(?:call_mcp_tool|mcp_${exact[1]}_${exact[2]})`;
-  const server = MCP_SERVER_RE.exec(token);
-  if (server) return `(?:call_mcp_tool|mcp_${server[1]}_.*)`;
-  return null;
+function warn(warnings, category, target, message, meta = null) {
+  const entry = { category, target, message };
+  if (meta && typeof meta === 'object') {
+    for (const [key, value] of Object.entries(meta)) {
+      if (value !== undefined && value !== null && value !== '') entry[key] = value;
+    }
+  }
+  warnings.push(entry);
 }
 
 /**
- * @param {string} text
- * @param {((count: number) => void) | undefined} [onTranslate]
+ * Split a regex expression on top-level `|` characters, ignoring escaped
+ * characters, character classes `[...]`, and nested groups `(...)`.
+ * @param {string} expr
+ * @returns {string[]}
+ */
+function splitTopLevelAlternation(expr) {
+  const parts = [];
+  let current = '';
+  let depth = 0;
+  let inClass = false;
+  for (let i = 0; i < expr.length; i += 1) {
+    const ch = expr[i];
+    if (ch === '\\' && i + 1 < expr.length) {
+      current += ch + expr[i + 1];
+      i += 1;
+      continue;
+    }
+    if (inClass) {
+      if (ch === ']') inClass = false;
+      current += ch;
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      current += ch;
+      continue;
+    }
+    if (ch === '(') {
+      depth += 1;
+      current += ch;
+      continue;
+    }
+    if (ch === ')') {
+      if (depth > 0) depth -= 1;
+      current += ch;
+      continue;
+    }
+    if (ch === '|' && depth === 0) {
+      parts.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  parts.push(current);
+  return parts;
+}
+
+/**
+ * If `expr` is a single parenthesized group (or non-capturing group `(?:...)`)
+ * spanning its entire length, return its inner text; otherwise null.
+ * @param {string} expr
+ * @returns {string | null}
+ */
+function unwrapOuterGroup(expr) {
+  if (!expr.startsWith('(') || !expr.endsWith(')')) return null;
+  let depth = 0;
+  let inClass = false;
+  for (let i = 0; i < expr.length; i += 1) {
+    const ch = expr[i];
+    if (ch === '\\' && i + 1 < expr.length) {
+      i += 1;
+      continue;
+    }
+    if (inClass) {
+      if (ch === ']') inClass = false;
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0 && i < expr.length - 1) return null;
+    }
+  }
+  if (depth !== 0) return null;
+  return expr.startsWith('(?:') ? expr.slice(3, -1) : expr.slice(1, -1);
+}
+
+/**
+ * Recursively flatten an anchored branch (without surrounding `^`/`$`) into
+ * alternative sub-branches when it wraps an alternation group.
+ * @param {string} expr
+ * @returns {string[]}
+ */
+function flattenBranches(expr) {
+  const inner = unwrapOuterGroup(expr);
+  if (inner !== null) {
+    return splitTopLevelAlternation(inner).flatMap((part) => flattenBranches(part));
+  }
+  const parts = splitTopLevelAlternation(expr);
+  if (parts.length > 1) return parts.flatMap((part) => flattenBranches(part));
+  return [expr];
+}
+
+/**
+ * Translate a single non-MCP regex branch by replacing known Claude tool names.
+ * @param {string} branch
  * @returns {string}
  */
-function translateMcpRegex(text, onTranslate) {
-  let out = text;
-  let count = 0;
-  /** @param {RegExp} pattern @param {(...args: any[]) => string} replacer */
-  const replace = (pattern, replacer) => {
-    out = out.replace(pattern, (...args) => {
-      count += 1;
-      return replacer(...args);
-    });
-  };
-  replace(/(?<![A-Za-z0-9_])(?:mcp__\.\*|mcp__\.\+)/g, () => '(?:call_mcp_tool|mcp_.*)');
-  replace(/(?<![A-Za-z0-9_])mcp__([A-Za-z0-9_-]+)__(?:\.\*|\.\+|\*)/g, (_m, srv) => `(?:call_mcp_tool|mcp_${srv}_.*)`);
-  replace(/(?<![A-Za-z0-9_])mcp__([A-Za-z0-9_-]+)__([A-Za-z0-9_-]+)/g, (_m, srv, tool) => `(?:call_mcp_tool|mcp_${srv}_${tool})`);
-  replace(/(?<![A-Za-z0-9_])mcp__([A-Za-z0-9_-]+)(?![A-Za-z0-9_-])/g, (_m, srv) => `(?:call_mcp_tool|mcp_${srv}_.*)`);
-  if (count > 0 && onTranslate) onTranslate(count);
+function replaceClaudeTools(branch) {
+  let out = branch;
+  for (const [claudeName, agyName] of CLAUDE_TOOL_ENTRIES) {
+    out = out.replace(new RegExp(`\\b${escapeRegExp(claudeName)}\\b`, 'g'), agyName);
+  }
   return out;
 }
 
 /**
  * Translate a Claude tool-name matcher regex into AGY's tool names.
+ * AGY routes every MCP tool invocation through `call_mcp_tool`, so any MCP
+ * branch collapses to `call_mcp_tool` (filtering by server/tool name happens
+ * inside `hook-bridge.mjs` using the original Claude matcher).
  * @param {unknown} rawMatcher
  * @param {object[]} warnings
  * @param {string} targetLabel
+ * @param {Record<string, any> | null} [meta]
  */
-export function translateHookMatcher(rawMatcher, warnings, targetLabel) {
+export function translateHookMatcher(rawMatcher, warnings, targetLabel, meta = null) {
   if (typeof rawMatcher !== 'string') return rawMatcher;
   const matcher = rawMatcher.trim();
   if (matcher === '' || matcher === '*') return matcher;
@@ -96,7 +184,7 @@ export function translateHookMatcher(rawMatcher, warnings, targetLabel) {
     const mapped = [];
     const seen = new Set();
     let mcpChanged = false;
-    let unknown = [];
+    const unknown = [];
     for (const rawToken of matcher.split('|').map((t) => t.trim()).filter(Boolean)) {
       let token = rawToken;
       if (token === '*') {
@@ -104,13 +192,8 @@ export function translateHookMatcher(rawMatcher, warnings, targetLabel) {
       } else if (Object.prototype.hasOwnProperty.call(AGENT_TOOL_MAP, token)) {
         token = AGENT_TOOL_MAP[token];
       } else if (token.startsWith('mcp__')) {
-        const viaPattern = mcpTokenToAgy(token);
-        if (viaPattern) {
-          token = viaPattern;
-          mcpChanged = true;
-        } else {
-          unknown.push(rawToken);
-        }
+        token = 'call_mcp_tool';
+        mcpChanged = true;
       } else {
         unknown.push(rawToken);
       }
@@ -121,30 +204,66 @@ export function translateHookMatcher(rawMatcher, warnings, targetLabel) {
     }
     for (const name of unknown) {
       warn(warnings, 'hooks_matcher_unknown', targetLabel,
-        `Claude hook matcher tool "${name}" has no AGY equivalent and was left as written; AGY matches its own tool names, so it will not match.`);
+        `Claude hook matcher tool "${name}" has no AGY equivalent and was left as written; AGY matches its own tool names, so it will not match.`,
+        meta);
     }
     if (mcpChanged) {
       warn(warnings, 'hooks_matcher_mcp', targetLabel,
-        `Claude MCP matcher "${matcher}" was translated to "${mapped.join('|')}": Claude names MCP tools mcp__<server>__<tool>, while AGY uses call_mcp_tool and eager names mcp_<server>_<tool>. Review this matcher.`);
+        `Claude MCP matcher "${matcher}" was translated to "${mapped.join('|')}": AGY sends every MCP call as call_mcp_tool; the original matcher is kept in hook-bridge.json so the bridge filters by server and tool name.`,
+        meta);
     }
     return mapped.join('|');
   }
 
-  // A regular expression. Replace every name AGY knows and keep the rest of
-  // the expression; AGY's tool names and regex matching differ from Claude's.
-  let out = translateMcpRegex(matcher, (count) => {
-    warn(warnings, 'hooks_matcher_mcp', targetLabel,
-      `Claude MCP matcher "${matcher}" was translated mechanically (${count} MCP pattern(s)): AGY uses call_mcp_tool and eager names mcp_<server>_<tool>. Review the regex.`);
-  });
-  for (const [claudeName, agyName] of CLAUDE_TOOL_ENTRIES) {
-    out = out.replace(new RegExp(`\\b${escapeRegExp(claudeName)}\\b`, 'g'), agyName);
+  // Regular expression matcher. Split top-level alternatives so MCP branches
+  // collapse cleanly to `call_mcp_tool` without generating dead `mcp_*` names.
+  const topBranches = splitTopLevelAlternation(matcher);
+  const allAnchored = topBranches.length > 0 && topBranches.every((b) => b.startsWith('^') && b.endsWith('$'));
+  const workBranches = allAnchored
+    ? topBranches.flatMap((b) => flattenBranches(b.slice(1, -1)))
+    : topBranches;
+
+  const deduped = [];
+  const seen = new Set();
+  let mcpCount = 0;
+  let toolChanged = false;
+  for (const branch of workBranches) {
+    let translated;
+    if (MCP_NAME_RE.test(branch)) {
+      translated = 'call_mcp_tool';
+      mcpCount += 1;
+    } else {
+      translated = replaceClaudeTools(branch);
+      if (translated !== branch) toolChanged = true;
+    }
+    if (!seen.has(translated)) {
+      seen.add(translated);
+      deduped.push(translated);
+    }
   }
-  if (out !== matcher) {
+
+  let out;
+  if (deduped.length === 1 && deduped[0] === 'call_mcp_tool') {
+    out = 'call_mcp_tool';
+  } else if (allAnchored) {
+    out = deduped.length === 1 ? `^${deduped[0]}$` : `^(?:${deduped.join('|')})$`;
+  } else {
+    out = deduped.join('|');
+  }
+
+  if (mcpCount > 0) {
+    warn(warnings, 'hooks_matcher_mcp', targetLabel,
+      `Claude MCP matcher "${matcher}" was translated to "${out}" (${mcpCount} MCP branch(es)): AGY sends every MCP call as call_mcp_tool; the original matcher is kept in hook-bridge.json so the bridge filters by server and tool name.`,
+      meta);
+  }
+  if (toolChanged || mcpCount > 0) {
     warn(warnings, 'hooks_matcher_regex', targetLabel,
-      `Claude hook matcher regex "${matcher}" was translated mechanically to "${out}". AGY matches a different tool-name set, so review the regex and the tool names.`);
+      `Claude hook matcher regex "${matcher}" was translated mechanically to "${out}". AGY matches a different tool-name set, so review the regex and the tool names.`,
+      meta);
   } else {
     warn(warnings, 'hooks_matcher_regex', targetLabel,
-      `Claude hook matcher regex "${matcher}" names no tool AGY knows and was kept as written; AGY matches its own tool names.`);
+      `Claude hook matcher regex "${matcher}" names no tool AGY knows and was kept as written; AGY matches its own tool names.`,
+      meta);
   }
   return out;
 }
@@ -182,16 +301,22 @@ function normalizeHandler(handler, warnings, targetLabel) {
  * original command.
  */
 export function createHookBridge() {
-  /** @type {Record<string, { event: string, command: string, timeout?: number }>} */
+  /** @type {Record<string, { event: string, command: string, matcher?: string, plugin_root?: string, timeout?: number }>} */
   const entries = {};
   let count = 0;
   return {
     entries,
-    register(event, command, timeout) {
+    register(event, command, timeout, opts = {}) {
       count += 1;
       const id = `hook-${count}`;
-      /** @type {{ event: string, command: string, timeout?: number }} */
+      /** @type {{ event: string, command: string, matcher?: string, plugin_root?: string, timeout?: number }} */
       const entry = { event, command };
+      if (typeof opts.matcher === 'string' && opts.matcher.trim() !== '') {
+        entry.matcher = opts.matcher.trim();
+      }
+      if (typeof opts.pluginRoot === 'string' && opts.pluginRoot.trim() !== '') {
+        entry.plugin_root = opts.pluginRoot.trim();
+      }
       const seconds = Number(timeout);
       if (Number.isFinite(seconds) && seconds > 0) entry.timeout = Math.floor(seconds);
       entries[id] = entry;
@@ -207,11 +332,20 @@ export function createHookBridge() {
  * @param {{ entries: Record<string, any> } | null | undefined} bridge
  * @param {string} label
  * @param {'user' | 'project' | 'plugin'} [scope]
+ * @param {{ serverPrefixMap?: Record<string, string> }} [options]
  */
-export function stageHookBridgeFiles({ stageTextFile }, targetDir, bridge, label, scope = 'user') {
+export function stageHookBridgeFiles({ stageTextFile }, targetDir, bridge, label, scope = 'user', options = {}) {
   const entries = bridge && bridge.entries ? bridge.entries : {};
   if (Object.keys(entries).length === 0) return { files: 0, changed: false };
   const prefix = scope === 'plugin' ? 'plugin_' : scope === 'project' ? 'project_' : '';
+  const rawPrefixMap = options && options.serverPrefixMap && typeof options.serverPrefixMap === 'object'
+    ? options.serverPrefixMap
+    : { 'claude-user_': '' };
+  /** @type {Record<string, string>} */
+  const serverPrefixMap = {};
+  for (const key of Object.keys(rawPrefixMap).sort()) {
+    serverPrefixMap[key] = rawPrefixMap[key];
+  }
   let changed = false;
   const source = fs.readFileSync(HOOK_BRIDGE_SCRIPT_PATH, 'utf8');
   const scriptStatus = stageTextFile(
@@ -223,7 +357,7 @@ export function stageHookBridgeFiles({ stageTextFile }, targetDir, bridge, label
   if (scriptStatus !== 'unchanged') changed = true;
   const configStatus = stageTextFile(
     path.join(targetDir, 'hook-bridge.json'),
-    `${JSON.stringify({ version: 1, hooks: entries }, null, 2)}\n`,
+    `${JSON.stringify({ version: 1, server_prefix_map: serverPrefixMap, hooks: entries }, null, 2)}\n`,
     `${prefix}hook_bridge_config`,
     `Write the hook bridge command map for ${label}`
   );
@@ -237,11 +371,14 @@ export function stageHookBridgeFiles({ stageTextFile }, targetDir, bridge, label
  * @param {Array<{ source: string, hooks: Record<string, any> }>} rawHooksSources
  * @param {object[]} warnings
  * @param {string} targetLabel
- * @param {{ hookId?: string, bridge?: { register(event: string, command: string, timeout?: any): string } | null }} [options]
+ * @param {{ hookId?: string, pluginRoot?: string, bridge?: { register(event: string, command: string, timeout?: any, opts?: { matcher?: string, pluginRoot?: string }): string } | null }} [options]
  * @returns {{ mapped: Record<string, any> | null, unmapped: Record<string, any> | null, convertedCount: number, unmappedCount: number }}
  */
 export function convertHooksObject(rawHooksSources, warnings, targetLabel, options = {}) {
   const hookId = options.hookId || 'claude-user';
+  const pluginRoot = typeof options.pluginRoot === 'string' && options.pluginRoot.trim()
+    ? options.pluginRoot.trim()
+    : undefined;
   /** @type {Map<string, any[]>} */
   const mappedEvents = new Map();
   /** @type {Record<string, any[]>} */
@@ -271,6 +408,10 @@ export function convertHooksObject(rawHooksSources, warnings, targetLabel, optio
         }
 
         const bridge = options.bridge || null;
+        const isToolEvent = TOOL_EVENT_NAMES.has(agyEvent);
+        const rawMatcher = isToolEvent
+          ? (typeof rawEntry.matcher === 'string' ? rawEntry.matcher : '*')
+          : undefined;
         const normalizedHandlers = handlers.map((handler) => {
           const copy = normalizeHandler(handler, warnings, targetLabel);
           if (
@@ -279,15 +420,35 @@ export function convertHooksObject(rawHooksSources, warnings, targetLabel, optio
             && typeof copy.command === 'string'
             && copy.command.trim()
           ) {
-            const id = bridge.register(eventName, copy.command, copy.timeout);
+            let resolvedCommand = copy.command;
+            if (pluginRoot) {
+              resolvedCommand = resolvedCommand
+                .replaceAll('${CLAUDE_PLUGIN_ROOT}', pluginRoot)
+                .replaceAll('${PLUGIN_ROOT}', pluginRoot);
+            } else if (/\$\{(?:CLAUDE_)?PLUGIN_ROOT\}/.test(resolvedCommand)) {
+              warn(
+                warnings,
+                'hooks_plugin_root_unresolved',
+                targetLabel,
+                `Hook command "${resolvedCommand}" references \${PLUGIN_ROOT} or \${CLAUDE_PLUGIN_ROOT}, which AGY may not set; resolve the path explicitly in hook-bridge.json.`,
+                { hook_id: hookId, event: eventName, matcher: rawMatcher }
+              );
+            }
+            const id = bridge.register(eventName, resolvedCommand, copy.timeout, {
+              matcher: rawMatcher,
+              pluginRoot,
+            });
             copy.command = `node ./hook-bridge.mjs --config ./hook-bridge.json --id ${id}`;
           }
           return copy;
         });
 
-        if (TOOL_EVENT_NAMES.has(agyEvent)) {
-          const rawMatcher = typeof rawEntry.matcher === 'string' ? rawEntry.matcher : '*';
-          const matcher = translateHookMatcher(rawMatcher, warnings, targetLabel);
+        if (isToolEvent) {
+          const matcher = translateHookMatcher(rawMatcher, warnings, targetLabel, {
+            hook_id: hookId,
+            event: eventName,
+            matcher: rawMatcher,
+          });
           const group = {
             matcher,
             hooks: normalizedHandlers,

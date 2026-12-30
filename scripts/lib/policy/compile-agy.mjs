@@ -28,6 +28,10 @@ import { unwrapCommand } from './wrappers.mjs';
  * @property {import('./rules.mjs').RuleList} [list] allow, ask or deny when the rule is given as text
  * @property {boolean} [workspaceRelative] without `cwd`, compile working-directory rules to
  *   targets relative to the Antigravity workspace root instead of refusing them
+ * @property {readonly string[]} [guardedMcpMatchers] Claude `PreToolUse` MCP matchers whose
+ *   matched servers must refuse `allow` rules so an AGY allow never skips a hook's `ask`
+ * @property {Map<string, Iterable<string>> | Record<string, readonly string[]>} [mcpServerAliases]
+ *   AGY plugin-prefixed server names emitted alongside each migrated Claude MCP server name
  * @typedef {import('./paths.mjs').PathContext & CompileOptions} CompileContext
  */
 
@@ -42,6 +46,103 @@ const GLOB_CHAR_RE = /[*?[]/;
 // enough that up to four `..` segments of a deny rule stay below its root.
 const WORKSPACE_SEGMENTS = Object.freeze(['.agy-workspace-0', '.agy-workspace-1', '.agy-workspace-2', '.agy-workspace-3', '.agy-workspace-4']);
 const WORKSPACE_BASE = `/${WORKSPACE_SEGMENTS.join('/')}`;
+
+const MAX_MCP_MATCHER_CHARS = 4096;
+const MCP_MATCHER_TOKEN_RE = /(?<![A-Za-z0-9_])mcp__/;
+const PLUGIN_PREFIX_RE = /^claude-[a-z0-9-]+_(.+)$/i;
+
+/**
+ * Collect Claude `PreToolUse` matcher regexes that explicitly target MCP tools
+ * (`mcp__...`). Catch-all `*` and non-MCP matchers are excluded so unrelated
+ * hooks do not block every MCP allow rule.
+ * @param {unknown} hooksObj
+ * @returns {string[]}
+ */
+export function collectMcpPreToolUseMatchers(hooksObj) {
+  if (!hooksObj || typeof hooksObj !== 'object' || Array.isArray(hooksObj)) return [];
+  const pre = /** @type {Record<string, any>} */ (hooksObj).PreToolUse;
+  if (!Array.isArray(pre)) return [];
+  /** @type {Set<string>} */
+  const out = new Set();
+  for (const entry of pre) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    if (typeof entry.matcher !== 'string') continue;
+    const trimmed = entry.matcher.trim();
+    if (!trimmed || trimmed.length > MAX_MCP_MATCHER_CHARS) continue;
+    if (!MCP_MATCHER_TOKEN_RE.test(trimmed)) continue;
+    try {
+      new RegExp(trimmed);
+      out.add(trimmed);
+    } catch {
+      // Ignore invalid regexes here; hook validation reports them separately.
+    }
+  }
+  return [...out];
+}
+
+/**
+ * Whether any Claude `PreToolUse` MCP matcher covers `(server, tool)`.
+ * Checks both the raw server name and its stripped form (when AGY prefixes a
+ * migrated plugin server as `claude-<slug>_<server>`), and applies
+ * `serverPrefixMap` when supplied.
+ * @param {string} server
+ * @param {string | null} tool
+ * @param {readonly string[] | undefined | null} matchers
+ * @param {Record<string, string> | null} [serverPrefixMap]
+ * @returns {boolean}
+ */
+export function matchesGuardedMcpHook(server, tool, matchers, serverPrefixMap = null) {
+  if (!Array.isArray(matchers) || matchers.length === 0) return false;
+  if (typeof server !== 'string' || !server) return false;
+  const serverCandidates = new Set([server]);
+  if (serverPrefixMap && typeof serverPrefixMap === 'object') {
+    for (const [prefix, replacement] of Object.entries(serverPrefixMap)) {
+      if (server.startsWith(prefix) && server.length > prefix.length) {
+        serverCandidates.add(`${replacement}${server.slice(prefix.length)}`);
+      }
+    }
+  }
+  const stripped = PLUGIN_PREFIX_RE.exec(server);
+  if (stripped && stripped[1]) serverCandidates.add(stripped[1]);
+  const toolCandidates = (tool === null || tool === '*' || tool === '')
+    ? ['', 'tool']
+    : [tool];
+  /** @type {string[]} */
+  const names = [];
+  for (const s of serverCandidates) {
+    for (const t of toolCandidates) {
+      names.push(`mcp__${s}__${t}`);
+    }
+  }
+  for (const rawMatcher of matchers) {
+    if (typeof rawMatcher !== 'string') continue;
+    const trimmed = rawMatcher.trim();
+    if (!trimmed || trimmed.length > MAX_MCP_MATCHER_CHARS || !MCP_MATCHER_TOKEN_RE.test(trimmed)) continue;
+    let re;
+    try {
+      re = new RegExp(trimmed);
+    } catch {
+      continue;
+    }
+    if (names.some((name) => re.test(name))) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether an Antigravity `mcp(<server>/<tool>)` rule targets an MCP server
+ * matched by one of the given Claude `PreToolUse` MCP hook matchers.
+ * @param {unknown} rule
+ * @param {readonly string[] | undefined | null} [matchers]
+ * @returns {boolean}
+ */
+export function isGuardedMcpAgyRule(rule, matchers = []) {
+  if (typeof rule !== 'string') return false;
+  if (!Array.isArray(matchers) || matchers.length === 0) return false;
+  const match = /^mcp\(([^/()]+)\/([^()]*)\)$/i.exec(rule.trim());
+  if (!match) return false;
+  return matchesGuardedMcpHook(match[1], match[2] === '*' ? null : match[2], matchers);
+}
 
 /**
  * @param {string} reason
@@ -90,7 +191,7 @@ export function compileForAgy(rule, ctx = {}) {
   if (parsed.kind === 'command') return parsed.list === 'allow' ? compileCommandAllow(parsed) : compileCommandRestrict(parsed);
   if (parsed.kind === 'path') return compilePath(parsed, ctx);
   if (parsed.kind === 'domain') return compileDomain(parsed);
-  if (parsed.kind === 'mcp') return compileMcp(parsed);
+  if (parsed.kind === 'mcp') return compileMcp(parsed, ctx);
   return refuse(`${parsed.tool || parsed.source} rules have no Antigravity equivalent`);
 }
 
@@ -290,16 +391,42 @@ function compileDomain(rule) {
 }
 
 /**
+ * @param {string} server
+ * @param {CompileContext['mcpServerAliases']} aliases
+ * @returns {string[]}
+ */
+function resolveMcpServerTargets(server, aliases) {
+  /** @type {string[]} */
+  const out = [server];
+  if (!aliases) return out;
+  const raw = aliases instanceof Map
+    ? aliases.get(server)
+    : (Object.prototype.hasOwnProperty.call(aliases, server) ? aliases[server] : undefined);
+  if (!raw) return out;
+  const extras = [...raw]
+    .filter((name) => typeof name === 'string' && name !== server && /^[A-Za-z0-9_.-]+$/.test(name))
+    .sort();
+  return [...new Set([...out, ...extras])];
+}
+
+/**
  * @param {import('./rules.mjs').ParsedRule} rule
+ * @param {CompileContext} ctx
  * @returns {CompileResult}
  */
-function compileMcp(rule) {
+function compileMcp(rule, ctx) {
   const mcp = rule.mcp;
   if (!mcp) return refuse(`${rule.source} is not an MCP rule`);
   const allow = rule.list === 'allow';
   if (mcp.server.includes('*')) return allow ? refuse(`${rule.source} has no fixed server`) : accept(['mcp(*)']);
   if (!/^[A-Za-z0-9_.-]+$/.test(mcp.server)) return refuse(`${rule.source} has an unsupported server name`);
-  if (mcp.tool === null || mcp.tool === '*') return accept([`mcp(${mcp.server}/*)`]);
-  if (mcp.tool.includes('*')) return allow ? refuse(`Antigravity only supports server/* wildcards (${rule.source})`) : accept([`mcp(${mcp.server}/*)`]);
-  return accept([`mcp(${mcp.server}/${mcp.tool})`]);
+  const targets = resolveMcpServerTargets(mcp.server, ctx.mcpServerAliases);
+  // An AGY allow rule overrides a PreToolUse hook's ask, so refuse allow rules
+  // for any MCP server (or migrated plugin alias) covered by a PreToolUse MCP matcher.
+  if (allow && targets.some((candidate) => matchesGuardedMcpHook(candidate, mcp.tool, ctx.guardedMcpMatchers))) {
+    return refuse(`${rule.source} would let AGY skip a PreToolUse hook's ask on ${mcp.server}`);
+  }
+  if (mcp.tool === null || mcp.tool === '*') return accept(targets.map((s) => `mcp(${s}/*)`));
+  if (mcp.tool.includes('*')) return allow ? refuse(`Antigravity only supports server/* wildcards (${rule.source})`) : accept(targets.map((s) => `mcp(${s}/*)`));
+  return accept(targets.map((s) => `mcp(${s}/${mcp.tool})`));
 }

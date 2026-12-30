@@ -12,6 +12,7 @@ export const ONLY_GROUPS = Object.freeze({
     'standalone_skill', 'skill_frontmatter', 'skill_missing_manifest', 'skill_symlink',
     'plugin_skill', 'plugin_skill_frontmatter', 'standalone_skills', 'plugin_skills_link',
     'project_skill', 'project_skill_frontmatter', 'project_skill_missing_manifest',
+    'skill_already_in_agy', 'project_skill_already_in_agy',
   ],
   commands: [
     'standalone_command', 'standalone_command_frontmatter', 'standalone_command_syntax',
@@ -29,6 +30,7 @@ export const ONLY_GROUPS = Object.freeze({
     'agent_collision', 'agent_symlink', 'custom_agents_link',
     'agent_field', 'agent_model', 'agent_tool', 'agent_tools_unmapped',
     'plugin_agent', 'agent_skill_unresolved',
+    'agent_already_in_agy', 'project_agent_already_in_agy',
   ],
   mcp: [
     'mcp', 'mcp_servers', 'mcp_launcher', 'workspace_mcp', 'agy_mcp_config', 'plugin_mcp',
@@ -45,6 +47,7 @@ export const ONLY_GROUPS = Object.freeze({
     'hooks', 'user_hooks', 'user_hooks_unmapped', 'hooks_unmapped', 'plugin_hooks',
     'plugin_hooks_unmapped', 'project_hooks', 'project_hooks_unmapped', 'project_hooks_local',
     'hooks_matcher_mcp', 'hooks_matcher_regex', 'hooks_matcher_unknown', 'hooks_matcher_dropped',
+    'hooks_plugin_root_unresolved',
     'hooks_handler_type', 'hook_bridge', 'hook_bridge_config',
     'project_hook_bridge', 'project_hook_bridge_config',
     'plugin_hook_bridge', 'plugin_hook_bridge_config',
@@ -225,6 +228,9 @@ Options:
   --run-fixtures                   With --assist, after human review: run each bridged hook entry once
                                    with mock stdin in a minimal-environment temp fixture and require
                                    exit 0 JSON without a bridge error
+  --promote-proposal <plan-id>     Plan (or with --apply --plan-id, execute) promotion of a validated
+                                   hook proposal from proposals/<plan-id>/proposed/ into its claude-*
+                                   plugin directory, keeping hooks disabled (never writes hooks.json)
   --take-source <path>             With --sync, replace one edited destination with the conversion of its
                                    changed source (repeatable; the edited file is backed up first)
   --original-flags                 With --sync, for a manifest that does not record its flags: the scope
@@ -274,6 +280,7 @@ Options:
  * @property {boolean} human
  * @property {boolean} assist
  * @property {boolean} runFixtures
+ * @property {string | null} promoteProposal
  * @property {boolean} json
  * @property {boolean} help
  */
@@ -318,6 +325,7 @@ export function parseCliArgs(argv) {
     only: null,
     assist: false,
     runFixtures: false,
+    promoteProposal: null,
     human: false,
     json: false,
     help: false,
@@ -326,6 +334,7 @@ export function parseCliArgs(argv) {
   const valueFlags = new Set([
     '--plan-id',
     '--restore',
+    '--promote-proposal',
     '--only',
     '--agents-mode',
     '--apply-permissions',
@@ -495,6 +504,12 @@ export function parseCliArgs(argv) {
       case '--run-fixtures':
         opts.runFixtures = true;
         break;
+      case '--promote-proposal': {
+        const val = takeValue().trim();
+        if (!val) throw new Error('--promote-proposal requires a proposal plan ID');
+        opts.promoteProposal = val;
+        break;
+      }
       case '--human':
         opts.human = true;
         break;
@@ -530,8 +545,11 @@ export function parseCliArgs(argv) {
   if (opts.check && opts.apply) {
     throw new Error('--check is read-only and cannot be combined with --apply');
   }
-  if (opts.assist && (opts.apply || opts.sync || opts.status || opts.uninstall || opts.restore)) {
-    throw new Error('--assist is dry-run only and cannot be combined with --apply, --sync, --status, --uninstall, or --restore');
+  if (opts.assist && (opts.apply || opts.sync || opts.status || opts.uninstall || opts.restore || opts.promoteProposal)) {
+    throw new Error('--assist is dry-run only and cannot be combined with --apply, --sync, --status, --uninstall, --restore, or --promote-proposal');
+  }
+  if (opts.promoteProposal && (opts.sync || opts.status || opts.uninstall || opts.restore)) {
+    throw new Error('--promote-proposal cannot be combined with --sync, --status, --uninstall, or --restore');
   }
   if (opts.runFixtures && !opts.assist) {
     throw new Error('--run-fixtures applies only to --assist');

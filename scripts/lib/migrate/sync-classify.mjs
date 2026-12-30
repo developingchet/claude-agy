@@ -132,8 +132,9 @@ const YOU_CHECK_MESSAGES = Object.freeze({
  * @param {Map<string, TrackedFile>} tracked
  * @param {Set<string>} takeSource  normalized --take-source paths
  * @param {any} paths  runtime paths
+ * @param {Array<{ target: string, category?: string, sha256: string }>} [unchangedFiles]
  */
-export function classifyFileWrites(operations, tracked, takeSource, paths) {
+export function classifyFileWrites(operations, tracked, takeSource, paths, unchangedFiles = []) {
   const report = emptyReport();
   const youCheck = [];
   const filesToWrite = [];
@@ -142,6 +143,7 @@ export function classifyFileWrites(operations, tracked, takeSource, paths) {
   const expected = new Map();
   const takenSources = new Set();
   const reverified = [];
+  const seenTargets = new Set();
 
   const candidates = [
     ...operations.files_to_write.map((op) => ({ op, target: op.path, freshHash: sha256Hex(Buffer.from(op.content, 'utf8')), list: filesToWrite })),
@@ -149,6 +151,7 @@ export function classifyFileWrites(operations, tracked, takeSource, paths) {
   ];
   for (const { op, target, freshHash, list } of candidates) {
     const norm = normalizePathForCompare(target);
+    seenTargets.add(norm);
     const state = destinationState(target);
     const rec = tracked.get(norm);
     // Content that starts from the file as it is replaces no edit, so the
@@ -197,6 +200,21 @@ export function classifyFileWrites(operations, tracked, takeSource, paths) {
       ? { ...op, ...digests, action, sync_status: decision.status }
       : { ...op, ...digests, sync_status: decision.status });
     expected.set(norm, { path: target, sha256: stateFingerprint(state) });
+  }
+  for (const item of unchangedFiles) {
+    if (!item || typeof item.target !== 'string' || typeof item.sha256 !== 'string') continue;
+    const norm = normalizePathForCompare(item.target);
+    if (seenTargets.has(norm)) continue;
+    seenTargets.add(norm);
+    const rec = tracked.get(norm);
+    if (!rec || rec.trusted) continue;
+    if (unsafeDestinationReason(item.target, paths)) continue;
+    const state = destinationState(item.target);
+    if (state.kind === 'file' && state.sha256 === item.sha256) {
+      reverified.push({ path: item.target, sha256: item.sha256 });
+      report.reverified.push({ target: item.target, category: item.category, current_sha256: state.sha256, recorded_sha256: rec.sha256 });
+      expected.set(norm, { path: item.target, sha256: stateFingerprint(state) });
+    }
   }
   return { filesToWrite, copiedFiles, expected, report, youCheck, takenSources, reverified };
 }

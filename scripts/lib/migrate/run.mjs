@@ -8,12 +8,14 @@ import { buildMigrationPlan } from './build-plan.mjs';
 import { USAGE_TEXT, parseCliArgs } from './cli-args.mjs';
 import {
   buildNextCommand,
+  buildPromoteCommand,
   buildRestoreCommand,
   formatMigrateSummary,
   formatUninstallSummary,
   publicPlanOperations,
   renderMigrationOutput,
 } from './output.mjs';
+import { applyPromoteProposalPlan, buildPromoteProposalPlan } from './promote-proposal.mjs';
 import { applyRestorePlan, buildRestorePlan } from './restore.mjs';
 import { buildStatusReport } from './status.mjs';
 import { runSyncApply, runSyncCheck, runSyncDryRun } from './sync-run.mjs';
@@ -192,6 +194,7 @@ function runMigrateDryRun(options) {
     unchanged: plan.unchanged,
     compatibility_warnings: plan.compatibility_warnings,
     you_check: plan.you_check,
+    agent_decisions: plan.agent_decisions || [],
     stays_behind: plan.stays_behind,
     skipped_denied: plan.skipped_denied,
     parity_matrix: plan.parity_matrix,
@@ -248,6 +251,7 @@ function runMigrateApply(options) {
     unchanged: result.plan.unchanged,
     compatibility_warnings: result.plan.compatibility_warnings,
     you_check: result.plan.you_check,
+    agent_decisions: result.plan.agent_decisions || [],
     stays_behind: result.plan.stays_behind,
     skipped_denied: result.plan.skipped_denied,
     parity_matrix: result.plan.parity_matrix,
@@ -263,9 +267,79 @@ function runMigrateApply(options) {
   return { exitCode: 0, stdout: renderMigrationOutput(envelope, options) };
 }
 
+function runPromoteProposalDryRun(options) {
+  const plan = buildPromoteProposalPlan(options);
+  if (!plan.ok) {
+    return {
+      exitCode: plan.exitCode,
+      stdout: renderMigrationOutput({
+        ok: false,
+        mode: 'promote-proposal-dry-run',
+        error: plan.error,
+        validation_errors: plan.validation_errors || [],
+        summary: plan.error,
+      }, options),
+    };
+  }
+  const envelope = {
+    ok: true,
+    mode: 'promote-proposal-dry-run',
+    proposal_id: plan.proposal_id,
+    target_plugin: plan.target_plugin,
+    target_dir: plan.target_dir,
+    plan_id: plan.plan_id,
+    summary: `Promote proposal DRY-RUN (${plan.proposal_id} -> ${plan.target_plugin}): ${plan.planned_changes.length} file(s) planned (hooks stay disabled).`,
+    planned_changes: plan.planned_changes,
+    compatibility_warnings: plan.compatibility_warnings,
+    manifest_path: plan.paths.manifestPath,
+    next_command: plan.planned_changes.length > 0 ? buildPromoteCommand(options, plan.plan_id) : null,
+  };
+  return { exitCode: 0, stdout: renderMigrationOutput(envelope, options) };
+}
+
+function runPromoteProposalApply(options) {
+  const result = applyPromoteProposalPlan(options);
+  if (!result.ok) {
+    const failure = {
+      ok: false,
+      mode: 'promote-proposal-apply',
+      error: result.error,
+      expected_plan_id: result.expected_plan_id,
+      provided_plan_id: result.provided_plan_id,
+      summary: result.error,
+    };
+    if (result.apply_state === 'partial') {
+      failure.apply_state = 'partial';
+      failure.applied_changes = result.applied_changes;
+      failure.backup_dir = result.backup_dir;
+    } else if (result.plan) {
+      failure.plan_id = result.plan.plan_id;
+      failure.next_command = buildPromoteCommand(options, result.plan.plan_id);
+    }
+    return { exitCode: result.exitCode, stdout: renderMigrationOutput(failure, options) };
+  }
+  const envelope = {
+    ok: true,
+    mode: 'promote-proposal-apply',
+    proposal_id: result.plan.proposal_id,
+    target_plugin: result.plan.target_plugin,
+    target_dir: result.plan.target_dir,
+    plan_id: result.plan.plan_id,
+    summary: `Promote proposal APPLIED (${result.plan.proposal_id} -> ${result.plan.target_plugin}): ${result.applied_changes.length} file(s) updated (hooks stay disabled).`,
+    applied_changes: result.applied_changes,
+    backup_dir: result.backup_dir,
+    compatibility_warnings: result.plan.compatibility_warnings,
+    manifest_path: result.plan.paths.manifestPath,
+  };
+  return { exitCode: 0, stdout: renderMigrationOutput(envelope, options) };
+}
+
 function dispatch(options) {
   if (options.status) {
     return { exitCode: 0, stdout: renderMigrationOutput(buildStatusReport(options), options) };
+  }
+  if (options.promoteProposal) {
+    return options.apply ? runPromoteProposalApply(options) : runPromoteProposalDryRun(options);
   }
   if (options.restore) {
     return options.apply ? runRestoreApply(options) : runRestoreDryRun(options);

@@ -9,12 +9,14 @@ import path from 'node:path';
 import { executeMigrationPlan, verifyPlanId } from './apply.mjs';
 import { removableNamespaceRoot } from './destination-guard.mjs';
 import {
+  deepEqual,
   isDirectory,
   normalizePathForCompare,
   rmdirWithRetrySync,
   unlinkWithRetrySync,
 } from './fs-utils.mjs';
 import { loadManifest, reverifyRecord, saveManifest } from './manifest.mjs';
+import { recordMigrationOptions } from './migration-options.mjs';
 import { isInsideRoot } from './path-guard.mjs';
 import { destinationState, stateFingerprint } from './sync-classify.mjs';
 import { buildSyncPlan } from './sync-plan.mjs';
@@ -109,11 +111,18 @@ export function applySyncPlan(options = {}) {
   if (refusal) return refusal;
   if (plan.planned_changes.length === 0) {
     let selectionRecorded = false;
-    if (plan.selection && plan.selection.changed) {
-      const manifest = loadManifest(plan.paths);
+    let optionsRecorded = false;
+    const manifest = (plan.selection?.changed || plan.record_options) ? loadManifest(plan.paths) : null;
+    if (manifest && plan.selection && plan.selection.changed) {
       manifest.sync_selection = plan.selection.stored;
-      saveManifest(plan.paths.manifestPath, manifest);
       selectionRecorded = true;
+    }
+    if (manifest && plan.record_options && !deepEqual(manifest.migration_options, plan.record_options)) {
+      recordMigrationOptions(manifest, plan.record_options);
+      optionsRecorded = true;
+    }
+    if (manifest && (selectionRecorded || optionsRecorded)) {
+      saveManifest(plan.paths.manifestPath, manifest);
     }
     return { ok: true, exitCode: 0, plan, backup_dir: null, applied_changes: [], selection_recorded: selectionRecorded };
   }

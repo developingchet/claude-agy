@@ -39,15 +39,25 @@ test('hook matchers translate to AGY tool names and warn about MCP and regex for
   assert.deepEqual(warnings, []);
 
   warnings = [];
-  assert.equal(
-    translateHookMatcher('mcp__github__get_issue', warnings, 't'),
-    '(?:call_mcp_tool|mcp_github_get_issue)'
-  );
-  assert.equal(translateHookMatcher('mcp__github', warnings, 't'), '(?:call_mcp_tool|mcp_github_.*)');
+  assert.equal(translateHookMatcher('mcp__github__get_issue', warnings, 't'), 'call_mcp_tool');
+  assert.equal(translateHookMatcher('mcp__github', warnings, 't'), 'call_mcp_tool');
   assert.ok(warnings.some((w) => w.category === 'hooks_matcher_mcp'));
 
   warnings = [];
-  assert.equal(translateHookMatcher('mcp__.*', warnings, 't'), '(?:call_mcp_tool|mcp_.*)');
+  assert.equal(translateHookMatcher('mcp__.*', warnings, 't'), 'call_mcp_tool');
+  assert.ok(warnings.some((w) => w.category === 'hooks_matcher_mcp'));
+
+  warnings = [];
+  assert.equal(translateHookMatcher('^mcp__(?:plugin_)?(?:payments|billing|dns-admin).*$', warnings, 't'), 'call_mcp_tool');
+  assert.equal(translateHookMatcher('mcp__msf__.*', warnings, 't'), 'call_mcp_tool');
+  assert.equal(
+    translateHookMatcher('^(?:mcp__zap__zap_start_spider|WebFetch|mcp__socket-mcp__.*|WebSearch)$', warnings, 't'),
+    '^(?:call_mcp_tool|read_url_content|search_web)$'
+  );
+  assert.equal(
+    translateHookMatcher('^(?:Bash|PowerShell|Write|Edit|MultiEdit|mcp__zap__zap_start_active_scan)$|^mcp__sec__.*$|^mcp__rea__.*$', warnings, 't'),
+    '^(?:run_command|write_file|edit_file|call_mcp_tool)$'
+  );
   assert.ok(warnings.some((w) => w.category === 'hooks_matcher_mcp'));
 
   // An unknown tool name stays as written, so the translated matcher cannot
@@ -95,6 +105,8 @@ test('user hooks are proposed in AGY hook shape with unmapped events in their ow
     assert.equal(hookDef.enabled, false);
     const userBridge = readJson(path.join(userPlugin, 'hook-bridge.json'));
     assert.equal(userBridge.version, 1);
+    assert.equal(userBridge.server_prefix_map['claude-user_'], '');
+    assert.equal(userBridge.server_prefix_map['claude-helper-mkt-a_'], 'plugin_helper_');
     assert.equal(fs.existsSync(path.join(userPlugin, 'hook-bridge.mjs')), true);
     const gateId = bridgeId(userBridge, 'PreToolUse', 'echo gate');
     assert.ok(gateId);
@@ -102,7 +114,11 @@ test('user hooks are proposed in AGY hook shape with unmapped events in their ow
       matcher: 'read_file|find_by_name',
       hooks: [{ type: 'command', command: bridgedCommand(gateId) }],
     });
-    assert.equal(hookDef.PreToolUse[1].matcher, '(?:call_mcp_tool|mcp_github_list_issues)');
+    assert.equal(hookDef.PreToolUse[1].matcher, 'call_mcp_tool');
+    const mcpHookId = bridgeId(userBridge, 'PreToolUse', 'echo mcp');
+    assert.ok(mcpHookId);
+    assert.equal(userBridge.hooks[mcpHookId].matcher, 'mcp__github__list_issues');
+    assert.equal(userBridge.hooks[gateId].matcher, 'Read|Glob');
     assert.equal(bridgeId(userBridge, 'SessionStart', 'echo start') !== undefined, true);
     assert.equal(bridgeId(userBridge, 'PostToolUse', 'echo post') !== undefined, true);
     assert.equal(bridgeId(userBridge, 'UserPromptSubmit', 'echo prompt') !== undefined, true);
@@ -188,6 +204,32 @@ test('repository settings hooks go to claude-project, and gitignored local setti
     assert.ok(bridgeId(ignoredBridge, 'PreToolUse', 'echo repo'));
     assert.equal(bridgeId(ignoredBridge, 'Stop', 'echo private-local'), undefined);
     assert.match(messages(dry.you_check, 'project_hooks_local'), /settings\.local\.json/);
+  });
+});
+
+test('plugin hooks expand PLUGIN_ROOT tokens explicitly and store plugin_root and matcher', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    writeJson(path.join(fx.plugMktA, 'hooks', 'hooks.json'), {
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: '^mcp__(?:plugin_)?(?:payments|billing|dns-admin).*$',
+            hooks: [{ type: 'command', command: 'bash "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh"' }],
+          },
+        ],
+      },
+    });
+    dryRunAndApply(fixtureArgs(fx));
+    const pluginDir = path.join(fx.geminiConfigDir, 'plugins', 'claude-helper-mkt-a');
+    const mapped = readJson(path.join(pluginDir, 'hooks.proposed.json'));
+    const pluginBridge = readJson(path.join(pluginDir, 'hook-bridge.json'));
+    assert.equal(mapped['claude-helper-mkt-a'].enabled, false);
+    assert.equal(mapped['claude-helper-mkt-a'].PreToolUse[0].matcher, 'call_mcp_tool');
+    const entry = pluginBridge.hooks['hook-1'];
+    assert.equal(entry.matcher, '^mcp__(?:plugin_)?(?:payments|billing|dns-admin).*$');
+    assert.equal(/\$\{(?:CLAUDE_)?PLUGIN_ROOT\}/.test(entry.command), false, entry.command);
+    assert.ok(entry.plugin_root && entry.command.includes(entry.plugin_root));
   });
 });
 

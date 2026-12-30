@@ -108,6 +108,7 @@ export function runSyncDryRun(options) {
     sync_selection: plan.sync_selection,
     compatibility_warnings: plan.compatibility_warnings,
     you_check: plan.you_check,
+    agent_decisions: plan.agent_decisions || [],
     stays_behind: plan.stays_behind,
     skipped_denied: plan.skipped_denied,
     manifest_path: plan.paths.manifestPath,
@@ -132,6 +133,7 @@ export function runSyncCheck(options) {
   }
   const syncReport = /** @type {any} */ (plan.sync);
   const inSync = plan.planned_changes.length === 0 && syncReport.conflicts.length === 0;
+  const agentDecisions = plan.agent_decisions || [];
   const envelope = {
     ok: true,
     mode: 'sync-check',
@@ -142,13 +144,17 @@ export function runSyncCheck(options) {
     flags_source: plan.flags_source,
     migration_flags: plan.migration_flags,
     summary: inSync
-      ? 'Sync check: in sync (no changes).'
+      ? (agentDecisions.length > 0
+        ? `Sync check: in sync (no changes; ${agentDecisions.length} known agent drop(s)).`
+        : 'Sync check: in sync (no changes).')
       : `Sync check: drift detected (${countLine(plan.sync)}); ${plan.planned_changes.length} planned change(s).`,
     planned_changes: plan.planned_changes,
     sync: plan.sync,
     sync_selection: plan.sync_selection,
     compatibility_warnings: plan.compatibility_warnings,
     you_check: plan.you_check,
+    agent_decisions: agentDecisions,
+    known_gaps: { agents: agentDecisions },
     stays_behind: plan.stays_behind,
     skipped_denied: plan.skipped_denied,
     manifest_path: plan.paths.manifestPath,
@@ -197,6 +203,7 @@ export function runSyncApply(options) {
     sync_selection: plan.sync_selection,
     compatibility_warnings: plan.compatibility_warnings,
     you_check: plan.you_check,
+    agent_decisions: plan.agent_decisions || [],
     backup_dir: result.backup_dir,
     manifest_path: plan.paths.manifestPath,
     uninstall_command: buildNextCommand(plan.options, null, true),

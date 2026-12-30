@@ -9,6 +9,7 @@ import { buildDesktopPermissionsGuideMarkdown } from './desktop-guide.mjs';
 import { isRegularFile, pathExists, readJsonSafe, safeRealpath } from './fs-utils.mjs';
 import { convertHooksObject, createHookBridge, stageHookBridgeFiles } from './hooks.mjs';
 import { resolveContainedRealpath } from './path-guard.mjs';
+import { collectMcpPreToolUseMatchers } from '../policy/compile-agy.mjs';
 import {
   buildPermissionsNotesMarkdown,
   translateClaudePermissionRule,
@@ -31,11 +32,14 @@ function permissionContextFor(sf, scope, homeDir) {
  * Hooks (~/.claude/settings.json + ~/.claude/settings.local.json)
  */
 export function planUserHooks(ctx) {
-  const { claudeUserPluginDir, flags, loadedSettings, parity, stageTextFile, warnings } = ctx;
+  const { claudeUserPluginDir, flags, guardedMcpMatchers, loadedSettings, migratedMcpPrefixMap, parity, stageTextFile, warnings } = ctx;
   const userHookSources = [];
   for (const sf of loadedSettings) {
     if (sf.data.hooks && typeof sf.data.hooks === 'object') {
       userHookSources.push({ source: sf.label, hooks: sf.data.hooks });
+      if (guardedMcpMatchers) {
+        for (const matcher of collectMcpPreToolUseMatchers(sf.data.hooks)) guardedMcpMatchers.add(matcher);
+      }
     }
   }
 
@@ -52,7 +56,14 @@ export function planUserHooks(ctx) {
       flags.needsClaudeUserPlugin = true;
       let changed = false;
       if (converted.mapped) {
-        const stagedBridge = stageHookBridgeFiles({ stageTextFile }, claudeUserPluginDir, bridge, 'claude-user hooks');
+        const stagedBridge = stageHookBridgeFiles(
+          { stageTextFile },
+          claudeUserPluginDir,
+          bridge,
+          'claude-user hooks',
+          'user',
+          { serverPrefixMap: migratedMcpPrefixMap }
+        );
         if (stagedBridge.changed) changed = true;
         const st = stageTextFile(
           path.join(claudeUserPluginDir, 'hooks.proposed.json'),
@@ -82,9 +93,9 @@ export function planUserHooks(ctx) {
  *    and optional safe merge into ~/.gemini/antigravity-cli/settings.json)
  */
 export function planPermissions(ctx) {
-  const { applyPermissions, claudeUserPluginDir, flags, loadedSettings, managedSettings, options,
-    parity, paths, permissionMerges, resolvedRepos, stageTextFile, staysBehind, unchangedItems,
-    unreadableSources, warnings, youCheck } = ctx;
+  const { applyPermissions, claudeUserPluginDir, flags, guardedMcpMatchers, loadedSettings, managedSettings,
+    migratedMcpServerAliases, notesApplyPermissions, options, parity, paths, permissionMerges, resolvedRepos,
+    stageTextFile, staysBehind, unchangedItems, unreadableSources, warnings, youCheck } = ctx;
   /** @type {{ path: string, allow: string[], ask: string[], deny: string[] } | null} */
   let expectedPermissionRules = null;
   const permSources = [...loadedSettings];
@@ -177,6 +188,21 @@ export function planPermissions(ctx) {
   const managedRuleCount = managedAllowRules.length + managedAskRules.length + managedDenyRules.length;
   parity.permissions.discovered = allowRules.length + askRules.length + denyRules.length + managedRuleCount;
 
+  // Collect PreToolUse MCP matchers from all permission-bearing settings files
+  // so allow rules are refused even when --only permissions skips hook staging.
+  const hookMatcherSet = guardedMcpMatchers || new Set();
+  for (const sf of permSources) {
+    for (const matcher of collectMcpPreToolUseMatchers(sf.data?.hooks)) hookMatcherSet.add(matcher);
+  }
+  if (managedSettings && managedSettings.data && typeof managedSettings.data === 'object') {
+    for (const matcher of collectMcpPreToolUseMatchers(managedSettings.data.hooks)) hookMatcherSet.add(matcher);
+  }
+  const activeGuardedMatchers = [...hookMatcherSet].sort();
+  const extraTranslateContext = {
+    guardedMcpMatchers: activeGuardedMatchers,
+    mcpServerAliases: migratedMcpServerAliases,
+  };
+
   if (managedSettings && managedSettings.data && typeof managedSettings.data === 'object') {
     const managedHooks = managedSettings.data.hooks;
     if (managedHooks && typeof managedHooks === 'object' && !Array.isArray(managedHooks)
@@ -213,7 +239,7 @@ export function planPermissions(ctx) {
         /** @type {import('./permission-rules.mjs').PermissionRefusal | null} */
         let lastFailure = null;
         for (const base of bases) {
-          const tr = translateClaudePermissionRule(rawRule, bucketKey, base.ctx);
+          const tr = translateClaudePermissionRule(rawRule, bucketKey, { ...(base.ctx || {}), ...extraTranslateContext });
           if (tr.ok) {
             translatedAny = true;
             unmatched = unmatched ?? tr.unmatched;
@@ -271,7 +297,7 @@ export function planPermissions(ctx) {
           /** @type {import('./permission-rules.mjs').PermissionRefusal | null} */
           let lastFailure = null;
           for (const base of bases) {
-            const tr = translateClaudePermissionRule(rawRule, bucketKey, base.ctx);
+            const tr = translateClaudePermissionRule(rawRule, bucketKey, { ...(base.ctx || {}), ...extraTranslateContext });
             if (tr.ok) {
               translatedAny = true;
               for (const rule of tr.rules) {
@@ -339,14 +365,15 @@ export function planPermissions(ctx) {
     const notesContent = buildPermissionsNotesMarkdown(
       { allow: allowRules, ask: askRules, deny: denyRules },
       proposedPermissions,
-      applyPermissions,
-      permissionContexts
+      notesApplyPermissions,
+      permissionContexts,
+      extraTranslateContext
     );
     const stNotes = stageTextFile(
       notesPath,
       notesContent,
       'permissions_notes',
-      `Write human-reviewable MIGRATION_NOTES.md (${allowRules.length} allow, ${askRules.length} ask, ${denyRules.length} deny rules; apply_permissions=${applyPermissions})`
+      `Write human-reviewable MIGRATION_NOTES.md (${allowRules.length} allow, ${askRules.length} ask, ${denyRules.length} deny rules; apply_permissions=${notesApplyPermissions})`
     );
 
     const guidePath = path.join(claudeUserPluginDir, 'DESKTOP_PERMISSIONS_GUIDE.md');

@@ -77,6 +77,36 @@ export const AGENT_DROPPED_FIELDS = Object.freeze([
   'memory',
 ]);
 
+export const AGENT_FIELD_DROP_REASONS = Object.freeze({
+  disallowedTools: 'AGY subagent frontmatter supports an allowlist (tools) only, not a disallowedTools denylist.',
+  permissionMode: 'AGY subagent frontmatter does not expose Claude permissionMode overrides.',
+  hooks: 'AGY does not support per-agent frontmatter hooks; configure hooks in hooks.json instead.',
+  mcpServers: 'AGY subagent frontmatter does not support per-agent mcpServers definitions.',
+  maxTurns: 'AGY subagent frontmatter does not support a maxTurns limit.',
+  isolation: 'AGY subagent frontmatter does not support Claude worktree isolation settings.',
+  omitClaudeMd: 'AGY subagent frontmatter has no equivalent for omitting parent CLAUDE.md instructions.',
+  memory: 'AGY subagent frontmatter has no equivalent for Claude per-agent memory scopes.',
+});
+
+export const AGENT_TOOL_DROP_REASONS = Object.freeze({
+  TaskCreate: 'Claude task-list tool has no AGY subagent tool equivalent.',
+  TaskGet: 'Claude task-list tool has no AGY subagent tool equivalent.',
+  TaskList: 'Claude task-list tool has no AGY subagent tool equivalent.',
+  TaskUpdate: 'Claude task-list tool has no AGY subagent tool equivalent.',
+  TaskOutput: 'Claude background-task output tool has no AGY subagent tool equivalent.',
+  TaskStop: 'Claude background-task stop tool has no AGY subagent tool equivalent.',
+  AskUserQuestion: 'Claude interactive question tool has no AGY subagent tool equivalent.',
+  Workflow: 'Claude workflow runner tool has no AGY subagent tool equivalent.',
+  NotebookEdit: 'Claude notebook editing tool has no AGY subagent tool equivalent.',
+  Monitor: 'Claude background monitor tool has no AGY subagent tool equivalent.',
+  EnterWorktree: 'Claude git worktree tool has no AGY subagent tool equivalent.',
+  ExitWorktree: 'Claude git worktree tool has no AGY subagent tool equivalent.',
+  Skill: 'Claude Skill invocation tool has no AGY subagent tool equivalent.',
+  ToolSearch: 'Claude deferred-tool search tool has no AGY subagent tool equivalent.',
+  TodoWrite: 'Claude todo-list tool has no AGY subagent tool equivalent.',
+  TodoRead: 'Claude todo-list tool has no AGY subagent tool equivalent.',
+});
+
 export const AGY_RULE_MAX_BYTES = 24000;
 export const SECRET_KEY_PATTERN = /KEY|TOKEN|SECRET|PASS|AUTH/i;
 export const CLAUDE_PLUGIN_ROOT_TOKEN = '${CLAUDE_PLUGIN_ROOT}';

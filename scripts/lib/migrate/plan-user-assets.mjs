@@ -10,6 +10,7 @@ import { convertCommandMarkdownToSkill, convertRuleToAgyReference } from './asse
 import { AGY_RULE_MAX_BYTES } from './constants.mjs';
 import {
   allocateUniqueSlug,
+  extractYamlScalar,
   findClaudeOnlyFrontmatterKeys,
   parseFrontmatter,
 } from './frontmatter.mjs';
@@ -30,8 +31,9 @@ import { walkSafeContainedDirectory } from './plugin-discovery.mjs';
  * Standalone Skills (~/.claude/skills/) -> live entry in skills.json
  */
 export function planStandaloneSkills(ctx) {
-  const { claudeDirReal, claudeUserPluginDir, copiedPluginFiles, denySetLower, flags, knownSkillNames,
-    parity, paths, skippedDenied, stageJsonArrayPointer, unchangedItems, useJsonRegistry, warnings } = ctx;
+  const { claudeDirReal, claudeUserPluginDir, copiedPluginFiles, denySetLower, existingAgySkillNames, flags,
+    knownSkillNames, parity, paths, skippedDenied, stageJsonArrayPointer, staysBehind, unchangedFiles,
+    unchangedItems, useJsonRegistry, warnings } = ctx;
   const claudeSkillsDir = path.join(paths.claudeDir, 'skills');
   if (isDirectory(claudeSkillsDir)) {
     const posixSkillsDir = toPosixPath(claudeSkillsDir);
@@ -41,6 +43,9 @@ export function planStandaloneSkills(ctx) {
     } catch {
       childEntries = [];
     }
+    /** @type {Set<string>} */
+    const duplicateNames = new Set();
+    let eligibleCount = 0;
 
     for (const entryName of childEntries) {
       const entryPath = path.join(claudeSkillsDir, entryName);
@@ -69,6 +74,25 @@ export function planStandaloneSkills(ctx) {
       if (isRegularFile(skillMdPath)) {
         if (knownSkillNames) knownSkillNames.add(entryName.toLowerCase());
         const parsedFm = parseFrontmatter(readUtf8Safe(skillMdPath));
+        const fmName = extractYamlScalar(parsedFm, 'name');
+        const existingLoc = existingAgySkillNames
+          ? (existingAgySkillNames.get(entryName.toLowerCase())
+            || (fmName ? existingAgySkillNames.get(fmName.trim().toLowerCase()) : null))
+          : null;
+        if (existingLoc) {
+          duplicateNames.add(entryName);
+          if (staysBehind) {
+            staysBehind.push({
+              category: 'skill_already_in_agy',
+              name: entryName,
+              source: entryPath,
+              existing_location: existingLoc,
+              reason: `Skill "${entryName}" is already natively discovered by AGY in ${existingLoc}; skipped copying into claude-user to avoid duplicate entries.`,
+            });
+          }
+          continue;
+        }
+        eligibleCount += 1;
         const ignoredKeys = findClaudeOnlyFrontmatterKeys(parsedFm);
         if (ignoredKeys.length > 0) {
           warnings.push({
@@ -81,16 +105,19 @@ export function planStandaloneSkills(ctx) {
     }
 
     if (useJsonRegistry) {
-      // Deduplicate against existing ~/.gemini/config/skills.json entries
-      const ptrStatus = stageJsonArrayPointer(
-        paths.skillsJsonPath,
-        claudeSkillsDir,
-        'standalone_skills',
-        `Register live Claude skills directory (${posixSkillsDir}) in skills.json with self-delegation exclude list`,
-        'skills_json'
-      );
-      if (ptrStatus === 'planned') parity.skills.planned += 1;
-      else parity.skills.unchanged += 1;
+      if (eligibleCount > 0) {
+        // Deduplicate against existing ~/.gemini/config/skills.json entries
+        const ptrStatus = stageJsonArrayPointer(
+          paths.skillsJsonPath,
+          claudeSkillsDir,
+          'standalone_skills',
+          `Register live Claude skills directory (${posixSkillsDir}) in skills.json with self-delegation exclude list`,
+          'skills_json',
+          [...duplicateNames]
+        );
+        if (ptrStatus === 'planned') parity.skills.planned += 1;
+        else parity.skills.unchanged += 1;
+      }
     } else {
       const skillsRootReal = claudeDirReal ? resolveContainedRealpath(claudeDirReal, claudeSkillsDir) : null;
       if (!skillsRootReal) {
@@ -104,6 +131,7 @@ export function planStandaloneSkills(ctx) {
       for (const entryName of childEntries) {
         const entryPath = path.join(claudeSkillsDir, entryName);
         if (!isDirectory(entryPath) || isDeniedName(entryName, denySetLower)) continue;
+        if (duplicateNames.has(entryName)) continue;
         if (!isRegularFile(path.join(entryPath, 'SKILL.md'))) {
           warnings.push({
             category: 'skill_missing_manifest',
@@ -144,6 +172,7 @@ export function planStandaloneSkills(ctx) {
               target: targetResolved,
               detail: `Standalone skill file ${entryName}/${sf.relPath} already up to date`,
             });
+            unchangedFiles.push({ target: targetResolved, category: 'standalone_skill', sha256: hash });
             continue;
           }
           copiedPluginFiles.push({

@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { expandPatternRules } from './permission-expand.mjs';
+import { collectMcpPreToolUseMatchers } from './policy/compile-agy.mjs';
 import { translateClaudeRule } from './policy/translate.mjs';
 import {
   getEnvCaseInsensitive,
@@ -21,6 +22,7 @@ import {
  * @property {string} [cwd] working directory that relative path rules resolve against
  * @property {string} [home] home directory for `~/` rules
  * @property {string} [settingsDir] directory that `/path` rules anchor at
+ * @property {readonly string[]} [guardedMcpMatchers] Claude `PreToolUse` MCP matchers blocking allow rules
  */
 
 /**
@@ -44,13 +46,14 @@ import {
  * @returns {TranslatedRule}
  */
 export function translateClaudePermissionRule(rule, {
-  platform = process.platform, listKind = 'deny', cwd, home, settingsDir,
+  platform = process.platform, listKind = 'deny', cwd, home, settingsDir, guardedMcpMatchers,
 } = {}) {
   const res = translateClaudeRule(rule, listKind, {
     platform: platform === 'win32' ? 'win32' : 'posix',
     cwd,
     home,
     settingsDir,
+    guardedMcpMatchers,
   });
   if (res.ok && res.unmatched && listKind !== 'allow') {
     const label = typeof rule === 'string' ? rule.trim() : String(rule);
@@ -209,6 +212,10 @@ export function loadClaudePermissions({
   /** @type {import('./client-rules.mjs').RuleGroup[]} */
   const groups = [];
 
+  /** @type {Array<{kind: 'user'|'project'|'managed', filePath: string, doc: Record<string, any>}>} */
+  const loadedDocs = [];
+  /** @type {Set<string>} */
+  const guardedMatcherSet = new Set();
   for (const { kind, filePath } of candidates) {
     const key = normPath(filePath, platform);
     if (seenPaths.has(key)) continue;
@@ -216,6 +223,12 @@ export function loadClaudePermissions({
 
     const doc = readJsonSettingsSafe(filePath, kind === 'project' ? warnings : errors);
     if (!doc) continue;
+    for (const matcher of collectMcpPreToolUseMatchers(doc.hooks)) guardedMatcherSet.add(matcher);
+    loadedDocs.push({ kind, filePath, doc });
+  }
+  const guardedMcpMatchers = [...guardedMatcherSet].sort();
+
+  for (const { kind, filePath, doc } of loadedDocs) {
     const perms = doc.permissions;
     if (!perms || typeof perms !== 'object' || Array.isArray(perms)) continue;
 
@@ -234,7 +247,7 @@ export function loadClaudePermissions({
       fileContributed = true;
       for (const rawRule of rawList) {
         const res = translateClaudePermissionRule(rawRule, {
-          platform, listKind, cwd: absCwd, home: effectiveHome, settingsDir,
+          platform, listKind, cwd: absCwd, home: effectiveHome, settingsDir, guardedMcpMatchers,
         });
         for (const translated of res.translatedAll) targetSet.add(translated);
         if (listKind !== 'allow' && res.translatedAll.length) group[listKind].push(String(rawRule).trim());

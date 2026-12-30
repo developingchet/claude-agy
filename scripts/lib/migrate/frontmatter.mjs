@@ -117,6 +117,7 @@ function splitPreservingBracesAndQuotes(text) {
   const items = [];
   let current = '';
   let braceDepth = 0;
+  let parenDepth = 0;
   let quote = null;
 
   for (let i = 0; i < text.length; i += 1) {
@@ -143,7 +144,17 @@ function splitPreservingBracesAndQuotes(text) {
       current += ch;
       continue;
     }
-    if (ch === ',' && braceDepth === 0) {
+    if (ch === '(') {
+      parenDepth += 1;
+      current += ch;
+      continue;
+    }
+    if (ch === ')') {
+      if (parenDepth > 0) parenDepth -= 1;
+      current += ch;
+      continue;
+    }
+    if (ch === ',' && braceDepth === 0 && parenDepth === 0) {
       const cleaned = unquoteYamlScalar(current);
       if (cleaned) items.push(cleaned);
       current = '';

@@ -648,9 +648,10 @@ export function runTurnCheck(options = {}, runner = runCommand) {
       /** @type {any} */
       let out = null;
       try { out = JSON.parse(res.stdout.trim()); } catch {}
-      const expected = mode === 'allow' ? 'auto_approve' : 'deny';
-      if (res.status !== 0 || out?.decision !== expected) {
-        contractFailures.push(`hook bridge ${mode} probe expected ${expected}, got ${res.status}/${res.stdout || res.stderr}`);
+      // A Claude allow yields no decision, so AGY's own rules still apply.
+      const expected = mode === 'allow' ? undefined : 'deny';
+      if (res.status !== 0 || out === null || out.decision !== expected) {
+        contractFailures.push(`hook bridge ${mode} probe expected ${mode === 'allow' ? 'no decision' : expected}, got ${res.status}/${res.stdout || res.stderr}`);
       }
     }
   } finally {

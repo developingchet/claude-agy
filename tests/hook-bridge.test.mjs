@@ -8,6 +8,7 @@ import test from 'node:test';
 
 import {
   mapAgyToolCall,
+  matchesClaudeMatcher,
   preflight,
   selfTest,
   translateAgyToClaude,
@@ -43,12 +44,179 @@ test('AGY tool calls map to Claude tools and unknown or incomplete calls are ref
     mapAgyToolCall({ name: 'edit_file', args: { Path: 'a.txt', Target: 'x', Replacement: 'y' } }),
     { ok: true, toolName: 'Edit', toolInput: { file_path: 'a.txt', old_string: 'x', new_string: 'y' } }
   );
-  const unknown = mapAgyToolCall({ name: 'search_web', args: { Query: 'x' } });
+  const unknown = mapAgyToolCall({ name: 'unknown_custom_tool', args: { Query: 'x' } });
   assert.equal(unknown.ok, false);
-  assert.match(unknown.reason, /unmapped AGY tool search_web/);
+  assert.match(unknown.reason, /unmapped AGY tool unknown_custom_tool/);
   const missing = mapAgyToolCall({ name: 'run_command', args: {} });
   assert.equal(missing.ok, false);
   assert.match(missing.reason, /unmapped AGY parameter run_command\.CommandLine/);
+});
+
+test('AGY search, web, directory, and subagent tools map to Claude tools and fail closed when required fields are missing', () => {
+  assert.deepEqual(
+    mapAgyToolCall({ name: 'search_web', args: { query: 'example domain' } }),
+    { ok: true, toolName: 'WebSearch', toolInput: { query: 'example domain' } }
+  );
+  assert.deepEqual(
+    mapAgyToolCall({ name: 'search_web', args: { Query: 'docs', domain: 'example.com' } }),
+    { ok: true, toolName: 'WebSearch', toolInput: { query: 'docs', allowed_domains: ['example.com'] } }
+  );
+  assert.equal(mapAgyToolCall({ name: 'search_web', args: {} }).ok, false);
+
+  assert.deepEqual(
+    mapAgyToolCall({ name: 'invoke_subagent', args: { Prompt: 'Inspect alpha.txt', Role: 'File Helper', TypeName: 'research' } }),
+    { ok: true, toolName: 'Agent', toolInput: { prompt: 'Inspect alpha.txt', description: 'File Helper', subagent_type: 'research' } }
+  );
+  assert.equal(mapAgyToolCall({ name: 'invoke_subagent', args: { Role: 'File Helper' } }).ok, false);
+
+  assert.deepEqual(
+    mapAgyToolCall({ name: 'grep_search', args: { Query: 'needle', SearchPath: '/repo' } }),
+    { ok: true, toolName: 'Grep', toolInput: { pattern: 'needle', path: '/repo' } }
+  );
+  assert.equal(mapAgyToolCall({ name: 'grep_search', args: {} }).ok, false);
+
+  assert.deepEqual(
+    mapAgyToolCall({ name: 'find_by_name', args: { Pattern: '*.mjs', SearchDirectory: '/repo' } }),
+    { ok: true, toolName: 'Glob', toolInput: { pattern: '*.mjs', path: '/repo' } }
+  );
+  assert.deepEqual(
+    mapAgyToolCall({ name: 'find_by_name', args: { SearchDirectory: '/repo' } }),
+    { ok: true, toolName: 'Glob', toolInput: { pattern: '*', path: '/repo' } }
+  );
+  assert.equal(mapAgyToolCall({ name: 'find_by_name', args: {} }).ok, false);
+
+  assert.deepEqual(
+    mapAgyToolCall({ name: 'list_dir', args: { DirectoryPath: '/repo' } }),
+    { ok: true, toolName: 'LS', toolInput: { path: '/repo' } }
+  );
+  assert.equal(mapAgyToolCall({ name: 'list_dir', args: {} }).ok, false);
+
+  assert.deepEqual(
+    mapAgyToolCall({ name: 'read_url_content', args: { Url: 'https://example.com' } }),
+    { ok: true, toolName: 'WebFetch', toolInput: { url: 'https://example.com' } }
+  );
+  assert.equal(mapAgyToolCall({ name: 'read_url_content', args: {} }).ok, false);
+});
+
+test('AGY MCP calls map to Claude MCP tool names and refuse names that cannot be rebuilt', () => {
+  assert.deepEqual(
+    mapAgyToolCall({ name: 'call_mcp_tool', args: { ServerName: 'payments-api', ToolName: 'list_charges', Arguments: { limit: 10 } } }),
+    { ok: true, toolName: 'mcp__payments-api__list_charges', toolInput: { limit: 10 } }
+  );
+  assert.deepEqual(
+    mapAgyToolCall({ name: 'call_mcp_tool', args: { ServerName: 'billing', ToolName: 'execute' } }),
+    { ok: true, toolName: 'mcp__billing__execute', toolInput: {} }
+  );
+  for (const args of [
+    { ServerName: 'a__b', ToolName: 'x' },
+    { ServerName: 'billing', ToolName: 'bad name' },
+    { ServerName: '', ToolName: 'execute' },
+    { ServerName: 'claude-user_', ToolName: 'execute' },
+    { ToolName: 'execute' },
+    { ServerName: 'billing', ToolName: 'execute', Arguments: ['not', 'an', 'object'] },
+  ]) {
+    const refused = mapAgyToolCall({ name: 'call_mcp_tool', args });
+    assert.equal(refused.ok, false, JSON.stringify(args));
+  }
+  // Plugin-prefixed MCP server names normalize via DEFAULT_SERVER_PREFIX_MAP or caller map.
+  assert.deepEqual(
+    mapAgyToolCall({ name: 'call_mcp_tool', args: { ServerName: 'claude-user_billing', ToolName: 'execute', Arguments: {} } }),
+    { ok: true, toolName: 'mcp__billing__execute', toolInput: {} }
+  );
+  assert.deepEqual(
+    mapAgyToolCall({ name: 'call_mcp_tool', args: { ServerName: 'claude-user_payments-api', ToolName: 'charge', Arguments: {} } }),
+    { ok: true, toolName: 'mcp__payments-api__charge', toolInput: {} }
+  );
+  assert.deepEqual(
+    mapAgyToolCall(
+      { name: 'call_mcp_tool', args: { ServerName: 'claude-billing-mkt_api', ToolName: 'post', Arguments: {} } },
+      { serverPrefixMap: { 'claude-billing-mkt_': 'plugin_billing_' } }
+    ),
+    { ok: true, toolName: 'mcp__plugin_billing_api__post', toolInput: {} }
+  );
+  assert.deepEqual(
+    mapAgyToolCall(
+      { name: 'call_mcp_tool', args: { ServerName: 'claude-user_billing', ToolName: 'execute', Arguments: {} } },
+      { serverPrefixMap: {} }
+    ),
+    { ok: true, toolName: 'mcp__claude-user_billing__execute', toolInput: {} }
+  );
+});
+
+test('server_prefix_map normalizes plugin-prefixed MCP calls in CLI and validates config', async () => {
+  await withTempDir(async (dir) => {
+    const marker = path.join(dir, 'guard.log');
+    const hookPath = path.join(dir, 'guard.mjs');
+    writeText(hookPath, [
+      "import fs from 'node:fs';",
+      "let b = '';",
+      "process.stdin.on('data', (d) => b += d);",
+      "process.stdin.on('end', () => {",
+      '  const payload = JSON.parse(b);',
+      `  fs.appendFileSync(${JSON.stringify(marker)}, payload.tool_name + '\\n');`,
+      "  process.stdout.write(JSON.stringify({ hookSpecificOutput: { permissionDecision: 'ask', permissionDecisionReason: 'guarded' } }));",
+      '});',
+    ].join('\n'));
+    const configPath = path.join(dir, 'hook-bridge.json');
+    writeJson(configPath, {
+      version: 1,
+      server_prefix_map: {
+        'claude-user_': '',
+        'claude-payments-mkt_': 'plugin_payments_',
+      },
+      hooks: {
+        'mcp-write-guard': {
+          event: 'PreToolUse',
+          matcher: '^mcp__(?:plugin_)?(?:payments|billing|dns-admin).*$',
+          command: `"${process.execPath}" "${hookPath}"`,
+          timeout: 10,
+        },
+      },
+    });
+    assert.equal(preflight(configPath).ok, true);
+
+    const invoke = (server, tool) => {
+      const res = spawnSync(process.execPath, [BRIDGE, '--config', configPath, '--id', 'mcp-write-guard'], {
+        input: JSON.stringify({
+          hookEventName: 'PreToolUse',
+          conversationId: 'c',
+          cwd: dir,
+          toolCall: { id: '1', name: 'call_mcp_tool', args: { ServerName: server, ToolName: tool, Arguments: {} } },
+        }),
+        encoding: 'utf8',
+        shell: false,
+        timeout: 15000,
+      });
+      assert.equal(res.status, 0, res.stderr);
+      return JSON.parse(res.stdout);
+    };
+
+    assert.deepEqual(invoke('claude-user_github', 'list_issues'), {});
+    assert.equal(fs.existsSync(marker), false);
+    assert.equal(invoke('claude-user_billing', 'execute').decision, 'ask');
+    assert.equal(invoke('claude-payments-mkt_api', 'charge').decision, 'ask');
+    assert.deepEqual(fs.readFileSync(marker, 'utf8').trim().split(/\r?\n/), [
+      'mcp__billing__execute',
+      'mcp__plugin_payments_api__charge',
+    ]);
+
+    for (const badMap of [
+      ['not-an-object'],
+      { 'missing-underscore': '' },
+      { bad__prefix_: '' },
+      { 'claude-user_': 'bad-replacement' },
+    ]) {
+      const badCfg = path.join(dir, 'bad-prefix.json');
+      writeJson(badCfg, {
+        version: 1,
+        server_prefix_map: badMap,
+        hooks: { h: { event: 'PreToolUse', command: 'echo x' } },
+      });
+      const check = preflight(badCfg);
+      assert.equal(check.ok, false, JSON.stringify(badMap));
+      assert.match(check.error, /server_prefix_map/);
+    }
+  });
 });
 
 test('AGY payloads translate to Claude payloads without raw AGY fields', () => {
@@ -94,7 +262,7 @@ test('Claude hook results translate to AGY decisions and fail closed on errors',
     status: 0,
     stdout: JSON.stringify({ hookSpecificOutput: { permissionDecision: 'allow' } }),
   });
-  assert.equal(allow.decision, 'auto_approve');
+  assert.equal(allow.decision, undefined, 'allow leaves the decision to AGY rules');
   const deny = translateClaudeResult('PreToolUse', {
     status: 0,
     stdout: JSON.stringify({ hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: 'no' } }),
@@ -172,7 +340,7 @@ test('the bridge CLI translates stdin, runs the Claude hook and always exits 0 w
 
     fs.rmSync(captured);
     const unmapped = spawnSync(process.execPath, [BRIDGE, '--config', configPath, '--id', 'hook-1'], {
-      input: JSON.stringify({ ...agyPayload, toolCall: { id: 't2', name: 'search_web', args: { Query: 'x' } } }),
+      input: JSON.stringify({ ...agyPayload, toolCall: { id: 't2', name: 'unknown_custom_tool', args: { Query: 'x' } } }),
       encoding: 'utf8',
       shell: false,
       timeout: 15000,
@@ -180,7 +348,7 @@ test('the bridge CLI translates stdin, runs the Claude hook and always exits 0 w
     assert.equal(unmapped.status, 0, unmapped.stderr);
     const unmappedOut = JSON.parse(unmapped.stdout);
     assert.equal(unmappedOut.decision, 'deny');
-    assert.match(unmappedOut.reason, /unmapped AGY tool search_web/);
+    assert.match(unmappedOut.reason, /unmapped AGY tool unknown_custom_tool/);
     assert.equal(fs.existsSync(captured), false, 'the Claude hook must not run for an unmapped tool');
 
     const missing = spawnSync(process.execPath, [BRIDGE, '--config', configPath, '--id', 'missing'], {
@@ -297,5 +465,108 @@ test('strict fixture mode exits nonzero on bridge failures and keep normal mode 
     const blockOut = JSON.parse(legitimate.stdout);
     assert.equal(blockOut.terminationBehavior, 'terminate');
     assert.equal(blockOut.injectSteps[0].errorMessage.userMessage, 'legitimate block');
+  });
+});
+
+test('matcher gating skips non-matching MCP and built-in calls and exports plugin_root', async () => {
+  const guardMatcher = '^mcp__(?:plugin_)?(?:payments|billing|dns-admin).*$';
+  assert.equal(matchesClaudeMatcher(guardMatcher, 'mcp__billing__execute'), true);
+  assert.equal(matchesClaudeMatcher(guardMatcher, 'mcp__payments-api__charge'), true);
+  assert.equal(matchesClaudeMatcher(guardMatcher, 'mcp__dns-admin__execute'), true);
+  assert.equal(matchesClaudeMatcher(guardMatcher, 'mcp__github__list_issues'), false);
+  assert.equal(matchesClaudeMatcher(guardMatcher, 'mcp__search__web_search'), false);
+  assert.equal(matchesClaudeMatcher('*', 'Read'), true);
+  assert.equal(matchesClaudeMatcher('', 'Read'), true);
+
+  await withTempDir(async (dir) => {
+    const marker = path.join(dir, 'ran.log');
+    const hookPath = path.join(dir, 'guard.mjs');
+    writeText(hookPath, [
+      "import fs from 'node:fs';",
+      "let b = '';",
+      "process.stdin.on('data', (d) => b += d);",
+      "process.stdin.on('end', () => {",
+      '  const payload = JSON.parse(b);',
+      `  fs.appendFileSync(${JSON.stringify(marker)}, JSON.stringify({ tool: payload.tool_name, root: process.env.CLAUDE_PLUGIN_ROOT, agyRoot: process.env.PLUGIN_ROOT }) + '\\n');`,
+      "  process.stdout.write(JSON.stringify({ hookSpecificOutput: { permissionDecision: 'ask', permissionDecisionReason: 'guard check' } }));",
+      '});',
+    ].join('\n'));
+    const pluginRoot = path.join(dir, 'my-plugin').replace(/\\/g, '/');
+    const configPath = path.join(dir, 'hook-bridge.json');
+    writeJson(configPath, {
+      version: 1,
+      hooks: {
+        'mcp-write-guard': {
+          event: 'PreToolUse',
+          matcher: guardMatcher,
+          plugin_root: pluginRoot,
+          command: `"${process.execPath}" "${hookPath}"`,
+          timeout: 10,
+        },
+        'bash-only': {
+          event: 'PreToolUse',
+          matcher: 'Bash',
+          command: `"${process.execPath}" "${hookPath}"`,
+          timeout: 10,
+        },
+      },
+    });
+    assert.equal(preflight(configPath).ok, true);
+
+    const invoke = (id, toolCall) => {
+      const res = spawnSync(process.execPath, [BRIDGE, '--config', configPath, '--id', id], {
+        input: JSON.stringify({ hookEventName: 'PreToolUse', conversationId: 'c', cwd: dir, toolCall }),
+        encoding: 'utf8',
+        shell: false,
+        timeout: 15000,
+      });
+      assert.equal(res.status, 0, res.stderr);
+      return JSON.parse(res.stdout);
+    };
+
+    // Non-matching MCP calls skip the hook script completely.
+    assert.deepEqual(invoke('mcp-write-guard', { id: '1', name: 'call_mcp_tool', args: { ServerName: 'github', ToolName: 'list_issues' } }), {});
+    assert.deepEqual(invoke('mcp-write-guard', { id: '2', name: 'call_mcp_tool', args: { ServerName: 'search', ToolName: 'web_search' } }), {});
+    assert.equal(fs.existsSync(marker), false, 'non-matching MCP calls must not run the hook');
+
+    // Matching MCP calls execute the hook and export plugin_root.
+    for (const [server, tool] of [['billing', 'execute'], ['payments-api', 'charge'], ['dns-admin', 'execute']]) {
+      const out = invoke('mcp-write-guard', { id: server, name: 'call_mcp_tool', args: { ServerName: server, ToolName: tool } });
+      assert.equal(out.decision, 'ask');
+    }
+    const logged = fs.readFileSync(marker, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line));
+    assert.deepEqual(logged.map((l) => l.tool), [
+      'mcp__billing__execute',
+      'mcp__payments-api__charge',
+      'mcp__dns-admin__execute',
+    ]);
+    assert.equal(logged[0].root, pluginRoot);
+    assert.equal(logged[0].agyRoot, pluginRoot);
+
+    // Non-MCP matcher skips read_file and runs run_command.
+    fs.rmSync(marker);
+    assert.deepEqual(invoke('bash-only', { id: 'r', name: 'read_file', args: { Path: 'a.txt' } }), {});
+    assert.equal(fs.existsSync(marker), false);
+    assert.equal(invoke('bash-only', { id: 'b', name: 'run_command', args: { CommandLine: 'echo hi' } }).decision, 'ask');
+    assert.equal(fs.existsSync(marker), true);
+
+    // Invalid regex in hook-bridge.json fails preflight and denies on invocation.
+    const badConfig = path.join(dir, 'bad-matcher.json');
+    writeJson(badConfig, {
+      version: 1,
+      hooks: {
+        broken: { event: 'PreToolUse', matcher: '[unclosed', command: 'echo x', timeout: 10 },
+      },
+    });
+    assert.equal(preflight(badConfig).ok, false);
+    assert.match(preflight(badConfig).error, /invalid matcher regex/);
+    const badInvoke = spawnSync(process.execPath, [BRIDGE, '--config', badConfig, '--id', 'broken'], {
+      input: JSON.stringify({ hookEventName: 'PreToolUse', conversationId: 'c', cwd: dir, toolCall: { id: '1', name: 'read_file', args: { Path: 'a.txt' } } }),
+      encoding: 'utf8',
+      shell: false,
+      timeout: 15000,
+    });
+    assert.equal(badInvoke.status, 0);
+    assert.equal(JSON.parse(badInvoke.stdout).decision, 'deny');
   });
 });

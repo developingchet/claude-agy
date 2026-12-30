@@ -14,6 +14,7 @@ import {
   buildSyntheticFixture,
   dryRunAndApply,
   fixtureArgs,
+  runMigrateCli,
   withTempDir,
   writeText,
 } from './helpers/migrate-fixtures.mjs';
@@ -107,5 +108,106 @@ test('user and plugin agents keep their skills and flag only skills the migratio
     assert.equal(fs.existsSync(path.join(pluginDir, 'agents', 'narrow.md')), false);
     assert.ok((dry.skipped_denied || []).some((s) => s.category === 'plugin_agent' && /claude-agy/.test(s.name)));
     assert.ok((dry.you_check || []).some((item) => item.category === 'agent_tools_unmapped'));
+  });
+});
+
+test('dropped agent tools, fields, and unmapped models are recorded with explicit reasons and listed as known gaps on sync check', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    writeText(
+      path.join(fx.claudeDir, 'agents', 'scanner.md'),
+      [
+        '---',
+        'name: scanner',
+        'description: Security scanner',
+        'model: custom-model-v2',
+        'omitClaudeMd: true',
+        'tools: Read, TaskCreate, TaskGet, TaskList, TaskUpdate, TaskOutput, TaskStop, AskUserQuestion, Workflow, Workflow(claude-security:scan), Agent(claude-security:explore), Agent(claude-security:scan-inventory, claude-security:explore), claude-security:custom',
+        '---',
+        'Scan.',
+      ].join('\n')
+    );
+
+    const { dry } = dryRunAndApply(fixtureArgs(fx, '--include-agents'));
+    const decisions = (dry.agent_decisions || []).filter((d) => d.agent === 'scanner');
+    const byItem = (item) => decisions.find((d) => d.item === item);
+
+    for (const tool of [
+      'TaskCreate',
+      'TaskGet',
+      'TaskList',
+      'TaskUpdate',
+      'TaskOutput',
+      'TaskStop',
+      'AskUserQuestion',
+      'Workflow',
+      'Workflow(claude-security:scan)',
+      'Agent(claude-security:explore)',
+      'Agent(claude-security:scan-inventory, claude-security:explore)',
+      'claude-security:custom',
+    ]) {
+      const entry = byItem(tool);
+      assert.ok(entry, `missing decision for ${tool}: ${JSON.stringify(decisions)}`);
+      assert.equal(entry.kind, 'tool');
+      assert.equal(entry.decision, 'drop');
+      assert.ok(entry.reason.length > 10);
+    }
+
+    const field = byItem('omitClaudeMd');
+    assert.ok(field);
+    assert.equal(field.kind, 'field');
+    assert.equal(field.decision, 'drop');
+    assert.match(field.reason, /CLAUDE\.md/);
+
+    const model = byItem('custom-model-v2');
+    assert.ok(model);
+    assert.equal(model.kind, 'model');
+    assert.equal(model.decision, 'omit_model');
+    assert.match(model.reason, /model alias map/);
+
+    const check = runMigrateCli(['--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir, '--sync', '--check', '--json']);
+    assert.equal(check.code, 0, check.stdout);
+    assert.equal(check.json.in_sync, true);
+    assert.deepEqual(check.json.planned_changes, []);
+    assert.ok(Array.isArray(check.json.known_gaps?.agents));
+    assert.ok(check.json.known_gaps.agents.some((d) => d.agent === 'scanner' && d.item === 'omitClaudeMd'));
+    assert.ok(check.json.known_gaps.agents.some((d) => d.agent === 'scanner' && d.item === 'custom-model-v2'));
+    assert.match(check.json.summary, /known agent drop\(s\)/);
+  });
+});
+
+test('standard Claude family model IDs map to AGY model tiers and runtime settings keys stay behind', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    const settingsPath = path.join(fx.claudeDir, 'settings.json');
+    const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    settings.autoMode = { enabled: true };
+    settings.permissions.defaultMode = 'acceptEdits';
+    settings.permissions.additionalDirectories = ['/extra/dir'];
+    fs.writeFileSync(settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
+
+    for (const [slug, model] of [
+      ['opus-agent', 'claude-opus-4-6'],
+      ['haiku-agent', 'claude-haiku-4-5-20251001'],
+      ['sonnet-agent', 'claude-sonnet-4-6'],
+      ['custom-agent', 'vendor-model-x'],
+    ]) {
+      writeText(path.join(fx.claudeDir, 'agents', `${slug}.md`), `---\nname: ${slug}\ndescription: ${slug}\nmodel: ${model}\n---\nBody.\n`);
+    }
+
+    const { dry } = dryRunAndApply(fixtureArgs(fx, '--include-agents'));
+    const userAgents = path.join(fx.geminiConfigDir, 'plugins', 'claude-user', 'agents');
+    assert.match(fs.readFileSync(path.join(userAgents, 'opus-agent.md'), 'utf8'), /model:\s*pro/);
+    assert.match(fs.readFileSync(path.join(userAgents, 'haiku-agent.md'), 'utf8'), /model:\s*flash/);
+    assert.match(fs.readFileSync(path.join(userAgents, 'sonnet-agent.md'), 'utf8'), /model:\s*inherit/);
+    assert.equal(/model:/.test(fs.readFileSync(path.join(userAgents, 'custom-agent.md'), 'utf8')), false);
+    assert.ok(dry.agent_decisions.some((d) => d.agent === 'custom-agent' && d.item === 'vendor-model-x' && d.decision === 'omit_model'));
+    assert.equal(dry.agent_decisions.some((d) => d.agent === 'opus-agent' && d.kind === 'model'), false);
+
+    const claudeSettings = dry.stays_behind.find((s) => s.category === 'claude_settings');
+    assert.ok(claudeSettings);
+    for (const key of ['autoMode', 'permissions.defaultMode', 'permissions.additionalDirectories']) {
+      assert.ok(claudeSettings.keys.includes(key), JSON.stringify(claudeSettings.keys));
+    }
   });
 });

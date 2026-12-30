@@ -137,8 +137,8 @@ function createWorkspaceServerStager({ mcpCtx, options, warnings, youCheck }) {
  * MCP Servers (Safe Selective Reuse -> plugins/claude-user/mcp_config.json)
  */
 export function planMcpServers(ctx) {
-  const { claudeJson, claudeUserPluginDir, existingAgyServerNames, filesToWrite, flags, options, parity,
-    paths, resolvedRepos, stageTextFile, staysBehind, unchangedItems, unreadableSources, warnings,
+  const { claudeJson, claudeUserPluginDir, existingAgyServerNames, filesToWrite, flags, migratedMcpServerAliases,
+    options, parity, paths, resolvedRepos, stageTextFile, staysBehind, unchangedItems, unreadableSources, warnings,
     youCheck } = ctx;
   const migratedMcpServers = {};
   const migratedMcpSources = new Map();
@@ -373,6 +373,13 @@ export function planMcpServers(ctx) {
 
   if (Object.keys(migratedMcpServers).length > 0) {
     flags.needsClaudeUserPlugin = true;
+    if (migratedMcpServerAliases) {
+      for (const serverName of Object.keys(migratedMcpServers)) {
+        const set = migratedMcpServerAliases.get(serverName) || new Set();
+        set.add(`claude-user_${serverName}`);
+        migratedMcpServerAliases.set(serverName, set);
+      }
+    }
 
     // AGY spawns stdio MCP servers without a hidden console on Windows, so
     // every local server flashes a window. Route each through a small launcher
