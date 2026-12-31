@@ -8,7 +8,7 @@ This policy covers the code, manifests, and skill definitions maintained in the 
 - `hooks/hooks.json` and `hooks/register.mjs`
 - `scripts/agy.mjs` and `scripts/lib/**`
 - `scripts/context-mcp.mjs`, `scripts/canary.mjs` and `scripts/gen-compat.mjs`
-- `scripts/migrate.mjs` and `scripts/mcp-hidden.mjs`
+- `scripts/migrate.mjs`, `scripts/mcp-hidden.mjs`, `scripts/hook-bridge.mjs` and `scripts/permission-guard.mjs`
 - `skills/delegate/` and `skills/migrate/`
 
 Vulnerabilities in upstream Google Antigravity CLI (`agy`) or Anthropic Claude Code itself should be reported through their respective official security channels.
@@ -17,8 +17,9 @@ Vulnerabilities in upstream Google Antigravity CLI (`agy`) or Anthropic Claude C
 
 | Version | Supported |
 | --- | --- |
+| `0.5.1` | Yes |
 | `0.5.0` | Yes |
-| `0.4.0` | Yes |
+| `0.4.0` | No |
 | `0.3.1` | No |
 | `0.3.0` | No |
 | `0.2.0` | No |
