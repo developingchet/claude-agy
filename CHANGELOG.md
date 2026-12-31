@@ -4,6 +4,11 @@
 
 - Migrated `claude-user` and `claude-project` plugin manifests now include `displayName` (`AGY Claude Sync` / `AGY Claude Sync (Project)`), `description`, `version`, and a bundled `assets/logo.png` icon copied from `.claude-plugin/icon.png`; migrated `claude-<slug>` plugin manifests preserve source `displayName`, `description`, and `version` or fall back to readable defaults.
 
+### Fixed
+
+- Preserved Claude hook handler `args` arrays inside `hook-bridge.json` (executed directly with `shell: false`), expanded `${CLAUDE_PLUGIN_ROOT}` / `${PLUGIN_ROOT}` inside `args`, stripped non-AGY fields (`args`, `async`, `onFailure`, `statusMessage`) from bridged `hooks.proposed.json` handlers, and validated `args` in `hook-bridge.mjs` and `assist.mjs`.
+- Recorded `--enable-hooks` output under the `enabled_hooks` manifest category and skipped it during `--sync` source-removed classification so `--sync --check` stays in sync after enabling hooks.
+
 ## 0.5.0
 
 ### Added

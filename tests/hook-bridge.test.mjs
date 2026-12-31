@@ -570,3 +570,64 @@ test('matcher gating skips non-matching MCP and built-in calls and exports plugi
     assert.equal(JSON.parse(badInvoke.stdout).decision, 'deny');
   });
 });
+
+test('hook-bridge executes command + args directly with shell:false and validates args', async () => {
+  await withTempDir(async (dir) => {
+    const scriptDir = path.join(dir, 'dir with spaces');
+    fs.mkdirSync(scriptDir, { recursive: true });
+    const hookScript = path.join(scriptDir, 'echo-args.mjs');
+    writeText(hookScript, [
+      "const arg = process.argv[2] || '';",
+      "process.stdout.write(JSON.stringify({ hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: 'arg:' + arg } }));",
+    ].join('\n'));
+    const cfgPath = path.join(dir, 'hook-bridge.json');
+    writeJson(cfgPath, {
+      version: 1,
+      hooks: {
+        withArgs: {
+          event: 'PreToolUse',
+          command: process.execPath,
+          args: [hookScript, 'hello world'],
+          matcher: 'Read',
+          timeout: 10,
+        },
+      },
+    });
+    assert.equal(preflight(cfgPath).ok, true);
+    const res = spawnSync(process.execPath, [BRIDGE, '--config', cfgPath, '--id', 'withArgs'], {
+      input: JSON.stringify({
+        hookEventName: 'PreToolUse',
+        conversationId: 'c',
+        cwd: dir,
+        toolCall: { id: '1', name: 'read_file', args: { Path: path.join(dir, 'a.txt') } },
+      }),
+      encoding: 'utf8',
+      shell: false,
+      timeout: 15000,
+    });
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.decision, 'deny');
+    assert.equal(out.reason, 'arg:hello world');
+
+    const badArgsCfg = path.join(dir, 'bad-args.json');
+    writeJson(badArgsCfg, {
+      version: 1,
+      hooks: {
+        bad: { event: 'PreToolUse', command: process.execPath, args: ['ok', 'bad\narg'] },
+      },
+    });
+    assert.equal(preflight(badArgsCfg).ok, false);
+    assert.match(preflight(badArgsCfg).error, /args must contain strings/);
+
+    const nonArrayCfg = path.join(dir, 'non-array-args.json');
+    writeJson(nonArrayCfg, {
+      version: 1,
+      hooks: {
+        bad: { event: 'PreToolUse', command: process.execPath, args: 'nope' },
+      },
+    });
+    assert.equal(preflight(nonArrayCfg).ok, false);
+    assert.match(preflight(nonArrayCfg).error, /args must be an array/);
+  });
+});

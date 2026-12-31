@@ -298,6 +298,7 @@ export function classifyRemovals({ created, modified, produced, paths, planRepos
   };
 
   for (const rec of created) {
+    if (rec.category === 'enabled_hooks') continue;
     if (produced.has(normalizePathForCompare(rec.path))) continue;
     const target = rec.path;
     const namespace = removableNamespaceRoot(target, paths, planRepos);

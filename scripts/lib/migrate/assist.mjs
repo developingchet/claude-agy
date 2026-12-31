@@ -326,6 +326,9 @@ export function validateHookDraft(dir, hooksPath, errors, runFixtures, gapsDoc =
             continue;
           }
           if (handler.enabled === true) errors.push(`hook definition ${hookId}.${eventName} handler must not be enabled`);
+          if (handler.args !== undefined) {
+            errors.push(`hook definition ${hookId}.${eventName} handler must not keep args; move args into hook-bridge.json`);
+          }
           handlers.push({ hookId, eventName, matcher: isToolEvent ? entry.matcher : null, command: handler.command });
         }
       }
@@ -363,7 +366,10 @@ export function validateHookDraft(dir, hooksPath, errors, runFixtures, gapsDoc =
       errors.push(`hook-bridge.json has no entry for ${apiId}`);
       continue;
     }
-    if (typeof entry.command === 'string' && /\$\{(?:CLAUDE_)?PLUGIN_ROOT\}/.test(entry.command)) {
+    if (
+      (typeof entry.command === 'string' && /\$\{(?:CLAUDE_)?PLUGIN_ROOT\}/.test(entry.command))
+      || (Array.isArray(entry.args) && entry.args.some((arg) => typeof arg === 'string' && /\$\{(?:CLAUDE_)?PLUGIN_ROOT\}/.test(arg)))
+    ) {
       errors.push(`hook-bridge.json entry ${apiId} uses unexpanded \${PLUGIN_ROOT}/\${CLAUDE_PLUGIN_ROOT}; resolve plugin script paths explicitly`);
     }
     if (typeof handler.matcher === 'string' && /\bcall_mcp_tool\b/.test(handler.matcher)) {

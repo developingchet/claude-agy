@@ -294,7 +294,13 @@ export function createBackupSnapshot(backupsRoot, targetPaths, roots = []) {
   };
 }
 
-/** @param {Map<string, any> | null} [index] */
+/**
+ * @param {Record<string, any>} manifest
+ * @param {string} filePath
+ * @param {string} hash
+ * @param {Map<string, any> | null} [index]
+ * @param {string | null} [category]
+ */
 export function recordCreatedFile(manifest, filePath, hash, index = null, category = null) {
   const resolved = path.resolve(filePath);
   const norm = normalizePathForCompare(resolved);
@@ -327,7 +333,14 @@ export function reverifyRecord(manifest, filePath, hash) {
   }
 }
 
-/** @param {Map<string, any> | null} [index] */
+/**
+ * @param {Record<string, any>} manifest
+ * @param {string} filePath
+ * @param {string} hash
+ * @param {string} [action]
+ * @param {Map<string, any> | null} [index]
+ * @param {string | null} [category]
+ */
 export function recordModifiedFile(manifest, filePath, hash, action = 'overwritten', index = null, category = null) {
   if (!Array.isArray(manifest.modified_files)) {
     manifest.modified_files = [];

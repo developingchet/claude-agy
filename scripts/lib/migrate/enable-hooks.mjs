@@ -290,9 +290,9 @@ export function applyEnableHooksPlan(options = {}) {
 
   atomicWriteFileSync(plan.active_hooks_path, plan.content, { mode: 0o600 });
   if (plan.action === 'create') {
-    recordCreatedFile(manifest, plan.active_hooks_path, plan.new_sha256);
+    recordCreatedFile(manifest, plan.active_hooks_path, plan.new_sha256, null, 'enabled_hooks');
   } else {
-    recordModifiedFile(manifest, plan.active_hooks_path, plan.new_sha256, 'overwritten');
+    recordModifiedFile(manifest, plan.active_hooks_path, plan.new_sha256, 'overwritten', null, 'enabled_hooks');
   }
   manifest.last_plan_id = plan.plan_id;
   saveManifest(plan.paths.manifestPath, manifest);
