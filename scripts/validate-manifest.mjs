@@ -16,6 +16,94 @@ const SEMVER_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 const PLUGIN_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const SKILL_KEYS = new Set(['name', 'description', 'license', 'compatibility', 'metadata', 'allowed-tools']);
 const USER_CONFIG_TYPES = new Set(['string', 'boolean', 'number']);
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const FORBIDDEN_PNG_CHUNKS = new Set(['tEXt', 'iTXt', 'zTXt', 'eXIf', 'tIME', 'oFFs']);
+const FORBIDDEN_WEBP_CHUNKS = new Set(['EXIF', 'XMP ']);
+const checkedImagePaths = new Set();
+
+function realOrResolved(filePath) {
+  try {
+    return fs.realpathSync(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
+function validateImageMetadata(filePath, label) {
+  const key = realOrResolved(filePath);
+  if (checkedImagePaths.has(key)) return;
+  checkedImagePaths.add(key);
+
+  let buf;
+  try {
+    buf = fs.readFileSync(filePath);
+  } catch (err) {
+    addError(`${label}: cannot read image (${err.code || err.message})`);
+    return;
+  }
+
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.png') {
+    if (buf.length < 8 || !buf.subarray(0, 8).equals(PNG_SIG)) {
+      addError(`${label}: invalid PNG signature`);
+      return;
+    }
+    let off = 8;
+    let sawIend = false;
+    while (off < buf.length) {
+      if (off + 12 > buf.length) {
+        addError(`${label}: truncated PNG chunk header at offset ${off}`);
+        return;
+      }
+      const len = buf.readUInt32BE(off);
+      const type = buf.subarray(off + 4, off + 8).toString('ascii');
+      const end = off + 12 + len;
+      if (end > buf.length) {
+        addError(`${label}: truncated PNG chunk "${type}" at offset ${off}`);
+        return;
+      }
+      if (FORBIDDEN_PNG_CHUNKS.has(type)) {
+        addError(`${label}: forbidden PNG metadata chunk "${type}" (strip ancillary metadata before committing)`);
+      }
+      off = end;
+      if (type === 'IEND') {
+        sawIend = true;
+        break;
+      }
+    }
+    if (!sawIend) {
+      addError(`${label}: missing PNG IEND chunk`);
+    } else if (off !== buf.length) {
+      addError(`${label}: trailing bytes after PNG IEND chunk`);
+    }
+    return;
+  }
+
+  if (ext === '.webp') {
+    if (buf.length < 12 || buf.subarray(0, 4).toString('ascii') !== 'RIFF' || buf.subarray(8, 12).toString('ascii') !== 'WEBP') {
+      addError(`${label}: invalid WebP RIFF header`);
+      return;
+    }
+    let off = 12;
+    while (off < buf.length) {
+      if (off + 8 > buf.length) {
+        addError(`${label}: truncated WebP chunk header at offset ${off}`);
+        return;
+      }
+      const fourcc = buf.subarray(off, off + 4).toString('ascii');
+      const size = buf.readUInt32LE(off + 4);
+      const next = off + 8 + size + (size % 2);
+      if (next > buf.length) {
+        addError(`${label}: truncated WebP chunk "${fourcc.trim()}" at offset ${off}`);
+        return;
+      }
+      if (FORBIDDEN_WEBP_CHUNKS.has(fourcc)) {
+        addError(`${label}: forbidden WebP metadata chunk "${fourcc.trim()}" (strip metadata before committing)`);
+      }
+      off = next;
+    }
+  }
+}
 
 function rel(filePath) {
   return path.relative(pluginRoot, filePath) || '.';
@@ -144,6 +232,8 @@ function validatePluginManifest() {
         addError('plugin.json: icon must stay inside the plugin directory');
       } else if (!fs.existsSync(iconPath) || !fs.statSync(iconPath).isFile()) {
         addError(`plugin.json: icon file not found (${manifest.icon})`);
+      } else {
+        validateImageMetadata(iconPath, manifest.icon);
       }
     }
   }
@@ -276,9 +366,24 @@ function validateSkills() {
   }
 }
 
+function validateMediaAssets() {
+  for (const dirName of ['.claude-plugin', '.github']) {
+    const dirPath = path.join(pluginRoot, dirName);
+    if (!fs.existsSync(dirPath) || !fs.statSync(dirPath).isDirectory()) continue;
+    for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (ext !== '.png' && ext !== '.webp') continue;
+      const filePath = path.join(dirPath, entry.name);
+      validateImageMetadata(filePath, `${dirName}/${entry.name}`);
+    }
+  }
+}
+
 validatePluginManifest();
 validateHooksManifest();
 validateSkills();
+validateMediaAssets();
 
 for (const warning of warnings) process.stderr.write(`warning: ${warning}\n`);
 if (errors.length > 0) {
