@@ -25,6 +25,7 @@ const TYPES_NODE_VERSION = '22.20.7';
 const REQUIRED_CLEAN = [
   'hooks/',
   'scripts/',
+  'tools/',
   'tests/plugin/',
 ];
 

@@ -31,7 +31,7 @@ import {
   getWslInfo,
   isWslWindowsMount,
 } from './host-env.mjs';
-import { loadPluginUserConfig } from './plugin-config.mjs';
+import { auditPluginConfigConflicts, loadPluginUserConfig } from './plugin-config.mjs';
 import { probeAgyCapabilities, probeContainmentReadiness } from './capabilities.mjs';
 import { AGY_STATE_DIR_RE, AUTH_RE, HOST_SANDBOX_RE, isTestIsolation } from './util.mjs';
 
@@ -374,8 +374,9 @@ export async function cmdDoctor(rest = []) {
     );
   }
   const containment = probeContainmentReadiness();
-  if (pluginCfg.resolved?.containment === 'bwrap' && !containment.bwrap.available) {
-    warnings.push(`containment is set to bwrap, so every run will be refused (exit 17): ${containment.bwrap.reason}`);
+  const configAudit = auditPluginConfigConflicts(pluginCfg.resolved, pluginCfg.parsed, { platform: effPlatform, containment });
+  for (const issue of configAudit.issues) {
+    warnings.push(issue.message);
   }
 
   const report = {
@@ -409,6 +410,7 @@ export async function cmdDoctor(rest = []) {
     admin_settings: adminSettings,
     permissions_audit: permissionsAudit,
     containment,
+    config_audit: configAudit,
     migration_sync: probeMigrationSync(homeDir),
     hook_bridge: probeHookBridge(homeDir, skipHostGeminiAudits, process.cwd()),
     ambient_env_vars_scrubbed: detectAmbientEnvVars(),

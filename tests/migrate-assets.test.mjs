@@ -180,64 +180,15 @@ test('migrate 9: --include-agents supports convert mode and link mode (agents.js
     assert.equal(unConvApply.code, 0);
     assert.equal(fs.existsSync(userAgentPath), false);
 
-    // --- 9b. --agents-mode link (live pointer in agents.json + foreign entry preservation + surgical uninstall) ---
-    const agentsJsonPath = path.join(fx.geminiConfigDir, 'agents.json');
-    writeJson(agentsJsonPath, { entries: [{ path: '/foreign/custom/agents', exclude: [] }] });
-
-    // link needs the opt-in registry; without it the request downgrades to convert
-    const downgraded = runMigrateCli([
+    // --agents-mode link is removed and rejected cleanly.
+    const rejectedLink = runMigrateCli([
       '--home', fx.homeDir,
       '--gemini-config', fx.geminiConfigDir,
       '--include-agents',
       '--agents-mode', 'link',
     ]);
-    assert.equal(downgraded.code, 0);
-    assert.equal(downgraded.json?.agents_mode, 'convert');
-    assert.ok(
-      (downgraded.json?.compatibility_warnings ?? []).some((w) => w.category === 'agents_mode'),
-      'Expected agents_mode warning when link lacks --experimental-json-registry',
-    );
-
-    const linkArgs = [
-      '--home', fx.homeDir,
-      '--gemini-config', fx.geminiConfigDir,
-      '--include-agents',
-      '--agents-mode', 'link',
-      '--experimental-json-registry',
-    ];
-    const dryLink = runMigrateCli(linkArgs);
-    assert.equal(dryLink.code, 0, `Dry link failed: ${dryLink.stdout}`);
-    assert.equal(dryLink.json?.agents_mode, 'link');
-    assert.ok(
-      (dryLink.json?.compatibility_warnings ?? []).some(
-        (w) => w.category === 'agent_link_frontmatter' && /disallowedTools/.test(w.message),
-      ),
-      'Expected agent_link_frontmatter warning for Claude-only frontmatter keys',
-    );
-
-    const applyLink = runMigrateCli([...linkArgs, '--apply', '--plan-id', dryLink.json.plan_id]);
-    assert.equal(applyLink.code, 0, `Apply link failed: ${applyLink.stdout}`);
-
-    // Zero duplicated agent file in claude-user/agents/
-    assert.equal(fs.existsSync(userAgentPath), false, 'link mode must NOT copy agents into claude-user/agents/');
-
-    const agentsJson = JSON.parse(fs.readFileSync(agentsJsonPath, 'utf8'));
-    assert.equal(agentsJson.entries.length, 2);
-    assert.equal(agentsJson.entries[0].path, '/foreign/custom/agents');
-    assert.equal(agentsJson.entries[1].path.includes('\\'), false);
-    assert.ok(agentsJson.entries[1].path.endsWith('/.claude/agents'));
-
-    // Surgical --uninstall removes ONLY migrator's agents.json entry while preserving foreign entry!
-    const unLinkDry = runMigrateCli(['--uninstall', '--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir]);
-    assert.equal(unLinkDry.code, 0);
-    const unLinkApply = runMigrateCli([
-      '--uninstall', '--apply', '--plan-id', unLinkDry.json.plan_id,
-      '--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir,
-    ]);
-    assert.equal(unLinkApply.code, 0, `Uninstall link failed: ${unLinkApply.stdout}`);
-
-    const postAgentsJson = JSON.parse(fs.readFileSync(agentsJsonPath, 'utf8'));
-    assert.deepEqual(postAgentsJson.entries, [{ path: '/foreign/custom/agents', exclude: [] }]);
+    assert.equal(rejectedLink.code, 1);
+    assert.match(rejectedLink.json?.error || '', /--agents-mode link was removed/);
   });
 });
 

@@ -930,7 +930,7 @@ export function planProjectAssets(ctx) {
         if (convertedHooks.mapped) {
           needsRepoProjectPlugin = true;
           const stagedBridge = stageHookBridgeFiles(
-            { stageTextFile },
+            { stageTextFile, stagedBridgePaths: ctx.stagedBridgePaths },
             repoProjectPluginDir,
             bridge,
             'claude-project hooks',

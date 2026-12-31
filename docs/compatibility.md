@@ -10,7 +10,7 @@ A mode marked "refused" is one the wrapper offers but turns down on the recorded
 
 | CLI | Version tested | Recorded | Read-only | Write | ACP | Client enforcement | Sandbox | OS containment | Known issues |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Antigravity (`agy`) | 1.6.6 | 2026-12-30, win32 | yes | yes (Auto) | yes (Auto only) | yes | Auto mode's terminal sandbox on write runs; `agy acp --sandbox` under client enforcement | bwrap (Linux/WSL2); docker refused | [4](#known-issues) |
+| Antigravity (`agy`) | 1.6.6 | 2026-12-30, win32 | yes | yes (Auto) | yes (Auto only) | yes | Auto mode's terminal sandbox on write runs; `agy acp --sandbox` under client enforcement | bwrap (Linux/WSL2), seatbelt (macOS), auto; docker refused | [4](#known-issues) |
 
 ## Capabilities
 
@@ -29,7 +29,7 @@ Safety-relevant flags the wrapper checks in AGY's help, and the flags in that he
 
 ## Migration findings
 
-- Junctioned plugin skill folders are counted by `agy plugin validate` but omitted from `agy plugin list --json` and not loaded at runtime; a plugin directory reached through a junction does load. File links could not be created on this account for probing. Migration therefore copies skills and offers no filesystem junction or symlink link mode; `--link-mode auto` uses the documented JSON registry pointers and copies the rest.
+- Junctioned plugin skill folders are counted by `agy plugin validate` but omitted from `agy plugin list --json` and not loaded at runtime; a plugin directory reached through a junction does load. File links could not be created on this account for probing. Migration therefore copies skills into documented AGY plugin directories and does not offer `--link-mode` or `--experimental-json-registry`.
 - `~/.gemini/config/agents.json` live pointers load in `agy agent` with absolute paths using forward slashes; `exclude` matches an item basename with or without `.md` and does not match frontmatter names. `skills.json` uses the same documented schema.
 - `agy plugin import claude` staged a fixture under `.gemini/config/plugins/<manifest-name>/`, kept `.claude-plugin/plugin.json`, wrote a root `plugin.json`, converted a command to a `<plugin>-cmd-<name>` skill, and copied its agent and `.mcp.json` to `mcp_config.json`. The fixture hooks file was not in the imported tree.
 - Headless print mode on 1.6.5 takes the prompt attached to the flag (`--print=<prompt>`); `--print --mode auto --prompt "..."` treats `--mode` as the prompt and exits 2.

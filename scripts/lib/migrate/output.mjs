@@ -39,7 +39,6 @@ export function scopeFlagArgs(options) {
   if (options.agentsMode && options.agentsMode !== 'convert') {
     parts.push('--agents-mode', options.agentsMode);
   }
-  if (options.experimentalJsonRegistry) parts.push('--experimental-json-registry');
   if (options.includeUserMemory) parts.push('--include-user-memory');
   if (options.applyPermissions && options.applyPermissions !== 'off') {
     parts.push('--apply-permissions', options.applyPermissions);
@@ -83,6 +82,23 @@ export function buildRestoreCommand(options, planId) {
 
 export function buildPromoteCommand(options, planId) {
   const parts = ['node', shellQuote(MIGRATE_SCRIPT_PATH), '--promote-proposal', shellQuote(options.promoteProposal)];
+  parts.push(...locationArgs(options));
+  if (planId) parts.push('--apply', '--plan-id', planId);
+  return parts.join(' ');
+}
+
+export function buildEnableHooksCommand(options, planId) {
+  const parts = ['node', shellQuote(MIGRATE_SCRIPT_PATH), '--enable-hooks', shellQuote(options.enableHooks)];
+  if (options.plugin) parts.push('--plugin', shellQuote(options.plugin));
+  if (options.smokeTest) parts.push('--smoke-test');
+  parts.push(...locationArgs(options));
+  if (planId) parts.push('--apply', '--plan-id', planId);
+  return parts.join(' ');
+}
+
+export function buildRepairCommand(options, planId) {
+  const parts = ['node', shellQuote(MIGRATE_SCRIPT_PATH), '--repair-manifest'];
+  if (options.pruneStale) parts.push('--prune-stale');
   parts.push(...locationArgs(options));
   if (planId) parts.push('--apply', '--plan-id', planId);
   return parts.join(' ');

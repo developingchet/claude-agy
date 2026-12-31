@@ -88,5 +88,5 @@ See [AGENTS.md](AGENTS.md) for the condensed repository architecture and invaria
 
 ## Performance checks
 
-Run `node scripts/benchmark.mjs` to time incremental token updates and signed migration
+Run `node tools/benchmark.mjs` to time incremental token updates and signed migration
 checkpoints in a temporary directory. The benchmark verifies the final count and MAC.

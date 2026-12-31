@@ -2,7 +2,7 @@
  * Command-line parsing for the migration CLI and the --only category groups.
  */
 
-import { VALID_AGENTS_MODES, VALID_APPLY_PERMISSIONS, VALID_LINK_MODES } from './constants.mjs';
+import { VALID_AGENTS_MODES, VALID_APPLY_PERMISSIONS } from './constants.mjs';
 import { SCOPE_FLAGS } from './migration-options.mjs';
 import { validateCliPath } from './path-guard.mjs';
 
@@ -181,9 +181,7 @@ Options:
                                    <repo>/.mcp.json, repo permissions, and (with --include-agents) .claude/agents
   --include-agents                 Opt into custom agent migration (~/.claude/agents/*.md
                                    and with --include-repos, <repo>/.claude/agents/*.md)
-  --agents-mode <convert|link>     How agents migrate (default: convert; link writes a live pointer
-                                   in ~/.gemini/config/agents.json when --experimental-json-registry
-                                   is active). Implies --include-agents.
+  --agents-mode <convert>          How agents migrate (default: convert). Implies --include-agents.
   --include-user-memory            Opt into migrating machine-local home-directory auto-memory ONLY
                                    (~/.claude/projects/<encoded-home>/memory/*.md -> claude-user rules;
                                    repo auto-memory is NEVER copied into git-tracked repos)
@@ -195,14 +193,6 @@ Options:
   --use-native-import              Stage enabled non-denied Claude plugins into an isolated temp HOME
                                    and import via official \`agy plugin import claude\`, then enforce
                                    the self-delegation denylist and disable hooks.json -> hooks.proposed.json
-  --experimental-json-registry     Opt into skills.json / agents.json live pointers. Both the JSON
-                                   manifests and directory discovery are documented; copying stays the
-                                   default because it is portable across AGY builds.
-  --link-mode <copy|auto>          copy (default): copy assets into plugin folders. auto: use JSON
-                                   registry live pointers where available and copy the rest. Filesystem
-                                   junction/symlink link modes are not offered: on AGY 1.6.5 a
-                                   junctioned plugin skill folder was counted by validate but skipped
-                                   by plugin list and not loaded.
   --project <dir>                  Explicit project repo root (repeatable; otherwise reads
                                    recorded repos from ~/.claude.json when --include-repos is set)
   --register-project <dir>         Add a repository root to the recorded migration projects
@@ -231,6 +221,15 @@ Options:
   --promote-proposal <plan-id>     Plan (or with --apply --plan-id, execute) promotion of a validated
                                    hook proposal from proposals/<plan-id>/proposed/ into its claude-*
                                    plugin directory, keeping hooks disabled (never writes hooks.json)
+  --enable-hooks <id,...|all>      Preview (or with --apply --plan-id, enable) reviewed hook
+                                   definitions from hooks.proposed.json into hooks.json
+  --plugin <claude-slug>           Target plugin directory for --enable-hooks (default: claude-user)
+  --smoke-test                     With --enable-hooks: run isolated mock-stdin bridge fixtures before
+                                   allowing activation
+  --repair-manifest                Preview (or with --apply --plan-id, apply) re-verification of
+                                   legacy unverified manifest records against current sources
+  --prune-stale                    With --repair-manifest: back up and remove unmodified stale
+                                   unverified files no longer produced by the plan
   --take-source <path>             With --sync, replace one edited destination with the conversion of its
                                    changed source (repeatable; the edited file is backed up first)
   --original-flags                 With --sync, for a manifest that does not record its flags: the scope
@@ -255,8 +254,6 @@ Options:
  * @property {boolean} includeUserMemory
  * @property {string} applyPermissions
  * @property {boolean} useNativeImport
- * @property {boolean} experimentalJsonRegistry
- * @property {string} linkMode
  * @property {string[]} projects
  * @property {boolean} uninstall
  * @property {string | null} home
@@ -281,6 +278,11 @@ Options:
  * @property {boolean} assist
  * @property {boolean} runFixtures
  * @property {string | null} promoteProposal
+ * @property {string | null} enableHooks
+ * @property {string | null} plugin
+ * @property {boolean} smokeTest
+ * @property {boolean} repairManifest
+ * @property {boolean} pruneStale
  * @property {boolean} json
  * @property {boolean} help
  */
@@ -301,8 +303,6 @@ export function parseCliArgs(argv) {
     includeUserMemory: false,
     applyPermissions: 'off',
     useNativeImport: false,
-    experimentalJsonRegistry: false,
-    linkMode: 'copy',
     projects: [],
     registerProjects: [],
     uninstall: false,
@@ -326,6 +326,11 @@ export function parseCliArgs(argv) {
     assist: false,
     runFixtures: false,
     promoteProposal: null,
+    enableHooks: null,
+    plugin: null,
+    smokeTest: false,
+    repairManifest: false,
+    pruneStale: false,
     human: false,
     json: false,
     help: false,
@@ -335,6 +340,8 @@ export function parseCliArgs(argv) {
     '--plan-id',
     '--restore',
     '--promote-proposal',
+    '--enable-hooks',
+    '--plugin',
     '--only',
     '--agents-mode',
     '--apply-permissions',
@@ -395,8 +402,11 @@ export function parseCliArgs(argv) {
         break;
       case '--agents-mode': {
         const val = takeValue().trim().toLowerCase();
+        if (val === 'link') {
+          throw new Error('--agents-mode link was removed: migration uses AGY\'s documented plugin directory layout. Use --agents-mode convert.');
+        }
         if (!VALID_AGENTS_MODES.includes(val)) {
-          throw new Error(`Invalid --agents-mode value "${val}": expected "convert" or "link"`);
+          throw new Error(`Invalid --agents-mode value "${val}": expected "convert"`);
         }
         opts.agentsMode = val;
         opts.agentsModeExplicit = true;
@@ -417,18 +427,10 @@ export function parseCliArgs(argv) {
         opts.useNativeImport = true;
         break;
       case '--experimental-json-registry':
-        opts.experimentalJsonRegistry = true;
-        break;
+        throw new Error('--experimental-json-registry was removed: migration uses AGY\'s documented plugin directory layout (copying into plugins/claude-user/ and plugins/claude-<slug>/).');
       case '--link-mode': {
         const val = takeValue().trim().toLowerCase();
-        if (val === 'junction' || val === 'symlink') {
-          throw new Error(`--link-mode ${val} is not offered: on AGY 1.6.5 a junctioned plugin skill folder was counted by plugin validate but omitted from plugin list and not loaded; file links could not be verified. Use --link-mode copy or --link-mode auto.`);
-        }
-        if (!VALID_LINK_MODES.includes(val)) {
-          throw new Error(`Invalid --link-mode value "${val}": expected "copy" or "auto" (filesystem junction and symlink links are not offered)`);
-        }
-        opts.linkMode = val;
-        break;
+        throw new Error(`--link-mode ${val} was removed: migration uses AGY's documented plugin directory copy layout.`);
       }
       case '--project':
         opts.projects.push(validateCliPath(takeValue(), '--project'));
@@ -510,6 +512,27 @@ export function parseCliArgs(argv) {
         opts.promoteProposal = val;
         break;
       }
+      case '--enable-hooks': {
+        const val = takeValue().trim();
+        if (!val) throw new Error('--enable-hooks requires a hook ID, comma-separated list, or "all"');
+        opts.enableHooks = val;
+        break;
+      }
+      case '--plugin': {
+        const val = takeValue().trim();
+        if (!val) throw new Error('--plugin requires a claude-* plugin slug');
+        opts.plugin = val;
+        break;
+      }
+      case '--smoke-test':
+        opts.smokeTest = true;
+        break;
+      case '--repair-manifest':
+        opts.repairManifest = true;
+        break;
+      case '--prune-stale':
+        opts.pruneStale = true;
+        break;
       case '--human':
         opts.human = true;
         break;
@@ -529,9 +552,6 @@ export function parseCliArgs(argv) {
   // silently get a plan that omits the assets they named.
   if (opts.projects.length > 0) opts.includeRepos = true;
   if (opts.agentsModeExplicit) opts.includeAgents = true;
-  // `auto` uses the documented JSON registry pointers where available and
-  // copies everything else; filesystem links are not offered.
-  if (opts.linkMode === 'auto') opts.experimentalJsonRegistry = true;
 
   if (opts.sync && (opts.status || opts.uninstall || opts.restore)) {
     throw new Error('--sync cannot be combined with --status, --uninstall, or --restore');
@@ -545,11 +565,23 @@ export function parseCliArgs(argv) {
   if (opts.check && opts.apply) {
     throw new Error('--check is read-only and cannot be combined with --apply');
   }
-  if (opts.assist && (opts.apply || opts.sync || opts.status || opts.uninstall || opts.restore || opts.promoteProposal)) {
-    throw new Error('--assist is dry-run only and cannot be combined with --apply, --sync, --status, --uninstall, --restore, or --promote-proposal');
+  if (opts.assist && (opts.apply || opts.sync || opts.status || opts.uninstall || opts.restore || opts.promoteProposal || opts.enableHooks || opts.repairManifest)) {
+    throw new Error('--assist is dry-run only and cannot be combined with --apply, --sync, --status, --uninstall, --restore, --promote-proposal, --enable-hooks, or --repair-manifest');
   }
-  if (opts.promoteProposal && (opts.sync || opts.status || opts.uninstall || opts.restore)) {
-    throw new Error('--promote-proposal cannot be combined with --sync, --status, --uninstall, or --restore');
+  if (opts.promoteProposal && (opts.sync || opts.status || opts.uninstall || opts.restore || opts.enableHooks || opts.repairManifest)) {
+    throw new Error('--promote-proposal cannot be combined with --sync, --status, --uninstall, --restore, --enable-hooks, or --repair-manifest');
+  }
+  if (opts.enableHooks && (opts.sync || opts.status || opts.uninstall || opts.restore || opts.repairManifest)) {
+    throw new Error('--enable-hooks cannot be combined with --sync, --status, --uninstall, --restore, or --repair-manifest');
+  }
+  if (opts.repairManifest && (opts.sync || opts.status || opts.uninstall || opts.restore)) {
+    throw new Error('--repair-manifest cannot be combined with --sync, --status, --uninstall, or --restore');
+  }
+  if ((opts.plugin || opts.smokeTest) && !opts.enableHooks) {
+    throw new Error('--plugin and --smoke-test apply only to --enable-hooks');
+  }
+  if (opts.pruneStale && !opts.repairManifest) {
+    throw new Error('--prune-stale applies only to --repair-manifest');
   }
   if (opts.runFixtures && !opts.assist) {
     throw new Error('--run-fixtures applies only to --assist');

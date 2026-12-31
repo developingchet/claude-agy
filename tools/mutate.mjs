@@ -6,7 +6,7 @@
 // The working tree is never modified.
 //
 // Usage:
-//   node scripts/mutate.mjs --file scripts/lib/permissions.mjs \
+//   node tools/mutate.mjs --file scripts/lib/permissions.mjs \
 //     --test "node --test --test-concurrency=1 tests/agy-permissions.test.mjs" \
 //     [--max 40] [--seed 1] [--timeout 120000] [--operators comparison,logical] \
 //     [--min-score 60] [--json report.json] [--keep-temp]
@@ -27,7 +27,7 @@ const COPY_EXCLUDES = new Set(['.git', 'node_modules', '.serena', '.claude', '.g
 
 function usage(message) {
   if (message) console.error(`mutate: ${message}`);
-  console.error('Usage: node scripts/mutate.mjs --file <module> --test "<command>" [--max N] [--seed N] [--timeout ms] [--operators a,b] [--min-score N] [--json <file>] [--keep-temp]');
+  console.error('Usage: node tools/mutate.mjs --file <module> --test "<command>" [--max N] [--seed N] [--timeout ms] [--operators a,b] [--min-score N] [--json <file>] [--keep-temp]');
   process.exit(2);
 }
 

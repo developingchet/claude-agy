@@ -90,3 +90,34 @@ test('/agy-pane answers other arguments with its usage line and opens nothing', 
   expect(answer.text).toStartWith('Usage: /agy-pane')
   expect(opened).toEqual([])
 })
+
+test('/agy-sync reports drift and rejects mutating flags', async ($, on) => {
+  seedState(on, {})
+  on('process.run', () => ({
+    value: {
+      exitCode: 2,
+      stdout: JSON.stringify({ ok: true, in_sync: false, planned_changes: [{}, {}], manifest_integrity: 'verified', unverified_records: 0 }),
+      stderr: '',
+    },
+  }))
+  const refused = await runAsPerson($, 'agy-sync', '--apply')
+  expect(refused.text).toStartWith('Usage: /agy-sync')
+
+  const answer = await runAsPerson($, 'agy-sync', '')
+  expect(answer.text).toContain('drift detected')
+  expect(answer.text).toContain('2 planned change(s)')
+})
+
+test('/agy-review fills the prompt box without spending quota', async ($, on) => {
+  seedState(on, {})
+  const filled: string[] = []
+  on('prompt.read', () => ({ value: { text: '', cursor: 0 } }))
+  on('prompt.fill', (_$, e) => {
+    filled.push(e.text)
+    return { isFilled: true }
+  })
+  const answer = await runAsPerson($, 'agy-review', 'main neon')
+  expect(answer.text).toContain('prompt box')
+  expect(filled[0]).toContain('against main')
+  expect(filled[0]).toContain('AGY model: neon')
+})

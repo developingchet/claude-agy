@@ -37,7 +37,7 @@ export function planClaudeSettings(ctx) {
  * Build structured 12-category parity matrix with sync_mode
  */
 export function buildParityMatrix(ctx) {
-  const { applyPermissions, effectiveAgentsMode, options, parity, useJsonRegistry, useNativeImport } = ctx;
+  const { applyPermissions, effectiveAgentsMode, options, parity, useNativeImport } = ctx;
   const resolveStandardStatus = (entry) => {
     if (entry.planned > 0) return 'planned';
     if (entry.unchanged > 0) return 'up_to_date';
@@ -49,13 +49,11 @@ export function buildParityMatrix(ctx) {
     {
       asset: 'skills',
       status: resolveStandardStatus(parity.skills),
-      sync_mode: useJsonRegistry ? 'live_pointer' : 'snapshot_copy',
+      sync_mode: 'snapshot_copy',
       discovered: parity.skills.discovered,
       planned: parity.skills.planned,
-      opt_in_flag: useJsonRegistry ? null : '--experimental-json-registry',
-      note: useJsonRegistry
-        ? 'Live skills.json pointers are opt-in: both skills.json and directory discovery are documented, but copied files stay the default for portability. Standalone skills go to the claude-user plugin, plugin skills to plugins/claude-<slug>/.'
-        : 'Copies skills into AGY directories by default. Pass --experimental-json-registry to register ~/.gemini/config/skills.json live pointers instead; both locations are documented by Antigravity.',
+      opt_in_flag: null,
+      note: 'Copies skills into AGY plugin directories (claude-user/skills/ and plugins/claude-<slug>/skills/).',
     },
     {
       asset: 'commands',
@@ -96,38 +94,28 @@ export function buildParityMatrix(ctx) {
     {
       asset: 'plugins',
       status: resolveStandardStatus(parity.plugins),
-      sync_mode: useNativeImport
-        ? 'snapshot_copy'
-        : useJsonRegistry
-          ? 'live_pointer'
-          : 'snapshot_copy',
+      sync_mode: 'snapshot_copy',
       discovered: parity.plugins.discovered,
       planned: parity.plugins.planned,
-      opt_in_flag: '--experimental-json-registry / --use-native-import',
+      opt_in_flag: '--use-native-import',
       note: useNativeImport
         ? 'Native import (--use-native-import): stages enabled non-denied plugins in isolated temp HOME, runs official `agy plugin import claude`, enforces denylist, and disables any imported hooks.json -> hooks.proposed.json.'
-        : useJsonRegistry
-          ? 'Experimental live pointers (--experimental-json-registry): registers <plugin>/skills directly in ~/.gemini/config/skills.json (zero copy) and emits adapters in plugins/claude-<slug>/ for commands, MCP, and disabled hooks.'
-          : 'Copies plugin skills, converted commands, converted agents, MCP (${PLUGIN_ROOT}), and disabled hooks.proposed.json into ~/.gemini/config/plugins/claude-<slug>/ (documented AGY directory discovery). With --include-repos, a project- or local-scoped plugin is mapped into its own repository\'s .agents/plugins/claude-<slug>/ instead of the global directory.',
+        : 'Copies plugin skills, converted commands, converted agents, MCP (${PLUGIN_ROOT}), and disabled hooks.proposed.json into ~/.gemini/config/plugins/claude-<slug>/ (documented AGY directory discovery). With --include-repos, a project- or local-scoped plugin is mapped into its own repository\'s .agents/plugins/claude-<slug>/ instead of the global directory.',
     },
     {
       asset: 'agents',
       status: !options.includeAgents ? 'opt_in' : resolveStandardStatus(parity.agents),
       sync_mode: !options.includeAgents
         ? 'opt_in_available'
-        : effectiveAgentsMode === 'link'
-          ? 'live_pointer'
-          : 'generated_adapter',
+        : 'generated_adapter',
       discovered: parity.agents.discovered,
       planned: parity.agents.planned,
-      opt_in_flag: '--include-agents [--agents-mode convert|link]',
+      opt_in_flag: '--include-agents',
       note: !options.includeAgents
         ? (parity.agents.planned + parity.agents.unchanged > 0
-          ? 'Plugin agents migrate with their plugin (best-effort translation with warnings for dropped fields). User and repository agents stay behind due to Claude-only fields (disallowedTools, permissionMode, hooks, mcpServers); pass --include-agents (--agents-mode convert or link) to opt in.'
-          : 'Stays behind by default due to Claude-only fields (disallowedTools, permissionMode, hooks, mcpServers). Pass --include-agents (--agents-mode convert or link) to opt in; plugin agents migrate with their plugin.')
-        : effectiveAgentsMode === 'link'
-          ? 'Live-linked (--include-agents --agents-mode link): registers ~/.claude/agents directly in ~/.gemini/config/agents.json (zero duplication; Claude-only frontmatter keys are ignored by AGY), while plugin and repository agents convert.'
-          : 'Best-effort translation (--include-agents --agents-mode convert): sets subagent: true, maps tools/models/skills, and emits warnings for every dropped Claude-only field.',
+          ? 'Plugin agents migrate with their plugin (best-effort translation with warnings for dropped fields). User and repository agents stay behind due to Claude-only fields (disallowedTools, permissionMode, hooks, mcpServers); pass --include-agents to opt in.'
+          : 'Stays behind by default due to Claude-only fields (disallowedTools, permissionMode, hooks, mcpServers). Pass --include-agents to opt in; plugin agents migrate with their plugin.')
+        : 'Best-effort translation (--include-agents): sets subagent: true, maps tools/models/skills, and emits warnings for every dropped Claude-only field.',
     },
     {
       asset: 'user_memory',

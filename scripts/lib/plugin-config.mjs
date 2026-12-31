@@ -10,14 +10,16 @@ export const TRANSPORT_LEVELS = new Set(['stream-json', 'acp']);
 export const SYNC_PERMISSIONS_LEVELS = new Set(['off', 'deny-ask', 'all']);
 export const ENFORCEMENT_LEVELS = new Set(['agy', 'client']);
 export const AUTO_ROUTE_LEVELS = new Set(['flag', 'settings']);
-export const CONTAINMENT_LEVELS = new Set(['off', 'bwrap']);
-export const DOCKER_CONTAINMENT_REFUSAL = 'Docker containment is not supported: the CLI would need its sign-in baked into the image, and stopping the docker client does not stop the container. Use bwrap on a Linux or WSL2 host.';
+export const PRESET_LEVELS = new Set(['standard', 'client-enforced', 'contained']);
+export const CONTAINMENT_LEVELS = new Set(['off', 'bwrap', 'seatbelt', 'auto']);
+export const DOCKER_CONTAINMENT_REFUSAL = 'Docker containment is not supported: the CLI would need its sign-in baked into the image, and stopping the docker client does not stop the container. Use bwrap on a Linux or WSL2 host, or seatbelt on macOS.';
 export const DEFAULT_ANSWER_TIMEOUT_SECONDS = 120;
 export const MAX_ANSWER_TIMEOUT_SECONDS = 3600;
 /**
  * Plugin options after layering, in the form `userConfig` stores them.
  *
  * @typedef {object} PluginConfigValues
+ * @property {string} preset
  * @property {string} default_model
  * @property {string} default_effort
  * @property {string} default_transport
@@ -39,6 +41,7 @@ export const MAX_ANSWER_TIMEOUT_SECONDS = 3600;
 
 /** @type {Readonly<PluginConfigValues>} */
 const PLUGIN_CONFIG_DEFAULTS = Object.freeze({
+  preset: 'standard',
   default_model: '',
   default_effort: '',
   default_transport: 'stream-json',
@@ -58,6 +61,7 @@ const PLUGIN_CONFIG_DEFAULTS = Object.freeze({
   min_quota: '',
 });
 const PLUGIN_CONFIG_ENV_MAP = Object.freeze([
+  ['preset', 'CLAUDE_PLUGIN_OPTION_PRESET'],
   ['default_model', 'CLAUDE_PLUGIN_OPTION_DEFAULT_MODEL'],
   ['default_effort', 'CLAUDE_PLUGIN_OPTION_DEFAULT_EFFORT'],
   ['default_transport', 'CLAUDE_PLUGIN_OPTION_DEFAULT_TRANSPORT'],
@@ -98,7 +102,7 @@ const FORBIDDEN_PLUGIN_CONFIG_KEYS = new Set([
 // agent the repository defines the default for every run, and default_model
 // and default_effort would let it pick the most expensive model and effort.
 const PROJECT_IGNORED_PLUGIN_CONFIG_KEYS = new Set([
-  'sync_claude_permissions', 'default_transport', 'enforcement', 'auto_route', 'containment',
+  'preset', 'sync_claude_permissions', 'default_transport', 'enforcement', 'auto_route', 'containment',
   'default_agent', 'default_model', 'default_effort',
 ]);
 
@@ -318,8 +322,69 @@ export function validateContainment(raw, label) {
   }
   return validateEnumOption(raw, label, CONTAINMENT_LEVELS, {
     lowerCase: true,
-    hint: 'Hint: Expected "off" or "bwrap".',
+    hint: 'Hint: Expected "off", "bwrap", "seatbelt", or "auto".',
   });
+}
+
+/**
+ * Audit layered plugin configuration for mutually incompatible or unavailable
+ * option combinations without throwing.
+ * @param {PluginConfigValues} resolved
+ * @param {{ max_tokens?: number | null, max_cost?: number | null }} parsed
+ * @param {{ platform?: string, containment?: { bwrap?: { available?: boolean, reason?: string | null }, seatbelt?: { available?: boolean, reason?: string | null } } | null }} [host]
+ * @returns {{ ok: boolean, issues: Array<{ code: string, severity: 'error' | 'warning', message: string }> }}
+ */
+export function auditPluginConfigConflicts(resolved, parsed, host = {}) {
+  /** @type {Array<{ code: string, severity: 'error' | 'warning', message: string }>} */
+  const issues = [];
+  const transport = resolved.default_transport;
+  const enforcement = resolved.enforcement;
+  const containmentMode = resolved.containment;
+  const syncPerms = resolved.sync_claude_permissions;
+  const maxTokens = parsed?.max_tokens ?? 0;
+  const maxCost = parsed?.max_cost ?? 0;
+  if (transport === 'acp' && enforcement !== 'client' && syncPerms !== 'off') {
+    issues.push({
+      code: 'acp_with_sync_permissions',
+      severity: 'error',
+      message: `default_transport "acp" cannot be combined with sync_claude_permissions "${syncPerms}" unless enforcement is "client".`,
+    });
+  }
+  if ((transport === 'acp' || enforcement === 'client') && ((maxTokens ?? 0) > 0 || (maxCost ?? 0) > 0)) {
+    issues.push({
+      code: 'acp_with_usage_budget',
+      severity: 'error',
+      message: 'ACP and client-enforced runs report usage only at the end of a turn, so max_tokens/max_cost budgets will be refused.',
+    });
+  }
+  if (transport === 'acp' && resolved.auto_route === 'settings') {
+    issues.push({
+      code: 'acp_with_auto_route_settings',
+      severity: 'warning',
+      message: 'auto_route "settings" applies only to stream-json runs and is ignored when default_transport is "acp".',
+    });
+  }
+  const c = host.containment;
+  if (c && containmentMode === 'bwrap' && !c.bwrap?.available) {
+    issues.push({
+      code: 'containment_unavailable',
+      severity: 'error',
+      message: `containment is set to bwrap, so every run will be refused (exit 17): ${String(c.bwrap?.reason || 'missing bubblewrap').replace(/\.+$/, '')}.`,
+    });
+  } else if (c && containmentMode === 'seatbelt' && !c.seatbelt?.available) {
+    issues.push({
+      code: 'containment_unavailable',
+      severity: 'error',
+      message: `containment is set to seatbelt, so every run will be refused (exit 17): ${String(c.seatbelt?.reason || 'missing sandbox-exec').replace(/\.+$/, '')}.`,
+    });
+  } else if (c && containmentMode === 'auto' && !c.bwrap?.available && !c.seatbelt?.available) {
+    issues.push({
+      code: 'containment_unavailable',
+      severity: 'error',
+      message: `containment is set to auto, so every run will be refused (exit 17): neither bwrap nor seatbelt is available on ${host.platform || process.platform}.`,
+    });
+  }
+  return { ok: issues.every((i) => i.severity !== 'error'), issues };
 }
 
 function validateBooleanValue(raw, label) {
@@ -484,6 +549,22 @@ export function loadPluginUserConfig({ cwd = process.cwd(), env = process.env, h
       }
       if (BUDGET_PLUGIN_CONFIG_KEYS.has(key)) {
         applyBudgetOption(key, val, label, sourceLabel);
+      } else if (key === 'preset') {
+        const presetVal = validateEnumOption(val, label, PRESET_LEVELS, {
+          lowerCase: true,
+          hint: 'Hint: Expected "standard", "client-enforced", or "contained".',
+        });
+        resolved.preset = presetVal;
+        if (presetVal === 'client-enforced') {
+          resolved.default_transport = 'acp';
+          resolved.enforcement = 'client';
+          if (!Object.prototype.hasOwnProperty.call(rawOptions, 'sync_claude_permissions')) {
+            resolved.sync_claude_permissions = 'off';
+          }
+        } else if (presetVal === 'contained') {
+          if (resolved.containment === 'off') resolved.containment = 'auto';
+          resolved.default_redact = true;
+        }
       } else if (key === 'default_model') {
         resolved.default_model = validateNonFlagString(val, label, { allowEmpty: true });
       } else if (key === 'default_effort') {

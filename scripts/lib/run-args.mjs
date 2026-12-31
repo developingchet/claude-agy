@@ -55,6 +55,7 @@ const DIFF_BASE_REF_RE = /^[A-Za-z0-9._/@~^-]+$/;
  * @property {boolean} stdin
  * @property {string} cwd
  * @property {string[]} addDirs
+ * @property {string[]} images
  * @property {string | null} model
  * @property {string | null} effort
  * @property {string | null} agent
@@ -92,7 +93,6 @@ const DIFF_BASE_REF_RE = /^[A-Za-z0-9._/@~^-]+$/;
  * @property {number | null} maxTokens
  * @property {number | null} maxCost
  * @property {number | null} minQuota
- * @property {boolean} requireQuota
  * @property {number} [salvageTimeoutMs]  Grace after a result event before the turn is salvaged.
  * @property {Record<string, boolean>} explicit  Options given on the command line, so defaults leave them alone.
  */
@@ -104,7 +104,7 @@ const DIFF_BASE_REF_RE = /^[A-Za-z0-9._/@~^-]+$/;
 export function parseRunArgs(argv) {
   /** @type {RunOptions} */
   const opts = {
-    prompt: null, promptFile: null, stdin: false, cwd: process.cwd(), addDirs: [],
+    prompt: null, promptFile: null, stdin: false, cwd: process.cwd(), addDirs: [], images: [],
     model: null, effort: null, agent: null, syncClaudePermissions: 'off', resume: null, resumeLast: false,
     readOnly: false, explicitAuto: false, allowUrl: false,
     diff: false, diffBaseRef: null, isolated: false,
@@ -118,7 +118,6 @@ export function parseRunArgs(argv) {
     maxTokens: null,
     maxCost: null,
     minQuota: null,
-    requireQuota: false,
     explicit: {
       model: false,
       effort: false,
@@ -172,6 +171,7 @@ export function parseRunArgs(argv) {
       case '--stdin': noVal(); opts.stdin = true; break;
       case '--cwd': opts.cwd = nextVal(); break;
       case '--add-dir': opts.addDirs.push(nextVal()); break;
+      case '--image': opts.images.push(nextVal()); break;
       case '--model': {
         opts.model = validateNonFlagString(nextVal(), '--model');
         opts.explicit.model = true;
@@ -293,7 +293,6 @@ export function parseRunArgs(argv) {
       case '--min-quota':
         opts.minQuota = tighterBudget(opts.minQuota, validateQuotaPercent(nextVal(), '--min-quota'), 'max');
         break;
-      case '--require-quota': noVal(); opts.requireQuota = true; break;
       case '--answer-dir': opts.answerDir = nextVal(); break;
       case '--allow-unsandboxed': noVal(); opts.allowUnsandboxed = true; break;
       case '--answer-timeout': {

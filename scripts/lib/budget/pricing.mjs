@@ -12,9 +12,13 @@
 // draws on a subscription or quota, so the estimate is a yardstick for a
 // budget, not the amount the account is charged.
 
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
 import { fail } from '../cli.mjs';
-import { ROUTER_CONFIG_FILE, loadRouterConfig } from '../orchestrate/router.mjs';
-import { getEnvCaseInsensitive, isTestIsolation } from '../util.mjs';
+import { ROUTER_CONFIG_FILE, assignCostTiers, loadRouterConfig, validateFamily } from '../orchestrate/router.mjs';
+import { getEnvCaseInsensitive, isTestIsolation, readJsonSafe } from '../util.mjs';
 
 /**
  * @typedef {import('../orchestrate/router.mjs').Family} Family
@@ -81,15 +85,55 @@ export function priceSourceProblem(family) {
 }
 
 /**
+ * Resolve optional user pricing override JSON path, or null when none applies.
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string | null}
+ */
+export function resolveUserPricingFile(env = process.env) {
+  const explicit = getEnvCaseInsensitive(env, 'AGY_MODELS_PRICING_FILE');
+  if (typeof explicit === 'string' && explicit.trim()) return path.resolve(explicit.trim());
+  const homeOverride = getEnvCaseInsensitive(env, 'CLAUDE_AGY_HOME');
+  if (typeof homeOverride === 'string' && homeOverride.trim() && !isTestIsolation(env)) {
+    return path.join(path.resolve(homeOverride.trim()), 'models-pricing.json');
+  }
+  if (!isTestIsolation(env)) {
+    return path.join(os.homedir(), '.claude', 'agy-models.json');
+  }
+  return null;
+}
+
+/**
  * The cost table. Under test isolation AGY_TEST_MODELS_FILE points at another
- * copy, so tests can price models without editing the shipped table. A price
- * without a complete price_source refuses the whole table.
+ * copy, so tests can price models without editing the shipped table. Optional
+ * user overrides merge by family id and fail closed on invalid JSON or missing
+ * `price_source`.
  * @param {NodeJS.ProcessEnv} [env]
  * @returns {RouterConfig}
  */
 export function loadCostTable(env = process.env) {
   const override = isTestIsolation(env) ? getEnvCaseInsensitive(env, 'AGY_TEST_MODELS_FILE') : undefined;
   const config = loadRouterConfig(typeof override === 'string' && override.trim() ? override.trim() : ROUTER_CONFIG_FILE);
+  const userFile = resolveUserPricingFile(env);
+  if (userFile && fs.existsSync(userFile)) {
+    const res = readJsonSafe(userFile, { requireObject: true });
+    if (!res.ok || !res.exists || res.empty) {
+      fail(`Cannot read user pricing override ${userFile}: ${res.message || 'missing or empty'}`);
+    }
+    const extraFamilies = /** @type {any} */ (res.data)?.families;
+    if (!Array.isArray(extraFamilies) || extraFamilies.length === 0) {
+      fail(`User pricing override ${userFile} needs a non-empty "families" array`);
+    }
+    const mergedById = new Map(config.families.map((f) => [f.id, { ...f }]));
+    for (const raw of extraFamilies) {
+      validateFamily(raw);
+      const problem = priceSourceProblem(raw);
+      if (problem) fail(`User pricing override family ${raw.id}: ${problem}`);
+      mergedById.set(raw.id, { ...raw });
+    }
+    const mergedFamilies = [...mergedById.values()];
+    assignCostTiers(mergedFamilies);
+    config.families = mergedFamilies;
+  }
   for (const family of config.families) {
     const problem = priceSourceProblem(family);
     if (problem) fail(`Router family ${family.id}: ${problem}`);

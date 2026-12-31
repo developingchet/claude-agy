@@ -238,20 +238,18 @@ test('a quota minimum is checked against the cached quota of the model\'s group'
   await withTempDir(async (dir) => {
     const cacheDir = path.join(dir, 'cache');
     const env = { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_AGY_CACHE_DIR: cacheDir };
-    const opts = (extra) => ({ model: 'gemini-4-hydrogen-low', maxTokens: null, maxCost: null, minQuota: 25, requireQuota: false, ...extra });
+    const opts = (extra) => ({ model: 'gemini-4-hydrogen-low', maxTokens: null, maxCost: null, minQuota: 25, ...extra });
 
-    for (const requireQuota of [false, true]) {
-      assert.throws(() => resolveBudgetPlan({ opts: opts({ requireQuota }), env, warnings: [] }), (err) => {
-        assert.ok(err instanceof CliError);
-        assert.equal(err.exitCode, EXIT.BUDGET_EXCEEDED);
-        assert.equal(err.details.budget.exceeded, 'min_quota');
-        assert.equal(err.details.budget.quota.source, 'unknown');
-        assert.match(err.message, /Quota is unknown \(no quota has been cached yet\)/);
-        assert.match(err.message, /agy\.mjs quota/);
-        assert.match(err.message, /clear min_quota/);
-        return true;
-      }, `unknown quota refuses the run (requireQuota: ${requireQuota})`);
-    }
+    assert.throws(() => resolveBudgetPlan({ opts: opts(), env, warnings: [] }), (err) => {
+      assert.ok(err instanceof CliError);
+      assert.equal(err.exitCode, EXIT.BUDGET_EXCEEDED);
+      assert.equal(err.details.budget.exceeded, 'min_quota');
+      assert.equal(err.details.budget.quota.source, 'unknown');
+      assert.match(err.message, /Quota is unknown \(no quota has been cached yet\)/);
+      assert.match(err.message, /agy\.mjs quota/);
+      assert.match(err.message, /clear min_quota/);
+      return true;
+    }, 'unknown quota refuses the run');
 
     writeQuotaCache(cacheDir, { gemini: { name: 'Gemini Models', remaining: 0.1 }, claude: { name: 'Claude', remaining: 0.9 } });
     assert.throws(() => resolveBudgetPlan({ opts: opts(), env, warnings: [] }), (err) => {
@@ -272,7 +270,7 @@ test('without a model a quota minimum covers every quota group the default model
   await withTempDir(async (dir) => {
     const cacheDir = path.join(dir, 'cache');
     const env = { CLAUDE_AGY_TEST_ISOLATED: '1', CLAUDE_AGY_CACHE_DIR: cacheDir };
-    const opts = { model: null, maxTokens: null, maxCost: null, minQuota: 25, requireQuota: false };
+    const opts = { model: null, maxTokens: null, maxCost: null, minQuota: 25 };
 
     writeQuotaCache(cacheDir, { gemini: { name: 'Gemini Models', remaining: 0.6 } });
     assert.throws(() => resolveBudgetPlan({ opts, env, warnings: [] }), (err) => {
@@ -299,7 +297,7 @@ test('without a model a quota minimum covers every quota group the default model
 test('a cost budget needs a priced model and is not guessed', async () => {
   await withTempDir(async (dir) => {
     const env = { CLAUDE_AGY_TEST_ISOLATED: '1', AGY_TEST_MODELS_FILE: pricedModelsFile(dir) };
-    const base = { maxTokens: null, maxCost: 0.5, minQuota: null, requireQuota: false };
+    const base = { maxTokens: null, maxCost: 0.5, minQuota: null };
     assert.throws(() => resolveBudgetPlan({ opts: { ...base, model: null }, env, warnings: [] }), /the default model .* has none/);
     assert.throws(() => resolveBudgetPlan({ opts: { ...base, model: 'gemini-4-neon-high' }, env, warnings: [] }), /family "neon" has no price_usd_per_mtok/);
     assert.throws(() => resolveBudgetPlan({ opts: { ...base, model: 'mystery-model' }, env, warnings: [] }), /matches no family/);
@@ -544,9 +542,8 @@ test('--min-quota refuses to start below the cached quota and when quota is unkn
     const configured = await runWrapperAsync(args.filter((a) => a !== '--min-quota' && a !== '25'), { env: { ...env, CLAUDE_PLUGIN_OPTION_MIN_QUOTA: '25' } });
     assert.equal(configured.code, EXIT.BUDGET_EXCEEDED, 'a configured minimum refuses unknown quota too');
 
-    const required = await runWrapperAsync([...args, '--require-quota'], { env });
-    assert.equal(required.code, EXIT.BUDGET_EXCEEDED, required.stdout);
-    assert.match(required.json.error, /Quota is unknown/);
+    const removedFlag = await runWrapperAsync([...args, '--require-quota'], { env });
+    assert.equal(removedFlag.code, EXIT.USAGE_ERROR, '--require-quota is rejected as an unknown flag');
   });
 });
 
@@ -635,7 +632,7 @@ test('a quota exactly at the minimum, or a cache exactly at its age limit, still
     const maxAge = loadRouterConfig().quota.budget_cache_seconds;
     writeQuotaCache(cacheDir, { gemini: { name: 'Gemini Models', remaining: 0.25 } }, Date.now() - maxAge * 1000);
     const plan = resolveBudgetPlan({
-      opts: { model: 'gemini-4-hydrogen-low', maxTokens: null, maxCost: null, minQuota: 25, requireQuota: true },
+      opts: { model: 'gemini-4-hydrogen-low', maxTokens: null, maxCost: null, minQuota: 25 },
       env,
       warnings: [],
     });
@@ -661,4 +658,41 @@ test('a lower final sum cannot hide an increase in one counter', () => {
   meter.observeStep(1, { input_tokens: 850, output_tokens: 150 });
   assert.equal(meter.observeTotal({ input_tokens: 900, output_tokens: 50 }, { final: true }), 'tokens');
   assert.equal(meter.snapshot().used.tokens, 1050);
+});
+
+test('user pricing overrides merge custom families and fail closed on invalid entries', async () => {
+  await withTempDir(async (dir) => {
+    const overrideFile = path.join(dir, 'models-pricing.json');
+    fs.writeFileSync(overrideFile, JSON.stringify({
+      families: [
+        {
+          id: 'custom-fast',
+          quota_group: 'gemini',
+          slug: 'custom-fast-{effort}',
+          efforts: ['low', 'medium'],
+          price_usd_per_mtok: { input: 0.5, output: 1.5 },
+          price_source: {
+            model: 'Custom Fast',
+            api_model: 'custom-fast',
+            tier: 'Standard',
+            url: 'https://example.com/pricing',
+            checked: '2026-12-30',
+          },
+        },
+      ],
+    }));
+    const env = { CLAUDE_AGY_TEST_ISOLATED: '1', AGY_MODELS_PRICING_FILE: overrideFile };
+    const table = loadCostTable(env);
+    const custom = table.families.find((f) => f.id === 'custom-fast');
+    assert.ok(custom);
+    assert.equal(custom.cost_tier, 1, 'cheaper custom family ranks first');
+
+    fs.writeFileSync(overrideFile, '{invalid json');
+    assert.throws(() => loadCostTable(env), /Cannot read user pricing override/);
+
+    fs.writeFileSync(overrideFile, JSON.stringify({
+      families: [{ id: 'bad', quota_group: 'gemini', slug: 'bad-{effort}', efforts: ['low'], price_usd_per_mtok: { input: 1, output: 2 } }],
+    }));
+    assert.throws(() => loadCostTable(env), /price_source/);
+  });
 });

@@ -15,5 +15,5 @@
     "noFallthroughCasesInSwitch": true,
     "maxNodeModuleJsDepth": 0
   },
-  "include": ["scripts/**/*.mjs"]
+  "include": ["scripts/**/*.mjs", "tools/**/*.mjs"]
 }

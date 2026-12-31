@@ -16,6 +16,7 @@
 // (timeout, nohup, nice, env), so environment assignments made through `env`
 // reach an allowed inner command there; that behaviour is Antigravity's.
 
+import { AGY_PLUGIN_PREFIX_RE } from '../agy-schema.mjs';
 import { INJECTIONS, chainingProbes, interpreterCanaries } from './canaries.mjs';
 import { agyPathTarget, isBroadPathGlob, platformOf, resolveRulePath } from './paths.mjs';
 import { SAFE_ENV_VARS } from './programs.mjs';
@@ -49,7 +50,7 @@ const WORKSPACE_BASE = `/${WORKSPACE_SEGMENTS.join('/')}`;
 
 const MAX_MCP_MATCHER_CHARS = 4096;
 const MCP_MATCHER_TOKEN_RE = /(?<![A-Za-z0-9_])mcp__/;
-const PLUGIN_PREFIX_RE = /^claude-[a-z0-9-]+_(.+)$/i;
+const PLUGIN_PREFIX_RE = AGY_PLUGIN_PREFIX_RE;
 
 /**
  * Collect Claude `PreToolUse` matcher regexes that explicitly target MCP tools

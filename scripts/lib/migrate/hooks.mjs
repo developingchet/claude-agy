@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { AGENT_TOOL_MAP, HOOK_BRIDGE_SCRIPT_PATH, HOOK_EVENT_MAP } from './constants.mjs';
-import { isDirectory, safeRealpath } from './fs-utils.mjs';
+import { isDirectory, normalizePathForCompare, safeRealpath } from './fs-utils.mjs';
 import { walkSafeContainedDirectory } from './plugin-discovery.mjs';
 
 // AGY expects matcher/hooks groups for these events and flat handler lists
@@ -327,14 +327,14 @@ export function createHookBridge() {
 
 /**
  * Stage the bridge script and its command map beside a hooks.proposed.json.
- * @param {{ stageTextFile: Function }} ctx
+ * @param {{ stageTextFile: Function, stagedBridgePaths?: Set<string> }} ctx
  * @param {string} targetDir
  * @param {{ entries: Record<string, any> } | null | undefined} bridge
  * @param {string} label
  * @param {'user' | 'project' | 'plugin'} [scope]
- * @param {{ serverPrefixMap?: Record<string, string> }} [options]
+ * @param {{ serverPrefixMap?: Record<string, string>, sharedBridgeTarget?: string }} [options]
  */
-export function stageHookBridgeFiles({ stageTextFile }, targetDir, bridge, label, scope = 'user', options = {}) {
+export function stageHookBridgeFiles({ stageTextFile, stagedBridgePaths }, targetDir, bridge, label, scope = 'user', options = {}) {
   const entries = bridge && bridge.entries ? bridge.entries : {};
   if (Object.keys(entries).length === 0) return { files: 0, changed: false };
   const prefix = scope === 'plugin' ? 'plugin_' : scope === 'project' ? 'project_' : '';
@@ -346,15 +346,24 @@ export function stageHookBridgeFiles({ stageTextFile }, targetDir, bridge, label
   for (const key of Object.keys(rawPrefixMap).sort()) {
     serverPrefixMap[key] = rawPrefixMap[key];
   }
+  const bridgeTarget = options.sharedBridgeTarget
+    ? path.resolve(options.sharedBridgeTarget)
+    : path.resolve(path.join(targetDir, 'hook-bridge.mjs'));
+  const bridgeKey = normalizePathForCompare(bridgeTarget);
   let changed = false;
-  const source = fs.readFileSync(HOOK_BRIDGE_SCRIPT_PATH, 'utf8');
-  const scriptStatus = stageTextFile(
-    path.join(targetDir, 'hook-bridge.mjs'),
-    source,
-    `${prefix}hook_bridge`,
-    `Copy the hook bridge into ${label}`
-  );
-  if (scriptStatus !== 'unchanged') changed = true;
+  let files = 0;
+  if (!stagedBridgePaths || !stagedBridgePaths.has(bridgeKey)) {
+    const source = fs.readFileSync(HOOK_BRIDGE_SCRIPT_PATH, 'utf8');
+    const scriptStatus = stageTextFile(
+      bridgeTarget,
+      source,
+      `${prefix}hook_bridge`,
+      `Copy the hook bridge into ${label}`
+    );
+    if (stagedBridgePaths) stagedBridgePaths.add(bridgeKey);
+    if (scriptStatus !== 'unchanged') changed = true;
+    files += 1;
+  }
   const configStatus = stageTextFile(
     path.join(targetDir, 'hook-bridge.json'),
     `${JSON.stringify({ version: 1, server_prefix_map: serverPrefixMap, hooks: entries }, null, 2)}\n`,
@@ -362,7 +371,8 @@ export function stageHookBridgeFiles({ stageTextFile }, targetDir, bridge, label
     `Write the hook bridge command map for ${label}`
   );
   if (configStatus !== 'unchanged') changed = true;
-  return { files: 2, changed };
+  files += 1;
+  return { files, changed };
 }
 
 /**
@@ -371,11 +381,14 @@ export function stageHookBridgeFiles({ stageTextFile }, targetDir, bridge, label
  * @param {Array<{ source: string, hooks: Record<string, any> }>} rawHooksSources
  * @param {object[]} warnings
  * @param {string} targetLabel
- * @param {{ hookId?: string, pluginRoot?: string, bridge?: { register(event: string, command: string, timeout?: any, opts?: { matcher?: string, pluginRoot?: string }): string } | null }} [options]
+ * @param {{ hookId?: string, pluginRoot?: string, bridgeScriptRef?: string, bridge?: { register(event: string, command: string, timeout?: any, opts?: { matcher?: string, pluginRoot?: string }): string } | null }} [options]
  * @returns {{ mapped: Record<string, any> | null, unmapped: Record<string, any> | null, convertedCount: number, unmappedCount: number }}
  */
 export function convertHooksObject(rawHooksSources, warnings, targetLabel, options = {}) {
   const hookId = options.hookId || 'claude-user';
+  const bridgeScriptRef = typeof options.bridgeScriptRef === 'string' && options.bridgeScriptRef.trim()
+    ? options.bridgeScriptRef.trim()
+    : './hook-bridge.mjs';
   const pluginRoot = typeof options.pluginRoot === 'string' && options.pluginRoot.trim()
     ? options.pluginRoot.trim()
     : undefined;
@@ -438,7 +451,7 @@ export function convertHooksObject(rawHooksSources, warnings, targetLabel, optio
               matcher: rawMatcher,
               pluginRoot,
             });
-            copy.command = `node ./hook-bridge.mjs --config ./hook-bridge.json --id ${id}`;
+            copy.command = `node ${bridgeScriptRef} --config ./hook-bridge.json --id ${id}`;
           }
           return copy;
         });

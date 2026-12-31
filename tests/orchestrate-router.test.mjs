@@ -167,3 +167,24 @@ test('a cost tier written in the table is ignored, and a family without a price 
     removeTempDir(dir);
   }
 });
+
+test('decideRoute adapts effort and family to cached availableModels', () => {
+  const config = loadRouterConfig();
+  const res = decideRoute({
+    text: 'Review the authentication middleware for bugs',
+    config,
+    availableModels: ['gemini-4-neon-medium', 'gemini-4-hydrogen-low'],
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.family, 'neon');
+  assert.equal(res.model, 'gemini-4-neon-medium');
+  assert.ok(res.reasons.some((r) => /cached agy models/.test(r)));
+
+  const fallback = decideRoute({
+    text: 'Review the authentication middleware for bugs',
+    config,
+    availableModels: ['gemini-4-hydrogen-low'],
+  });
+  assert.equal(fallback.ok, true);
+  assert.equal(fallback.model, 'gemini-4-hydrogen-low');
+});

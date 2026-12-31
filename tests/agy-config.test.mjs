@@ -332,6 +332,7 @@ test('33. userConfig loader precedence (user < project < project.local < CLAUDE_
     });
     assert.equal(docRes.code, EXIT.SUCCESS, `33f doctor failed: ${JSON.stringify(docRes.json)}`);
     assert.deepEqual(docRes.json?.plugin_config?.resolved, {
+      preset: 'standard',
       default_model: 'gemini-3-flash',
       default_effort: 'low',
       default_transport: 'stream-json',

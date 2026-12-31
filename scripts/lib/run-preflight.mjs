@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   evaluateAutoSupport,
   loadAutoAvailability,
@@ -6,6 +8,8 @@ import {
 } from './binary.mjs';
 import { DOCTOR_HINT, EXIT, fail } from './cli.mjs';
 import { getModelCatalog } from './cmd-models.mjs';
+import { CREDENTIAL_PATHS } from './containment/state-dirs.mjs';
+import { validateDirectoryPath, validateFilePath } from './host-env.mjs';
 import { acquireConversationLock, isConversationId, listRuns } from './journal.mjs';
 import { parseModelFamilyAlias, reconcileModelAndEffort, resolveModelAlias } from './models.mjs';
 import { loadClaudePermissions } from './permissions.mjs';
@@ -129,9 +133,6 @@ function applyBudgetDefaults(opts, pluginCfg, preWarnings) {
       preWarnings.push(`${flag} ${requested} is looser than the configured ${cfgKey} ${configured}; the configured budget applies`);
     }
     opts[optKey] = effective;
-  }
-  if (opts.requireQuota && opts.minQuota === null) {
-    fail('--require-quota needs a quota minimum: pass --min-quota <percent> or set min_quota in the plugin configuration.', EXIT.USAGE_ERROR, 'USAGE_ERROR');
   }
 }
 
@@ -436,4 +437,128 @@ export function buildDiffPrompt(opts, absCwd, cleanEnv, promptText, preWarnings)
     '</repository_context>',
   ].join('\n');
   return { effectivePrompt: `${diffBlock}\n\n${promptText}`, diffSummary };
+}
+
+const ALLOWED_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+
+function isInsideCredentialDir(realFilePath, homeDir) {
+  if (!homeDir) return false;
+  const norm = (p) => (process.platform === 'win32' ? p.replace(/\\/g, '/').toLowerCase() : p.replace(/\\/g, '/')).replace(/\/+$/, '');
+  const target = norm(realFilePath);
+  const resolvedHome = path.resolve(homeDir);
+  const homes = new Set([resolvedHome]);
+  try {
+    homes.add(fs.realpathSync(resolvedHome));
+  } catch {
+    // homeDir may not exist in synthetic calls.
+  }
+  const candidates = new Set();
+  for (const base of homes) {
+    for (const rel of CREDENTIAL_PATHS) {
+      const joined = path.resolve(base, rel);
+      candidates.add(norm(joined));
+      try {
+        candidates.add(norm(fs.realpathSync(joined)));
+      } catch {
+        // Missing credential path; lexical check still applies.
+      }
+    }
+  }
+  for (const credPath of candidates) {
+    if (!credPath) continue;
+    if (target === credPath || target.startsWith(`${credPath}/`)) return true;
+  }
+  return false;
+}
+
+/**
+ * Validate `--image <path>` attachments, ensure out-of-workspace parent dirs
+ * are granted via `absAddDirs` (refused under `--isolated`), and return the
+ * `@path` prompt prefix AGY print mode understands.
+ * @param {string[]} images
+ * @param {string} absCwd
+ * @param {string[]} absAddDirs
+ * @param {{ isolated?: boolean }} opts
+ * @param {string} homeDir
+ * @param {string[]} preWarnings
+ */
+export function prepareImageAttachments(images, absCwd, absAddDirs, opts, homeDir, preWarnings) {
+  if (!Array.isArray(images) || images.length === 0) {
+    return { promptPrefix: '', attachments: [] };
+  }
+  const cwdReal = (() => {
+    try { return fs.realpathSync(absCwd); } catch { return path.resolve(absCwd); }
+  })();
+  const normCmp = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
+  const cwdNorm = normCmp(cwdReal);
+  const seenAddDirs = new Set(absAddDirs.map((d) => normCmp(d)));
+  const refs = [];
+  const attachments = [];
+
+  for (const raw of images) {
+    if (typeof raw !== 'string' || !raw.trim() || /[\r\n\0]/.test(raw)) {
+      fail('Invalid --image path: must be a non-empty single-line path.', EXIT.USAGE_ERROR, 'USAGE_ERROR');
+    }
+    const candidate = path.isAbsolute(raw.trim()) ? raw.trim() : path.resolve(absCwd, raw.trim());
+    const absPath = validateFilePath(candidate, '--image');
+    const ext = path.extname(absPath).toLowerCase();
+    if (!ALLOWED_IMAGE_EXTS.has(ext)) {
+      fail(`Unsupported --image extension "${ext || '(none)'}": expected one of ${[...ALLOWED_IMAGE_EXTS].join(', ')}.`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
+    }
+    let stat;
+    try {
+      stat = fs.lstatSync(absPath);
+    } catch {
+      fail(`--image file does not exist: ${absPath}`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
+    }
+    let realPath;
+    try {
+      realPath = fs.realpathSync(absPath);
+    } catch {
+      fail(`--image path cannot be resolved: ${absPath}`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
+    }
+    if (stat.isDirectory()) {
+      fail(`--image path is a directory, not a file: ${absPath}`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
+    }
+    let realStat;
+    try {
+      realStat = fs.statSync(realPath);
+    } catch {
+      fail(`--image file cannot be read: ${absPath}`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
+    }
+    if (!realStat.isFile()) {
+      fail(`--image path is not a regular file: ${absPath}`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
+    }
+    if (realStat.size > MAX_IMAGE_BYTES) {
+      fail(`--image file exceeds 20 MiB limit (${realStat.size} bytes): ${absPath}`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
+    }
+    if (isInsideCredentialDir(realPath, homeDir)) {
+      fail(`Refusing --image inside credential location: ${realPath}`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
+    }
+
+    const rel = path.relative(cwdReal, realPath);
+    const insideCwd = rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+    if (opts.isolated && !insideCwd) {
+      fail(`--image must lie inside --cwd when --isolated is set: ${absPath}`, EXIT.USAGE_ERROR, 'USAGE_ERROR');
+    }
+
+    let ref;
+    if (insideCwd) {
+      ref = `@${rel.replace(/\\/g, '/')}`;
+    } else {
+      const parentDir = validateDirectoryPath(path.dirname(realPath), '--image parent directory');
+      const parentNorm = normCmp(parentDir);
+      if (parentNorm !== cwdNorm && !seenAddDirs.has(parentNorm)) {
+        absAddDirs.push(parentDir);
+        seenAddDirs.add(parentNorm);
+        preWarnings.push(`Added --image parent directory via --add-dir: ${parentDir}`);
+      }
+      ref = `@${realPath.replace(/\\/g, '/')}`;
+    }
+    refs.push(ref);
+    attachments.push({ path: realPath, ref, bytes: realStat.size });
+  }
+
+  return { promptPrefix: `${refs.join(' ')}\n\n`, attachments };
 }

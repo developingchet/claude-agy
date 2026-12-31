@@ -52,7 +52,6 @@ test('every --only group plans its own assets, and every staged category belongs
     const grouped = new Set(MARKERS);
     const scopes = [
       ['--apply-permissions', 'deny-ask'],
-      ['--apply-permissions', 'deny-ask', '--experimental-json-registry', '--agents-mode', 'link'],
     ];
     for (const scope of scopes) {
       for (const group of GROUPS) {

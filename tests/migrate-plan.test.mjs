@@ -109,7 +109,7 @@ test('migrate 13: parity_matrix emits valid sync_mode across all 12 asset catego
 
     const byAsset = Object.fromEntries(matrix.map((m) => [m.asset, m]));
     assert.equal(byAsset.skills.sync_mode, 'snapshot_copy');
-    assert.match(byAsset.skills.note, /--experimental-json-registry/);
+    assert.equal(byAsset.skills.opt_in_flag, null);
     assert.equal(byAsset.commands.sync_mode, 'generated_adapter');
     assert.equal(byAsset.rules.sync_mode, 'live_pointer');
     assert.equal(byAsset.claude_md.sync_mode, 'live_pointer');
@@ -127,30 +127,26 @@ test('migrate 13: parity_matrix emits valid sync_mode across all 12 asset catego
     const dryOptIn = runMigrateCli([
       '--home', fx.homeDir,
       '--gemini-config', fx.geminiConfigDir,
-      '--include-agents', '--agents-mode', 'link',
+      '--include-agents',
       '--include-user-memory',
       '--apply-permissions', 'deny-ask',
-      '--experimental-json-registry',
     ]);
     assert.equal(dryOptIn.code, 0);
     const byAssetOpt = Object.fromEntries(dryOptIn.json.parity_matrix.map((m) => [m.asset, m]));
-    assert.equal(byAssetOpt.skills.sync_mode, 'live_pointer');
-    assert.equal(byAssetOpt.plugins.sync_mode, 'live_pointer');
-    assert.equal(byAssetOpt.agents.sync_mode, 'live_pointer');
+    assert.equal(byAssetOpt.skills.sync_mode, 'snapshot_copy');
+    assert.equal(byAssetOpt.plugins.sync_mode, 'snapshot_copy');
+    assert.equal(byAssetOpt.agents.sync_mode, 'generated_adapter');
     assert.equal(byAssetOpt.user_memory.sync_mode, 'snapshot_copy');
     assert.equal(byAssetOpt.permissions.sync_mode, 'generated_adapter');
 
-    // --agents-mode link downgrades without the opt-in registry.
-    const dryLinkDowngrade = runMigrateCli([
+    // --agents-mode link is rejected explicitly.
+    const dryLinkRejected = runMigrateCli([
       '--home', fx.homeDir,
       '--gemini-config', fx.geminiConfigDir,
       '--agents-mode', 'link',
     ]);
-    assert.equal(dryLinkDowngrade.code, 0);
-    const byAssetLink = Object.fromEntries(dryLinkDowngrade.json.parity_matrix.map((m) => [m.asset, m]));
-    assert.equal(byAssetLink.plugins.sync_mode, 'snapshot_copy');
-    assert.equal(byAssetLink.agents.sync_mode, 'generated_adapter');
-    assert.ok(dryLinkDowngrade.json.compatibility_warnings.some((w) => w.category === 'agents_mode'));
+    assert.equal(dryLinkRejected.code, 1);
+    assert.match(dryLinkRejected.json.error, /--agents-mode link was removed/);
   });
 });
 
@@ -181,17 +177,17 @@ test('migrate 18b: --json omits file contents so MCP secrets do not reach stdout
   });
 });
 
-test('migrate 18c: next_command carries --experimental-json-registry', async () => {
+test('migrate 18c: next_command quotes script path and flag values', async () => {
   await withTempDir(async (root) => {
     const fx = buildSyntheticFixture(root);
     const dry = runMigrateCli([
       '--home', fx.homeDir,
       '--gemini-config', fx.geminiConfigDir,
-      '--experimental-json-registry',
+      '--use-native-import',
     ]);
     assert.equal(dry.code, 0, `Dry failed: ${dry.stdout}`);
     const nextCommand = dry.json?.next_command ?? '';
-    assert.match(nextCommand, /--experimental-json-registry/);
+    assert.match(nextCommand, /--use-native-import/);
     assert.match(nextCommand, /^node '/, 'next_command must quote the script path for PowerShell and POSIX shells');
     assert.ok(nextCommand.includes('migrate.mjs'));
     assert.ok(nextCommand.includes(`--home '`), 'next_command must quote path arguments');
@@ -294,7 +290,9 @@ test('migrate 24: every documented CLI flag parses', () => {
   const agentsMode = parseCliArgs(['--agents-mode', 'convert']);
   assert.equal(agentsMode.includeAgents, true, '--agents-mode must imply --include-agents');
   assert.equal(parseCliArgs(['--json']).json, true);
-  assert.equal(parseCliArgs(['--experimental-json-registry']).experimentalJsonRegistry, true);
+  assert.throws(() => parseCliArgs(['--experimental-json-registry']), /removed/);
+  assert.throws(() => parseCliArgs(['--link-mode', 'auto']), /removed/);
+  assert.throws(() => parseCliArgs(['--agents-mode', 'link']), /removed/);
   assert.equal(parseCliArgs(['--use-native-import']).useNativeImport, true);
   assert.throws(() => parseCliArgs(['--source-of-truth', 'claude']), /Unknown option/);
 });

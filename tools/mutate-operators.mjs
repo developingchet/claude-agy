@@ -1,4 +1,4 @@
-// Tokenizer and mutation operators for scripts/mutate.mjs. Pure functions over
+// Tokenizer and mutation operators for tools/mutate.mjs. Pure functions over
 // source text: no file or process access.
 
 export const OPERATORS = ['comparison', 'logical', 'negate-condition', 'boolean', 'remove-not', 'number', 'empty-string', 'return-null'];

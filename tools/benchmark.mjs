@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createBudgetMeter } from './lib/budget/usage.mjs';
-import { loadManifest, manifestIntegrity, recordCreatedFile, saveManifest } from './lib/migrate/manifest.mjs';
+import { createBudgetMeter } from '../scripts/lib/budget/usage.mjs';
+import { loadManifest, manifestIntegrity, recordCreatedFile, saveManifest } from '../scripts/lib/migrate/manifest.mjs';
 
 const meter = createBudgetMeter({ limits: { tokens: null, cost_usd: null, min_quota_percent: null } });
 const started = performance.now();

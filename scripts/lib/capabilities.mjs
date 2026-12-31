@@ -14,6 +14,7 @@ import { REQUIRED_HELP_FLAGS, hasHelpFlagToken, readAgyVersion, resolveAgyBinary
 import { CliError } from './cli.mjs';
 import { containmentPlatform } from './containment/index.mjs';
 import { probeBwrap, resolveBwrapBinary } from './containment/resolve.mjs';
+import { probeSeatbelt, resolveSeatbeltBinary } from './containment/seatbelt.mjs';
 import { buildCleanEnv, getWslInfo } from './host-env.mjs';
 import { DOCKER_CONTAINMENT_REFUSAL } from './plugin-config.mjs';
 import { AGY_FORBIDDEN_FLAGS } from './run-args.mjs';
@@ -264,13 +265,13 @@ export function probeAllCapabilities(opts = {}) {
  * @typedef {object} ContainmentReadiness
  * @property {string} platform
  * @property {{ available: boolean, binary: string | null, version: string | null, reason: string | null }} bwrap
+ * @property {{ available: boolean, binary: string | null, version: string | null, reason: string | null }} seatbelt
  * @property {{ available: false, reason: string }} docker
  */
 
 /**
- * Whether `run --contain bwrap` could start on this host. Hosts other than
- * Linux and WSL2 are reported unavailable without running anything; Docker
- * containment is never offered.
+ * Whether `run --contain bwrap`, `--contain seatbelt`, or `--contain auto`
+ * could start on this host. Docker containment is never offered.
  *
  * @param {{
  *   env?: Record<string, string | undefined>,
@@ -278,6 +279,8 @@ export function probeAllCapabilities(opts = {}) {
  *   wsl?: { isWsl: boolean, wslVersion: number | null },
  *   resolveBinary?: typeof resolveBwrapBinary,
  *   probe?: typeof probeBwrap,
+ *   resolveSeatbelt?: typeof resolveSeatbeltBinary,
+ *   probeSeatbeltFn?: typeof probeSeatbelt,
  * }} [opts]
  * @returns {ContainmentReadiness}
  */
@@ -285,22 +288,35 @@ export function probeContainmentReadiness(opts = {}) {
   const env = opts.env ?? process.env;
   const platform = opts.platform ?? containmentPlatform(env);
   const docker = /** @type {const} */ ({ available: false, reason: DOCKER_CONTAINMENT_REFUSAL });
+  const seatbelt = (() => {
+    if (platform !== 'darwin') {
+      return { available: false, binary: null, version: null, reason: `macOS Seatbelt containment needs darwin; this host is ${platform}.` };
+    }
+    try {
+      const bin = (opts.resolveSeatbelt ?? resolveSeatbeltBinary)({ platform });
+      const res = (opts.probeSeatbeltFn ?? probeSeatbelt)(bin, { env });
+      return { available: res.ok, binary: bin, version: res.version, reason: res.reason };
+    } catch (err) {
+      if (err instanceof CliError) return { available: false, binary: null, version: null, reason: err.message.replace(/ The run was refused[\s\S]*$/, '') };
+      throw err;
+    }
+  })();
   /** @param {string} reason @param {string | null} [binary] @param {string | null} [version] */
-  const unavailable = (reason, binary = null, version = null) => ({
-    platform, bwrap: { available: false, binary, version, reason }, docker,
+  const bwrapUnavailable = (reason, binary = null, version = null) => ({
+    platform, bwrap: { available: false, binary, version, reason }, seatbelt, docker,
   });
-  if (platform !== 'linux') return unavailable(`bubblewrap containment needs a Linux or WSL2 host; this host is ${platform}.`);
+  if (platform !== 'linux') return bwrapUnavailable(`bubblewrap containment needs a Linux or WSL2 host; this host is ${platform}.`);
   const wsl = opts.wsl ?? getWslInfo({ env, platform });
-  if (wsl.isWsl && wsl.wslVersion === 1) return unavailable('bubblewrap containment needs WSL2; WSL1 has no Linux namespaces.');
+  if (wsl.isWsl && wsl.wslVersion === 1) return bwrapUnavailable('bubblewrap containment needs WSL2; WSL1 has no Linux namespaces.');
   let binary;
   try {
     binary = (opts.resolveBinary ?? resolveBwrapBinary)({ env });
   } catch (err) {
     // The resolver's message ends with advice for a refused run; keep the finding.
-    if (err instanceof CliError) return unavailable(err.message.replace(/ The run was refused[\s\S]*$/, ''));
+    if (err instanceof CliError) return bwrapUnavailable(err.message.replace(/ The run was refused[\s\S]*$/, ''));
     throw err;
   }
   const probe = (opts.probe ?? probeBwrap)(binary, { env });
-  if (!probe.ok) return unavailable(probe.reason ?? 'bubblewrap could not start', binary, probe.version);
-  return { platform, bwrap: { available: true, binary, version: probe.version, reason: null }, docker };
+  if (!probe.ok) return bwrapUnavailable(probe.reason ?? 'bubblewrap could not start', binary, probe.version);
+  return { platform, bwrap: { available: true, binary, version: probe.version, reason: null }, seatbelt, docker };
 }

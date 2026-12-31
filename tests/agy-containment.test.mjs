@@ -727,7 +727,7 @@ test('--contain off cannot lower configured containment; --contain bwrap adds it
   assert.throws(() => applyPluginDefaults(lowered, cfg('bwrap'), []), isUsageError);
 
   assert.throws(() => parseRunArgs(['--prompt', 'x', '--contain', 'docker']), /Docker containment is not supported/);
-  assert.throws(() => parseRunArgs(['--prompt', 'x', '--contain', 'firejail']), /Expected "off" or "bwrap"/);
+  assert.throws(() => parseRunArgs(['--prompt', 'x', '--contain', 'firejail']), /Expected "off", "bwrap", "seatbelt", or "auto"/);
 });
 
 // ---------------------------------------------------------------------------
@@ -1376,4 +1376,52 @@ test('under bubblewrap, contained verify commands cannot change the git configur
   } finally {
     removeTempDir(dir);
   }
+});
+
+test('macOS Seatbelt profile escapes paths, denies credential reads after allow, and denies protected writes after allow', async () => {
+  const { buildSeatbeltProfile, escapeSeatbeltString, resolveSeatbeltBinary } = await import('../scripts/lib/containment/seatbelt.mjs');
+  assert.equal(escapeSeatbeltString('/tmp/a"b\\c'), '/tmp/a\\"b\\\\c');
+  assert.throws(() => escapeSeatbeltString('/tmp/bad\npath'), /control characters/);
+
+  const profile = buildSeatbeltProfile({
+    writableDirs: ['/Users/dev/project'],
+    stateDirs: ['/Users/dev/.gemini'],
+    credentialPaths: ['/Users/dev/.ssh', '/Users/dev/.aws'],
+    protectedReadOnlyPaths: ['/Users/dev/.gemini/settings.json', '/Users/dev/project/.git/config'],
+    tempDirs: ['/tmp'],
+  });
+  const allowReadIdx = profile.indexOf('(allow file-read*)');
+  const denyCredIdx = profile.indexOf('(deny file-read* (subpath "/Users/dev/.ssh")');
+  const allowWriteIdx = profile.indexOf('(allow file-write* (subpath "/Users/dev/project"))');
+  const denyGitIdx = profile.indexOf('(deny file-write* (subpath "/Users/dev/project/.git/config")');
+  assert.ok(allowReadIdx >= 0 && denyCredIdx > allowReadIdx, 'credential deny must follow broad read allow');
+  assert.ok(allowWriteIdx >= 0 && denyGitIdx > allowWriteIdx, 'protected write deny must follow workspace write allow');
+
+  assert.throws(() => resolveSeatbeltBinary({ platform: 'win32' }), /requires macOS/);
+});
+
+test('--contain auto dispatches to bwrap on Linux, seatbelt on macOS, and fails closed on Windows', async () => {
+  const { prepareContainment } = await import('../scripts/lib/containment/index.mjs');
+  assert.throws(
+    () => prepareContainment({ mode: 'auto', profile: 'agy', platform: 'win32', homeDir: '/home/u', env: {} }),
+    /no OS containment backend/,
+  );
+  const darwinPlan = prepareContainment({
+    mode: 'auto',
+    profile: 'agy',
+    platform: 'darwin',
+    homeDir: '/Users/dev',
+    realHome: '/Users/dev',
+    env: {},
+    fsProbe: {
+      realpath: (p) => p,
+      isFile: () => false,
+      isDirectory: () => true,
+      exists: () => false,
+      isLink: () => false,
+    },
+    resolveBinary: () => '/usr/bin/sandbox-exec',
+    probe: () => ({ ok: true, version: 'seatbelt', reason: null }),
+  });
+  assert.equal(darwinPlan?.mode, 'seatbelt');
 });

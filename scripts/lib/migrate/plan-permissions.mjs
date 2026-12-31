@@ -57,7 +57,7 @@ export function planUserHooks(ctx) {
       let changed = false;
       if (converted.mapped) {
         const stagedBridge = stageHookBridgeFiles(
-          { stageTextFile },
+          { stageTextFile, stagedBridgePaths: ctx.stagedBridgePaths },
           claudeUserPluginDir,
           bridge,
           'claude-user hooks',

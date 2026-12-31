@@ -28,12 +28,12 @@ import { isDeniedName, resolveContainedRealpath } from './path-guard.mjs';
 import { walkSafeContainedDirectory } from './plugin-discovery.mjs';
 
 /**
- * Standalone Skills (~/.claude/skills/) -> live entry in skills.json
+ * Standalone Skills (~/.claude/skills/) -> copied into claude-user/skills/
  */
 export function planStandaloneSkills(ctx) {
   const { claudeDirReal, claudeUserPluginDir, copiedPluginFiles, denySetLower, existingAgySkillNames, flags,
-    knownSkillNames, parity, paths, skippedDenied, stageJsonArrayPointer, staysBehind, unchangedFiles,
-    unchangedItems, useJsonRegistry, warnings } = ctx;
+    knownSkillNames, parity, paths, skippedDenied, staysBehind, unchangedFiles,
+    unchangedItems, warnings } = ctx;
   const claudeSkillsDir = path.join(paths.claudeDir, 'skills');
   if (isDirectory(claudeSkillsDir)) {
     const posixSkillsDir = toPosixPath(claudeSkillsDir);
@@ -104,21 +104,7 @@ export function planStandaloneSkills(ctx) {
       }
     }
 
-    if (useJsonRegistry) {
-      if (eligibleCount > 0) {
-        // Deduplicate against existing ~/.gemini/config/skills.json entries
-        const ptrStatus = stageJsonArrayPointer(
-          paths.skillsJsonPath,
-          claudeSkillsDir,
-          'standalone_skills',
-          `Register live Claude skills directory (${posixSkillsDir}) in skills.json with self-delegation exclude list`,
-          'skills_json',
-          [...duplicateNames]
-        );
-        if (ptrStatus === 'planned') parity.skills.planned += 1;
-        else parity.skills.unchanged += 1;
-      }
-    } else {
+    {
       const skillsRootReal = claudeDirReal ? resolveContainedRealpath(claudeDirReal, claudeSkillsDir) : null;
       if (!skillsRootReal) {
         warnings.push({

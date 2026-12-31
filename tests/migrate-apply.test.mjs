@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
+import { loadManifest, saveManifest } from '../scripts/lib/migrate/manifest.mjs';
 import {
   buildSyntheticFixture,
   runMigrateCli,
@@ -276,20 +277,33 @@ test('migrate 3: full --apply, asset transformations, isolated backups on re-run
 test('migrate 6: invalid JSON in skills.json during --uninstall preserves manifest.json and skipped modified_json_entries', async () => {
   await withTempDir(async (root) => {
     const fx = buildSyntheticFixture(root);
+    const baseArgs = ['--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir];
 
-    const dry = runMigrateCli(['--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir, '--experimental-json-registry']);
+    const dry = runMigrateCli(baseArgs);
     assert.equal(dry.code, 0);
-    const apply = runMigrateCli([
-      '--apply', '--plan-id', dry.json.plan_id,
-      '--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir, '--experimental-json-registry',
-    ]);
+    const apply = runMigrateCli([...baseArgs, '--apply', '--plan-id', dry.json.plan_id]);
     assert.equal(apply.code, 0);
 
-    // Corrupt skills.json before uninstall
+    // Seed a legacy skills.json record and corrupt skills.json before uninstall
     const skillsJsonPath = path.join(fx.geminiConfigDir, 'skills.json');
+    const paths = {
+      homeDir: fx.homeDir,
+      stateDir: path.join(fx.geminiRoot, '.claude-agy-migrate'),
+      geminiConfigDir: fx.geminiConfigDir,
+      manifestKeyPath: path.join(fx.homeDir, '.local', 'state', 'claude-agy', 'migrate', 'manifest.key'),
+      manifestPath: apply.json.manifest_path,
+    };
+    const seeded = loadManifest(paths);
+    seeded.modified_json_entries.push({
+      file: skillsJsonPath,
+      path_key: 'entries',
+      entry: { path: path.join(fx.claudeDir, 'skills').replace(/\\/g, '/'), exclude: [] },
+      created_file: false,
+    });
+    saveManifest(paths.manifestPath, seeded);
     writeText(skillsJsonPath, '{corrupted json');
 
-    const unDry = runMigrateCli(['--uninstall', '--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir]);
+    const unDry = runMigrateCli(['--uninstall', ...baseArgs]);
     assert.equal(unDry.code, 0);
     assert.equal(unDry.json?.skipped_json_files?.length, 1);
     assert.ok(
@@ -297,10 +311,7 @@ test('migrate 6: invalid JSON in skills.json during --uninstall preserves manife
       `Expected uninstall_json warning, got: ${JSON.stringify(unDry.json?.compatibility_warnings)}`,
     );
 
-    const unApply = runMigrateCli([
-      '--uninstall', '--apply', '--plan-id', unDry.json.plan_id,
-      '--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir,
-    ]);
+    const unApply = runMigrateCli(['--uninstall', '--apply', '--plan-id', unDry.json.plan_id, ...baseArgs]);
     assert.equal(unApply.code, 0, `Uninstall apply failed: ${unApply.stdout}`);
 
     // manifest.json must be preserved with the skipped skills.json entries intact
@@ -318,37 +329,38 @@ test('migrate 6: invalid JSON in skills.json during --uninstall preserves manife
 });
 
 // ---------------------------------------------------------------------------
-// 16. Multi-entry brand-new skills.json (standalone + plugin skills) deleted cleanly on --uninstall --apply
+// 16. Legacy multi-entry brand-new skills.json deleted cleanly on --uninstall --apply
 // ---------------------------------------------------------------------------
-test('migrate 16: multi-entry brand-new skills.json is cleanly deleted on --uninstall --apply', async () => {
+test('migrate 16: legacy multi-entry brand-new skills.json is cleanly deleted on --uninstall --apply', async () => {
   await withTempDir(async (root) => {
     const fx = buildSyntheticFixture(root);
     const skillsJsonPath = path.join(fx.geminiConfigDir, 'skills.json');
-
-    // Remove pre-existing skills.json so this migration run creates it from scratch with multiple entries
     fs.unlinkSync(skillsJsonPath);
-    assert.equal(fs.existsSync(skillsJsonPath), false);
 
-    const baseArgs = ['--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir, '--experimental-json-registry'];
+    const baseArgs = ['--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir];
     const dry = runMigrateCli(baseArgs);
     assert.equal(dry.code, 0, `Dry failed: ${dry.stdout}`);
     const apply = runMigrateCli([...baseArgs, '--apply', '--plan-id', dry.json.plan_id]);
     assert.equal(apply.code, 0, `Apply failed: ${apply.stdout}`);
 
-    // Verify skills.json was created with 3 entries (standalone ~/.claude/skills + 2 plugin skills)
-    assert.equal(fs.existsSync(skillsJsonPath), true);
-    const skillsJson = JSON.parse(fs.readFileSync(skillsJsonPath, 'utf8'));
-    assert.equal(skillsJson.entries.length, 3);
-
-    // Every manifest entry for skills.json must record created_file: true
-    const manifest = JSON.parse(fs.readFileSync(apply.json.manifest_path, 'utf8'));
-    const skillsEntries = manifest.modified_json_entries.filter(
-      (e) => path.resolve(e.file).toLowerCase() === path.resolve(skillsJsonPath).toLowerCase(),
-    );
-    assert.equal(skillsEntries.length, 3);
-    for (const entry of skillsEntries) {
-      assert.equal(entry.created_file, true, 'Every multi-entry merge into brand-new skills.json must have created_file=true');
+    const entries = [
+      { path: '/legacy/a/skills', exclude: [] },
+      { path: '/legacy/b/skills', exclude: [] },
+      { path: '/legacy/c/skills', exclude: [] },
+    ];
+    writeJson(skillsJsonPath, { entries });
+    const paths = {
+      homeDir: fx.homeDir,
+      stateDir: path.join(fx.geminiRoot, '.claude-agy-migrate'),
+      geminiConfigDir: fx.geminiConfigDir,
+      manifestKeyPath: path.join(fx.homeDir, '.local', 'state', 'claude-agy', 'migrate', 'manifest.key'),
+      manifestPath: apply.json.manifest_path,
+    };
+    const seeded = loadManifest(paths);
+    for (const entry of entries) {
+      seeded.modified_json_entries.push({ file: skillsJsonPath, path_key: 'entries', entry, created_file: true });
     }
+    saveManifest(paths.manifestPath, seeded);
 
     // Surgical --uninstall --apply must delete the now-empty skills.json completely!
     const unDry = runMigrateCli(['--uninstall', ...baseArgs]);

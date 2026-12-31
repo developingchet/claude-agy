@@ -223,12 +223,12 @@ export function planCredentialsAndSessions(ctx) {
 }
 
 /**
- * Custom agents (~/.claude/agents/*.md) — opt-in via --include-agents (--agents-mode convert|link)
+ * Custom agents (~/.claude/agents/*.md) — opt-in via --include-agents
  */
 export function planCustomAgents(ctx) {
   const { agentDecisions, claudeDirReal, claudeUserPluginDir, deferredRepoStayAgents, denySetLower,
-    effectiveAgentsMode, existingAgyAgentNames, flags, options, parity, paths, skillReferences, skippedDenied,
-    stageJsonArrayPointer, stageTextFile, staysBehind, usedUserAgentSlugs, warnings, youCheck } = ctx;
+    existingAgyAgentNames, flags, options, parity, paths, skillReferences, skippedDenied,
+    stageTextFile, staysBehind, usedUserAgentSlugs, warnings, youCheck } = ctx;
   const agentsDir = path.join(paths.claudeDir, 'agents');
   const stayingAgentPaths = [...deferredRepoStayAgents];
   if (claudeDirReal && pathExists(agentsDir)) {
@@ -259,69 +259,6 @@ export function planCustomAgents(ctx) {
         for (const af of mdAgentFiles) {
           parity.agents.discovered += 1;
           stayingAgentPaths.push(af.source);
-        }
-      } else if (effectiveAgentsMode === 'link') {
-        const droppedLowerMap = new Map(AGENT_DROPPED_FIELDS.map((f) => [f.toLowerCase(), f]));
-        const foundIgnoredFields = new Set();
-        /** @type {string[]} */
-        const duplicateAgentExcludes = [];
-        let nonDeniedCount = 0;
-
-        for (const af of mdAgentFiles) {
-          parity.agents.discovered += 1;
-          const relNoExt = af.relPath.slice(0, -3);
-          const baseSlug = safeSlug(relNoExt);
-          if (isDeniedName(baseSlug, denySetLower)) {
-            skippedDenied.push({
-              category: 'custom_agent',
-              name: relNoExt,
-              source: af.source,
-              reason: 'Excluded via self-delegation / recursive-import denylist.',
-            });
-            continue;
-          }
-          const existingLoc = existingAgyAgentNames ? existingAgyAgentNames.get(baseSlug.toLowerCase()) : null;
-          if (existingLoc) {
-            duplicateAgentExcludes.push(relNoExt, path.basename(af.relPath));
-            staysBehind.push({
-              category: 'agent_already_in_agy',
-              name: relNoExt,
-              source: af.source,
-              existing_location: existingLoc,
-              reason: `Agent "${relNoExt}" is already natively discovered by AGY in ${existingLoc}; excluded from agents.json to avoid duplicate entries.`,
-            });
-            continue;
-          }
-          nonDeniedCount += 1;
-          const parsed = parseFrontmatter(readUtf8Safe(af.source));
-          for (const key of parsed.keys) {
-            const canonical = droppedLowerMap.get(key.toLowerCase());
-            if (canonical) foundIgnoredFields.add(canonical);
-          }
-        }
-
-        if (nonDeniedCount > 0) {
-          const posixAgentsDir = toPosixPath(agentsDir);
-          const ignoredList =
-            foundIgnoredFields.size > 0
-              ? [...foundIgnoredFields].sort().join(', ')
-              : 'disallowedTools, permissionMode, hooks, mcpServers';
-          warnings.push({
-            category: 'agent_link_frontmatter',
-            target: paths.agentsJsonPath,
-            message: `Live-linking ~/.claude/agents via agents.json avoids duplication, but Claude-specific frontmatter keys (${ignoredList}) are ignored by AGY.`,
-          });
-
-          const ptrStatus = stageJsonArrayPointer(
-            paths.agentsJsonPath,
-            agentsDir,
-            'custom_agents_link',
-            `Register live Claude custom agents directory (${posixAgentsDir}) in agents.json with self-delegation exclude list (zero copy)`,
-            'agents_json',
-            duplicateAgentExcludes
-          );
-          if (ptrStatus === 'planned') parity.agents.planned += nonDeniedCount;
-          else parity.agents.unchanged += nonDeniedCount;
         }
       } else {
         for (const af of mdAgentFiles) {
@@ -386,7 +323,7 @@ export function planCustomAgents(ctx) {
       paths: stayingAgentPaths,
       count: stayingAgentPaths.length,
       reason:
-        'Custom Claude agents stay behind by default because fields such as disallowedTools, permissionMode, hooks, and mcpServers do not translate 1:1 to AGY without lossy behavior. Pass --include-agents (with --agents-mode convert or --agents-mode link) to opt in.',
+        'Custom Claude agents stay behind by default because fields such as disallowedTools, permissionMode, hooks, and mcpServers do not translate 1:1 to AGY without lossy behavior. Pass --include-agents to opt in.',
     });
   }
 }
