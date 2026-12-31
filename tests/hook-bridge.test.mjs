@@ -44,6 +44,41 @@ test('AGY tool calls map to Claude tools and unknown or incomplete calls are ref
     mapAgyToolCall({ name: 'edit_file', args: { Path: 'a.txt', Target: 'x', Replacement: 'y' } }),
     { ok: true, toolName: 'Edit', toolInput: { file_path: 'a.txt', old_string: 'x', new_string: 'y' } }
   );
+  assert.deepEqual(
+    mapAgyToolCall({
+      name: 'edit_file',
+      args: {
+        Path: 'a.txt',
+        Edits: [
+          { Target: 'a', Replacement: 'b' },
+          { Target: 'c', Replacement: 'd' },
+        ],
+      },
+    }),
+    {
+      ok: true,
+      toolName: 'MultiEdit',
+      toolInput: {
+        file_path: 'a.txt',
+        edits: [
+          { old_string: 'a', new_string: 'b' },
+          { old_string: 'c', new_string: 'd' },
+        ],
+      },
+    }
+  );
+  for (const badArgs of [
+    { Path: 'a.txt', Edits: [] },
+    { Path: 'a.txt', Edits: 'bad' },
+    { Path: 'a.txt', Edits: [{ Target: 'a' }] },
+    { Path: 'a.txt', Edits: [{ Target: 'a', Replacement: 'b' }], Target: 'a', Replacement: 'b' },
+    { Path: 'a.txt', Edits: [{ Target: 'a', Replacement: 'b' }], Target: 'a' },
+    { Path: 'a.txt', Edits: [{ Target: 'a', Replacement: 'b' }], Replacement: 'b' },
+  ]) {
+    const refused = mapAgyToolCall({ name: 'edit_file', args: badArgs });
+    assert.equal(refused.ok, false, JSON.stringify(badArgs));
+    assert.match(refused.reason, /unmapped AGY parameter edit_file\.Edits/);
+  }
   const unknown = mapAgyToolCall({ name: 'unknown_custom_tool', args: { Query: 'x' } });
   assert.equal(unknown.ok, false);
   assert.match(unknown.reason, /unmapped AGY tool unknown_custom_tool/);

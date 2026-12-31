@@ -17,6 +17,7 @@ import {
   atomicWriteFileSync,
   computePlanId,
   isRegularFile,
+  normalizePathForCompare,
   sha256Hex,
 } from './fs-utils.mjs';
 import {
@@ -244,9 +245,13 @@ export function applyPromoteProposalPlan(options = {}) {
       assertSafeDestination(file.path, plan.paths, 'write');
       fs.mkdirSync(path.dirname(file.path), { recursive: true });
       atomicWriteFileSync(file.path, file.content, { mode: 0o600 });
+      const fileNorm = normalizePathForCompare(file.path);
+      const inCreated = (manifest.created_files || []).some(
+        (rec) => rec && typeof rec.path === 'string' && normalizePathForCompare(rec.path) === fileNorm,
+      );
       if (file.action === 'create') {
         recordCreatedFile(manifest, file.path, file.new_sha256, undefined, file.category);
-      } else {
+      } else if (!inCreated) {
         recordModifiedFile(manifest, file.path, file.new_sha256, 'overwritten', undefined, file.category);
       }
       appliedChanges.push({ type: file.action === 'create' ? 'create_file' : 'update_file', target: file.path });

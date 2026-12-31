@@ -8,6 +8,8 @@
 
 - Preserved Claude hook handler `args` arrays inside `hook-bridge.json` (executed directly with `shell: false`), expanded `${CLAUDE_PLUGIN_ROOT}` / `${PLUGIN_ROOT}` inside `args`, stripped non-AGY fields (`args`, `async`, `onFailure`, `statusMessage`) from bridged `hooks.proposed.json` handlers, and validated `args` in `hook-bridge.mjs` and `assist.mjs`.
 - Recorded `--enable-hooks` output under the `enabled_hooks` manifest category and skipped it during `--sync` source-removed classification so `--sync --check` stays in sync after enabling hooks.
+- Kept manifest file records deduplicated when `--promote-proposal` or `--enable-hooks` updates an already-created file, preserving promoted proposals as `kept_user_edits` so `--sync --check` stays valid and in sync.
+- Mapped multi-edit `edit_file` calls (`Edits`) to Claude `MultiEdit` in `scripts/hook-bridge.mjs` and failed closed on empty, malformed, or ambiguous `Edits`.
 
 ## 0.5.0
 

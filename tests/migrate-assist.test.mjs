@@ -385,6 +385,12 @@ test('--promote-proposal stages a validated hook proposal into its claude-* plug
     const manifest = JSON.parse(fs.readFileSync(path.join(fx.geminiRoot, '.claude-agy-migrate', 'manifest.json'), 'utf8'));
     assert.equal(manifest.integrity.algorithm, 'hmac-sha256');
 
+    const syncCheck = runMigrateCli([...baseArgs, '--sync', '--check']);
+    assert.equal(syncCheck.code, 0, syncCheck.stdout);
+    assert.equal(syncCheck.json.in_sync, true);
+    const afterCheck = JSON.parse(fs.readFileSync(path.join(userPlugin, 'hooks.proposed.json'), 'utf8'));
+    assert.equal(afterCheck['claude-user'].PreToolUse[0].matcher, 'call_mcp_tool');
+
     // Invalid proposal (enabled: true) is refused before anything is written.
     writeJson(path.join(proposedDir, 'hooks.proposed.json'), {
       'claude-user': {

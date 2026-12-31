@@ -121,5 +121,18 @@ test('--sync --check stays in sync after --enable-hooks --apply creates hooks.js
     const checkRes = runMigrateCli([...base, '--sync', '--check']);
     assert.equal(checkRes.code, 0, checkRes.stdout);
     assert.equal(checkRes.json.in_sync, true);
+
+    const userDir = path.join(fx.geminiConfigDir, 'plugins', 'claude-user');
+    const proposedPath = path.join(userDir, 'hooks.proposed.json');
+    const proposed = readJson(proposedPath);
+    proposed['claude-user'].PreToolUse[0].hooks[0].timeout = 20;
+    writeJson(proposedPath, proposed);
+    const secondPlan = runMigrateCli(enableArgs);
+    assert.equal(secondPlan.code, 0, secondPlan.stdout);
+    const secondApply = runMigrateCli([...enableArgs, '--apply', '--plan-id', secondPlan.json.plan_id]);
+    assert.equal(secondApply.code, 0, secondApply.stdout);
+    const secondCheck = runMigrateCli([...base, '--sync', '--check']);
+    assert.equal(secondCheck.code, 0, secondCheck.stdout);
+    assert.equal(secondCheck.json.in_sync, true);
   });
 });
