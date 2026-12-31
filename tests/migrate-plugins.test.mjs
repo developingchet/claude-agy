@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import { SELF_DELEGATION_DENYLIST, buildMigrationPlan } from '../scripts/migrate.mjs';
 import {
@@ -372,5 +373,76 @@ test('sync removes files of a repository-scoped plugin when its Claude plugin is
     ]);
     assert.equal(syncApplied.code, 0, syncApplied.stdout);
     assert.equal(fs.existsSync(skillPath), false);
+  });
+});
+
+test('migrated plugin manifests carry AGY Claude Sync branding, version, and logo', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    const repoHooksDir = path.join(fx.repoNormal, '.claude');
+    writeJson(path.join(repoHooksDir, 'settings.json'), {
+      hooks: {
+        PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo ok' }] }],
+      },
+    });
+    const customPlug = path.join(fx.claudeDir, 'plugins', 'cache', 'mkt', 'custom-plug', '2.3.4');
+    writeJson(path.join(customPlug, '.claude-plugin', 'plugin.json'), {
+      name: 'custom-plug',
+      displayName: 'Custom Display',
+      description: 'Custom plugin description',
+      version: '2.3.4',
+    });
+    writeText(path.join(customPlug, 'skills', 'cskill', 'SKILL.md'), '---\nname: cskill\ndescription: Custom skill\n---\n');
+    const installedPath = path.join(fx.claudeDir, 'plugins', 'installed_plugins.json');
+    const installed = JSON.parse(fs.readFileSync(installedPath, 'utf8'));
+    installed.plugins['custom-plug@mkt'] = [{ scope: 'user', installPath: customPlug }];
+    writeJson(installedPath, installed);
+    const settingsPath = path.join(fx.claudeDir, 'settings.json');
+    const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    settings.enabledPlugins['custom-plug@mkt'] = true;
+    writeJson(settingsPath, settings);
+
+    const args = ['--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir, '--include-repos', '--json'];
+    const dry = runMigrateCli(args);
+    assert.equal(dry.code, 0, dry.stdout);
+    const applied = runMigrateCli([...args, '--apply', '--plan-id', dry.json.plan_id]);
+    assert.equal(applied.code, 0, applied.stdout);
+
+    const repoIcon = fs.readFileSync(
+      path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.claude-plugin', 'icon.png'),
+    );
+    const userDir = path.join(fx.geminiConfigDir, 'plugins', 'claude-user');
+    const userManifest = JSON.parse(fs.readFileSync(path.join(userDir, 'plugin.json'), 'utf8'));
+    assert.equal(userManifest.name, 'claude-user');
+    assert.equal(userManifest.displayName, 'AGY Claude Sync');
+    assert.ok(userManifest.description.length > 0);
+    assert.equal(userManifest.version, '1.0.0');
+    assert.equal(userManifest.logo, 'assets/logo.png');
+    assert.equal(fs.readFileSync(path.join(userDir, 'assets', 'logo.png')).equals(repoIcon), true);
+
+    const projDir = path.join(fx.repoNormal, '.agents', 'plugins', 'claude-project');
+    const projManifest = JSON.parse(fs.readFileSync(path.join(projDir, 'plugin.json'), 'utf8'));
+    assert.equal(projManifest.name, 'claude-project');
+    assert.equal(projManifest.displayName, 'AGY Claude Sync (Project)');
+    assert.ok(projManifest.description.length > 0);
+    assert.equal(projManifest.version, '1.0.0');
+    assert.equal(projManifest.logo, 'assets/logo.png');
+    assert.equal(fs.readFileSync(path.join(projDir, 'assets', 'logo.png')).equals(repoIcon), true);
+
+    const customManifest = JSON.parse(
+      fs.readFileSync(path.join(fx.geminiConfigDir, 'plugins', 'claude-custom-plug-mkt', 'plugin.json'), 'utf8'),
+    );
+    assert.equal(customManifest.name, 'claude-custom-plug-mkt');
+    assert.equal(customManifest.displayName, 'Custom Display');
+    assert.equal(customManifest.description, 'Custom plugin description');
+    assert.equal(customManifest.version, '2.3.4');
+
+    const fallbackManifest = JSON.parse(
+      fs.readFileSync(path.join(fx.geminiConfigDir, 'plugins', 'claude-helper-mkt-a', 'plugin.json'), 'utf8'),
+    );
+    assert.equal(fallbackManifest.name, 'claude-helper-mkt-a');
+    assert.match(fallbackManifest.displayName, /^AGY Claude Sync: helper/);
+    assert.match(fallbackManifest.description, /claude-agy/);
+    assert.equal(fallbackManifest.version, '1.0.0');
   });
 });

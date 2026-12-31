@@ -12,6 +12,12 @@ const SCRIPTS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 export const MIGRATE_SCRIPT_PATH = path.join(SCRIPTS_DIR, 'migrate.mjs');
 export const MCP_LAUNCHER_SOURCE_PATH = path.join(SCRIPTS_DIR, 'mcp-hidden.mjs');
 export const HOOK_BRIDGE_SCRIPT_PATH = path.join(SCRIPTS_DIR, 'hook-bridge.mjs');
+export const PLUGIN_ICON_SOURCE_PATH = path.resolve(SCRIPTS_DIR, '..', '.claude-plugin', 'icon.png');
+
+export const CLAUDE_USER_PLUGIN_DISPLAY_NAME = 'AGY Claude Sync';
+export const CLAUDE_USER_PLUGIN_DESCRIPTION = 'User rules, skills, agents, MCP servers, and proposed hooks synced from Claude Code by claude-agy.';
+export const CLAUDE_PROJECT_PLUGIN_DISPLAY_NAME = 'AGY Claude Sync (Project)';
+export const CLAUDE_PROJECT_PLUGIN_DESCRIPTION = 'Project rules, skills, agents, and proposed hooks synced from Claude Code by claude-agy.';
 
 export const SELF_DELEGATION_DENYLIST = Object.freeze([
   'claude-agy',

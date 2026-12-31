@@ -3,10 +3,13 @@
  * over a shared plan context.
  */
 
-import path from 'node:path';
-
 import { resolveAgentSkillReferences } from './asset-convert.mjs';
+import {
+  CLAUDE_USER_PLUGIN_DESCRIPTION,
+  CLAUDE_USER_PLUGIN_DISPLAY_NAME,
+} from './constants.mjs';
 import { createPlanContext } from './plan-context.mjs';
+import { stageAgyPluginManifest } from './plugin-manifest.mjs';
 import { finalizeMigrationPlan } from './plan-finalize.mjs';
 import { planCredentialsAndSessions, planCustomAgents } from './plan-local-state.mjs';
 import { planMcpServers } from './plan-mcp.mjs';
@@ -28,14 +31,18 @@ import {
  * @returns {undefined}
  */
 function stageClaudeUserManifest(ctx) {
-  const { claudeUserPluginDir, flags, stageTextFile } = ctx;
+  const { claudeUserPluginDir, flags } = ctx;
   if (flags.needsClaudeUserPlugin) {
-    stageTextFile(
-      path.join(claudeUserPluginDir, 'plugin.json'),
-      `${JSON.stringify({ name: 'claude-user' }, null, 2)}\n`,
-      'claude_user_plugin',
-      'Create isolated claude-user plugin manifest'
-    );
+    stageAgyPluginManifest(ctx, {
+      pluginDir: claudeUserPluginDir,
+      name: 'claude-user',
+      displayName: CLAUDE_USER_PLUGIN_DISPLAY_NAME,
+      description: CLAUDE_USER_PLUGIN_DESCRIPTION,
+      version: '1.0.0',
+      category: 'claude_user_plugin',
+      detail: 'Create isolated claude-user plugin manifest',
+      includeLogo: true,
+    });
   }
 }
 
