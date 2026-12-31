@@ -42,7 +42,10 @@ test('desktop permissions guide is written beside notes and sync updates it only
     assert.equal(fs.existsSync(path.join(pluginDir, 'MIGRATION_NOTES.md')), true);
     const guide = fs.readFileSync(guidePath, 'utf8');
     assert.match(guide, /Antigravity desktop app/);
-    assert.match(guide, /Settings > General > Global Permissions/);
+    assert.match(guide, /Settings > Permissions/);
+    assert.match(guide, /Automatic Desktop \+ CLI sync/);
+    assert.match(guide, /claude-user-permissions/);
+    assert.match(guide, /Tool permissions > Terminal commands/);
     assert.match(guide, /never writes Antigravity desktop app storage/i);
     assert.match(guide, /## CLI \/ headless settings\.json \(copy-paste\)/);
     assert.match(guide, /"permissions": \{/);

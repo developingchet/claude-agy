@@ -12,6 +12,8 @@ const SCRIPTS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 export const MIGRATE_SCRIPT_PATH = path.join(SCRIPTS_DIR, 'migrate.mjs');
 export const MCP_LAUNCHER_SOURCE_PATH = path.join(SCRIPTS_DIR, 'mcp-hidden.mjs');
 export const HOOK_BRIDGE_SCRIPT_PATH = path.join(SCRIPTS_DIR, 'hook-bridge.mjs');
+export const PERMISSION_GUARD_SCRIPT_PATH = path.join(SCRIPTS_DIR, 'permission-guard.mjs');
+export const PERMISSION_GUARD_HOOK_ID = 'claude-user-permissions';
 export const PLUGIN_ICON_SOURCE_PATH = path.resolve(SCRIPTS_DIR, '..', '.claude-plugin', 'icon.png');
 
 export const CLAUDE_USER_PLUGIN_DISPLAY_NAME = 'AGY Claude Sync';

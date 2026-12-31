@@ -42,6 +42,8 @@ test('15b. doctor returns structured JSON verifying version, Auto support, help 
   assert.equal(res.json?.migration_sync?.status, 'skipped');
   assert.equal(res.json?.hook_bridge?.ok, true);
   assert.equal(res.json?.hook_bridge?.self_test_ok, true);
+  assert.equal(res.json?.permission_guard?.ok, true);
+  assert.equal(res.json?.permission_guard?.self_test_ok, true);
 });
 
 test('doctor migration_sync runs the read-only check against CLAUDE_AGY_HOME', async () => {
@@ -79,7 +81,7 @@ test('doctor --support exposes only shareable checks, including on failure', asy
       'support_report', 'ok', 'status', 'exit_code', 'plugin_version', 'node_version',
       'platform', 'agy_version', 'is_wsl', 'git_available', 'help_flags_ok',
       'platform_auto_supported', 'account_auto_available', 'config_ok', 'models_ok',
-      'migration_sync_status', 'hook_bridge_ok',
+      'migration_sync_status', 'hook_bridge_ok', 'permission_guard_ok',
     ].sort());
   }
 });

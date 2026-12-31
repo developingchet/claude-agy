@@ -317,6 +317,61 @@ function probeHookBridge(homeDir, skipHostGeminiAudits, cwd = process.cwd()) {
   };
 }
 
+// Health of the permission guard: its built-in self-test plus a read-only
+// preflight of each installed global plugin's permission-guard.json.
+function probePermissionGuard(homeDir, skipHostGeminiAudits) {
+  const guardPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'permission-guard.mjs');
+  const failures = [];
+  let selfTestOk = false;
+  const self = spawnSync(process.execPath, [guardPath, '--self-test', '--json'], {
+    shell: false,
+    windowsHide: true,
+    encoding: 'utf8',
+    timeout: 15000,
+  });
+  try {
+    const parsed = JSON.parse(String(self.stdout || '').trim());
+    selfTestOk = self.status === 0 && parsed.ok === true;
+    if (!selfTestOk) failures.push(parsed.error || `self-test exited ${self.status}`);
+  } catch {
+    failures.push(String(self.stderr || '').trim() || `self-test exited ${self.status}`);
+  }
+  let configsChecked = 0;
+  if (!skipHostGeminiAudits) {
+    const pluginsDir = path.join(homeDir, '.gemini', 'config', 'plugins');
+    let entries = [];
+    try { entries = fs.readdirSync(pluginsDir, { withFileTypes: true }); } catch {}
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const rulesPath = path.join(pluginsDir, entry.name, 'permission-guard.json');
+      if (!fs.existsSync(rulesPath)) continue;
+      configsChecked += 1;
+      const preflight = spawnSync(process.execPath, [guardPath, '--preflight', '--rules', rulesPath, '--json'], {
+        shell: false,
+        windowsHide: true,
+        encoding: 'utf8',
+        timeout: 15000,
+      });
+      let ok = false;
+      let detail = '';
+      try {
+        const parsed = JSON.parse(String(preflight.stdout || '').trim());
+        ok = preflight.status === 0 && parsed.ok === true;
+        detail = parsed.error || '';
+      } catch {
+        detail = String(preflight.stderr || '').trim() || `preflight exited ${preflight.status}`;
+      }
+      if (!ok) failures.push(`global:${entry.name}/permission-guard.json: ${detail || 'preflight failed'}`);
+    }
+  }
+  return {
+    ok: selfTestOk && failures.length === 0,
+    self_test_ok: selfTestOk,
+    configs_checked: configsChecked,
+    failures,
+  };
+}
+
 export async function cmdDoctor(rest = []) {
   const { args, pretty } = stripFormatFlags(rest, Boolean(process.stdout.isTTY));
   assertNoProviderFlag(args);
@@ -413,6 +468,7 @@ export async function cmdDoctor(rest = []) {
     config_audit: configAudit,
     migration_sync: probeMigrationSync(homeDir),
     hook_bridge: probeHookBridge(homeDir, skipHostGeminiAudits, process.cwd()),
+    permission_guard: probePermissionGuard(homeDir, skipHostGeminiAudits),
     ambient_env_vars_scrubbed: detectAmbientEnvVars(),
     warnings,
   };
@@ -435,6 +491,7 @@ export async function cmdDoctor(rest = []) {
       models_ok: report.models_check?.ok ?? null,
       migration_sync_status: report.migration_sync?.status ?? null,
       hook_bridge_ok: report.hook_bridge?.ok ?? null,
+      permission_guard_ok: report.permission_guard?.ok ?? null,
     }, pretty);
   }
 

@@ -158,6 +158,14 @@ function formatHumanEnvelope(envelope, options) {
   };
   list('Refused destinations', envelope.refused_destinations, 20, (item) => `${item.path}: ${item.reason}`);
   list('Restore by hand', envelope.manual_restores, Infinity, (item) => `${item.path}: ${item.reason}`);
+  if (envelope.permissions_synopsis && Array.isArray(envelope.permissions_synopsis.critical_gaps) && envelope.permissions_synopsis.critical_gaps.length > 0) {
+    list(
+      'Permissions synopsis (most important gaps)',
+      envelope.permissions_synopsis.critical_gaps,
+      10,
+      (item) => `[${item.severity}] ${item.summary}`,
+    );
+  }
   list('Warnings', envelope.compatibility_warnings, 20, (item) => `[${item.category || 'warning'}] ${item.message || ''}`);
   list('Review items', envelope.you_check, 20, (item) => item.message || item.target || JSON.stringify(item));
   list('Known agent drops', envelope.agent_decisions, 20, (item) => `[${item.kind}] ${item.agent}: ${item.item} (${item.decision}) — ${item.reason}`);
