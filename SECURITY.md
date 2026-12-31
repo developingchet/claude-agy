@@ -17,8 +17,9 @@ Vulnerabilities in upstream Google Antigravity CLI (`agy`) or Anthropic Claude C
 
 | Version | Supported |
 | --- | --- |
+| `0.5.0` | Yes |
 | `0.4.0` | Yes |
-| `0.3.1` | Yes |
+| `0.3.1` | No |
 | `0.3.0` | No |
 | `0.2.0` | No |
 | `0.1.5` | No |
