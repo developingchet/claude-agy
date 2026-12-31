@@ -1,4 +1,4 @@
-## Unreleased
+## 0.5.0
 
 ### Added
 
@@ -17,6 +17,7 @@
 - Moved development harnesses (`benchmark.mjs`, `mutate.mjs`, `mutate-operators.mjs`) from `scripts/` to `tools/`.
 - Migrated plugins share canonical `claude-user/hook-bridge.mjs` and `claude-project/hook-bridge.mjs` copies instead of duplicating the script into each plugin directory.
 - Trimmed `README.md` into a concise overview linking to the dedicated `docs/` guides and `docs/compatibility.md`.
+- Refreshed the repository logo (`.github/logo.webp`) and plugin icon (`.claude-plugin/icon.png`).
 
 ### Removed
 
