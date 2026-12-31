@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
@@ -225,5 +227,111 @@ test('1. Plugin manifest, portable skill fields, native migration lock, and clea
       false,
       `${forbidden} must not exist in plugin repository`,
     );
+  }
+});
+
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const FORBIDDEN_PNG_CHUNKS = new Set(['tEXt', 'iTXt', 'zTXt', 'eXIf', 'tIME', 'oFFs']);
+const FORBIDDEN_WEBP_CHUNKS = new Set(['EXIF', 'XMP ']);
+
+function crc32(buf) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc ^= buf[i];
+    for (let j = 0; j < 8; j += 1) {
+      crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function parsePngChunks(buf) {
+  assert.ok(buf.length >= 8 && buf.subarray(0, 8).equals(PNG_SIG), 'invalid PNG signature');
+  const chunks = [];
+  let off = 8;
+  while (off < buf.length) {
+    assert.ok(off + 12 <= buf.length, `truncated PNG chunk header at ${off}`);
+    const len = buf.readUInt32BE(off);
+    const type = buf.subarray(off + 4, off + 8).toString('ascii');
+    const end = off + 12 + len;
+    assert.ok(end <= buf.length, `truncated PNG chunk "${type}" at ${off}`);
+    chunks.push({ type, raw: buf.subarray(off, end) });
+    off = end;
+    if (type === 'IEND') break;
+  }
+  assert.equal(off, buf.length, 'unexpected trailing bytes after PNG IEND');
+  assert.equal(chunks[chunks.length - 1]?.type, 'IEND', 'missing PNG IEND chunk');
+  return chunks;
+}
+
+function injectPngTextChunk(buf, keyword, value) {
+  const chunks = parsePngChunks(buf);
+  const typeBuf = Buffer.from('tEXt', 'ascii');
+  const data = Buffer.from(`${keyword}\0${value}`, 'latin1');
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  const injected = Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+  const iend = chunks.pop();
+  return Buffer.concat([PNG_SIG, ...chunks.map((c) => c.raw), injected, iend.raw]);
+}
+
+test('2. Packaged image assets contain no embedded metadata chunks', () => {
+  const iconBuf = fs.readFileSync(path.join(REPO_ROOT, '.claude-plugin', 'icon.png'));
+  const iconChunks = parsePngChunks(iconBuf);
+  const forbiddenIconChunks = iconChunks.map((c) => c.type).filter((t) => FORBIDDEN_PNG_CHUNKS.has(t));
+  assert.deepEqual(forbiddenIconChunks, [], `icon.png contains forbidden metadata chunks: ${forbiddenIconChunks.join(', ')}`);
+
+  const logoPath = path.join(REPO_ROOT, '.github', 'logo.webp');
+  const logoBuf = fs.readFileSync(logoPath);
+  assert.ok(
+    logoBuf.length >= 12 &&
+      logoBuf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      logoBuf.subarray(8, 12).toString('ascii') === 'WEBP',
+    'logo.webp must have a valid RIFF/WEBP header',
+  );
+  const logoChunks = [];
+  let off = 12;
+  while (off < logoBuf.length) {
+    assert.ok(off + 8 <= logoBuf.length, `truncated WebP chunk header at ${off}`);
+    const fourcc = logoBuf.subarray(off, off + 4).toString('ascii');
+    const size = logoBuf.readUInt32LE(off + 4);
+    const next = off + 8 + size + (size % 2);
+    assert.ok(next <= logoBuf.length, `truncated WebP chunk "${fourcc}" at ${off}`);
+    logoChunks.push(fourcc);
+    off = next;
+  }
+  const forbiddenLogoChunks = logoChunks.filter((t) => FORBIDDEN_WEBP_CHUNKS.has(t));
+  assert.deepEqual(forbiddenLogoChunks, [], `logo.webp contains forbidden metadata chunks: ${forbiddenLogoChunks.join(', ')}`);
+
+  // Verify scripts/validate-manifest.mjs rejects a PNG carrying an injected tEXt chunk
+  // and accepts the clean stripped copy.
+  const validatorPath = path.join(REPO_ROOT, 'scripts', 'validate-manifest.mjs');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-agy-manifest-img-'));
+  try {
+    const tmpPluginDir = path.join(tmpRoot, '.claude-plugin');
+    fs.mkdirSync(tmpPluginDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpPluginDir, 'plugin.json'),
+      JSON.stringify({
+        name: 'agy',
+        version: '0.0.1',
+        description: 'Minimal plugin fixture for image metadata validation.',
+        icon: './.claude-plugin/icon.png',
+      }),
+      'utf8',
+    );
+    const tmpIconPath = path.join(tmpPluginDir, 'icon.png');
+    fs.writeFileSync(tmpIconPath, injectPngTextChunk(iconBuf, 'File', '/home/dev/project/icon.blend'));
+    const bad = spawnSync(process.execPath, [validatorPath, tmpRoot], { encoding: 'utf8' });
+    assert.equal(bad.status, 1, `expected validator failure for tEXt chunk, got ${bad.status}: ${bad.stdout}${bad.stderr}`);
+    assert.match(bad.stderr, /forbidden PNG metadata chunk "tEXt"/);
+
+    fs.writeFileSync(tmpIconPath, iconBuf);
+    const good = spawnSync(process.execPath, [validatorPath, tmpRoot], { encoding: 'utf8' });
+    assert.equal(good.status, 0, `expected validator pass for clean icon, got ${good.status}: ${good.stdout}${good.stderr}`);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

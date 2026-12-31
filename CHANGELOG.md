@@ -1,3 +1,9 @@
+## 0.5.2
+
+### Fixed
+
+- Stripped embedded PNG metadata chunks (`tEXt`, `eXIf`, `oFFs`) from `.claude-plugin/icon.png` without altering pixels, and added PNG/WebP metadata checks in `scripts/validate-manifest.mjs` and `tests/agy-manifest.test.mjs` so ancillary image metadata cannot ship in packaged assets.
+
 ## 0.5.1
 
 ### Added
