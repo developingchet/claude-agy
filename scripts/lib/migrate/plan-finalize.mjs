@@ -44,7 +44,7 @@ function combineCategorySets(recordedOnly, syncCategories) {
 export function finalizeMigrationPlan(ctx) {
   const { agentDecisions, agentsMdAppends, applyPermissions, copiedPluginFiles, effectiveAgentsMode, excludeList,
     expectedAgentsMdLines, expectedJsonEntries, expectedPermissionRules, filesToWrite, guardedMcpMatchers, jsonMerges,
-    nativePluginImports, options, parity, parityMatrix, paths, permissionMerges, resolvedRepos,
+    nativePluginImports, options, parity, parityMatrix, paths, permissionMerges, permissionsSynopsis, resolvedRepos,
     skippedDenied, staysBehind, unchangedFiles, unchangedItems, unreadableSources, useNativeImport, warnings,
     workspaceMcpProduced, youCheck } = ctx;
   const onlyCategories = combineCategorySets(
@@ -201,6 +201,7 @@ export function finalizeMigrationPlan(ctx) {
     unreadable_sources: unreadableSources,
     compatibility_warnings: warnings,
     you_check: youCheck.filter((item) => !isLeftOutByOnly(item.category, onlyCategories)),
+    permissions_synopsis: isLeftOutByOnly('permissions', onlyCategories) ? null : (permissionsSynopsis || null),
     agent_decisions: (agentDecisions || [])
       .filter((item) => !isLeftOutByOnly(item.category, onlyCategories))
       .map(({ category: _category, ...rest }) => rest)

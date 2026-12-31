@@ -11,6 +11,10 @@ import {
   mapAgyToolCall,
 } from '../scripts/hook-bridge.mjs';
 import {
+  DEFAULT_SERVER_PREFIX_MAP as GUARD_DEFAULT_SERVER_PREFIX_MAP,
+  GUARD_AGY_TOOLS,
+} from '../scripts/permission-guard.mjs';
+import {
   AGY_BUILTIN_TOOLS,
   AGY_DEFAULT_SERVER_PREFIX_MAP,
   AGY_EVENT_FOR_CLAUDE,
@@ -22,6 +26,8 @@ import {
 
 test('hook-bridge default prefix map and events match agy-schema', () => {
   assert.deepEqual(DEFAULT_SERVER_PREFIX_MAP, AGY_DEFAULT_SERVER_PREFIX_MAP);
+  assert.deepEqual(GUARD_DEFAULT_SERVER_PREFIX_MAP, AGY_DEFAULT_SERVER_PREFIX_MAP);
+  assert.deepEqual([...GUARD_AGY_TOOLS].sort(), [...AGY_BUILTIN_TOOLS].sort());
   assert.deepEqual([...CLAUDE_EVENTS].sort(), Object.keys(AGY_EVENT_FOR_CLAUDE).sort());
   assert.equal(formatPluginMcpServer('claude-user', 'demo'), 'claude-user_demo');
   assert.deepEqual(normalizePluginPrefix('claude-user_demo'), { ok: true, server: 'demo' });

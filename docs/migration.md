@@ -63,7 +63,7 @@ node ./scripts/migrate.mjs --sync --apply --plan-id <id>
 
 ## Guided hook activation (`--enable-hooks`)
 
-Once you have reviewed `hooks.proposed.json` and `hook-bridge.json` in a `claude-*` plugin directory, activate specific entries with backup and rollback support:
+Once you have reviewed `hooks.proposed.json` (and `hook-bridge.json`) or `permissions-hooks.proposed.json` (and `permission-guard.json`) in a `claude-*` plugin directory, activate specific entries with backup and rollback support:
 
 ```bash
 node ./scripts/migrate.mjs --enable-hooks <id[,id...]|all> [--plugin <claude-slug>] [--smoke-test]
@@ -71,6 +71,17 @@ node ./scripts/migrate.mjs --enable-hooks <id[,id...]|all> [--plugin <claude-slu
 ```
 
 Runs static validation (and optional mock-stdin smoke tests with `--smoke-test`), refuses unbridged or failing entries, backs up an existing `hooks.json`, preserves unrelated hook definitions, and merges only the selected IDs with `"enabled": true`.
+
+## Synced Desktop + CLI permission guard
+
+Because Antigravity Desktop and Antigravity CLI store UI permissions separately (and AGY only documents `~/.gemini/antigravity-cli/settings.json` on disk), migrating Claude `deny` and `ask` rules also stages `permission-guard.mjs`, `permission-guard.json`, and disabled `permissions-hooks.proposed.json` inside `claude-user/`:
+
+```bash
+node ./scripts/migrate.mjs --enable-hooks claude-user-permissions --smoke-test
+node ./scripts/migrate.mjs --enable-hooks claude-user-permissions --smoke-test --apply --plan-id <id>
+```
+
+Once enabled, `claude-user-permissions` enforces Claude `deny` and `ask` rules (including wildcard file globs and Windows UNC/WSL paths) in both Antigravity Desktop and Antigravity CLI, and future `--sync --apply` runs update `permission-guard.json` automatically without re-enabling the hook. It never returns `allow` or `auto_approve`, never writes undocumented Desktop storage, and AGY fails open if `node` cannot start.
 
 ## Repairing legacy manifests (`--repair-manifest`)
 

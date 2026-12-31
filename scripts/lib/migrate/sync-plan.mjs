@@ -491,6 +491,7 @@ export function buildSyncPlan(options = {}) {
     flags_source: resolved.source,
     migration_flags: resolved.record,
     record_options: resolved.record,
+    permissions_synopsis: base.permissions_synopsis || null,
     agent_decisions: base.agent_decisions || [],
     plan_repos: base.resolved_repos || [],
     operations,

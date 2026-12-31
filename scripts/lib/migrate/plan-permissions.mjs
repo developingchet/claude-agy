@@ -3,17 +3,153 @@
  * review-only documents by default, settings merges with --apply-permissions.
  */
 
+import fs from 'node:fs';
 import path from 'node:path';
 
+import {
+  MIGRATE_SCRIPT_PATH,
+  PERMISSION_GUARD_HOOK_ID,
+  PERMISSION_GUARD_SCRIPT_PATH,
+} from './constants.mjs';
 import { buildDesktopPermissionsGuideMarkdown } from './desktop-guide.mjs';
 import { isRegularFile, pathExists, readJsonSafe, safeRealpath } from './fs-utils.mjs';
 import { convertHooksObject, createHookBridge, stageHookBridgeFiles } from './hooks.mjs';
+import { shellQuote } from './output.mjs';
 import { resolveContainedRealpath } from './path-guard.mjs';
+import { buildPermissionGuardConfig, buildPermissionGuardHooksDoc } from './permission-guard-rules.mjs';
 import { collectMcpPreToolUseMatchers } from '../policy/compile-agy.mjs';
 import {
   buildPermissionsNotesMarkdown,
   translateClaudePermissionRule,
 } from './permission-rules.mjs';
+
+function isPermissionGuardActive(pluginDir) {
+  const activeHooksPath = path.join(pluginDir, 'hooks.json');
+  if (!isRegularFile(activeHooksPath)) return false;
+  const parsed = readJsonSafe(activeHooksPath);
+  if (!parsed.ok || !parsed.data || typeof parsed.data !== 'object' || Array.isArray(parsed.data)) {
+    return false;
+  }
+  const entry = parsed.data[PERMISSION_GUARD_HOOK_ID];
+  return Boolean(entry && typeof entry === 'object' && entry.enabled === true);
+}
+
+function buildPermissionsSynopsis({
+  allowRules,
+  askRules,
+  denyRules,
+  managedRuleCount,
+  translatedAllow,
+  translatedAsk,
+  translatedDeny,
+  unconvertible,
+  unenforcedAskRules,
+  unenforcedDenyRules,
+  projectAllowCount,
+  appliedMode,
+  recordedMode,
+  cliSettingsPath,
+  guardStaged,
+  guardActive,
+  enableGuardCommand,
+}) {
+  const unconvertibleDenyAsk = unconvertible.filter((item) => item.bucket !== 'allow');
+  const refusedAllow = unconvertible.filter((item) => item.bucket === 'allow');
+  const unenforcedTotal = unenforcedAskRules.length + unenforcedDenyRules.length;
+  /** @type {Array<{ severity: 'high' | 'medium' | 'low', category: string, summary: string }>} */
+  const criticalGaps = [];
+
+  if (unconvertibleDenyAsk.length > 0) {
+    criticalGaps.push({
+      severity: 'high',
+      category: 'unconvertible_deny_ask',
+      summary: `${unconvertibleDenyAsk.length} deny/ask rule(s) could not translate for AGY CLI (${unconvertibleDenyAsk.slice(0, 3).map((r) => r.rule).join(', ')}${unconvertibleDenyAsk.length > 3 ? ', ...' : ''}).`,
+    });
+  }
+  if (guardStaged && !guardActive) {
+    criticalGaps.push({
+      severity: 'high',
+      category: 'desktop_sync',
+      summary: `Antigravity Desktop uses a separate UI rule store from AGY CLI settings.json. Enable the synced ${PERMISSION_GUARD_HOOK_ID} PreToolUse guard (${enableGuardCommand}) to enforce deny/ask rules and wildcard globs in both Desktop and CLI.`,
+    });
+  } else if (guardStaged && guardActive) {
+    criticalGaps.push({
+      severity: 'low',
+      category: 'desktop_sync',
+      summary: `Antigravity Desktop UI rules stay separate from CLI settings.json, but the synced ${PERMISSION_GUARD_HOOK_ID} PreToolUse guard is active and enforces deny/ask rules (including wildcard globs) in both Desktop and CLI.`,
+    });
+  }
+  if (unenforcedTotal > 0) {
+    const sampleList = [...unenforcedDenyRules.slice(0, 4), ...unenforcedAskRules.slice(0, 2)].join(', ');
+    criticalGaps.push({
+      severity: guardActive ? 'medium' : 'high',
+      category: 'unenforced_wildcards',
+      summary: guardActive
+        ? `${unenforcedTotal} wildcard file rule(s) (${unenforcedDenyRules.length} deny, ${unenforcedAskRules.length} ask) may not enforce natively in AGY CLI, but are covered by the active ${PERMISSION_GUARD_HOOK_ID} guard (${sampleList}).`
+        : `${unenforcedTotal} wildcard file rule(s) (${unenforcedDenyRules.length} deny, ${unenforcedAskRules.length} ask) may not enforce natively in AGY CLI because AGY matches literal paths/directories (${sampleList}). Enable ${PERMISSION_GUARD_HOOK_ID} or use --enforce client.`,
+    });
+  }
+  if (managedRuleCount > 0) {
+    criticalGaps.push({
+      severity: 'medium',
+      category: 'managed_read_only',
+      summary: `${managedRuleCount} organization-managed Claude permission rule(s) are read-only and never merged into user AGY settings.`,
+    });
+  }
+  if (projectAllowCount > 0) {
+    criticalGaps.push({
+      severity: 'low',
+      category: 'project_allow_review_only',
+      summary: `${projectAllowCount} repository-only allow rule(s) stayed out of global AGY settings for per-project review.`,
+    });
+  }
+  if (refusedAllow.length > 0) {
+    criticalGaps.push({
+      severity: 'low',
+      category: 'refused_allow',
+      summary: `${refusedAllow.length} allow rule(s) were refused (hook-guarded MCP allows, broad wildcards, or env-prefixed commands — convenience prompts only).`,
+    });
+  }
+
+  return {
+    source_counts: {
+      allow: allowRules.length,
+      ask: askRules.length,
+      deny: denyRules.length,
+      managed: managedRuleCount,
+    },
+    translated_counts: {
+      allow: translatedAllow.length,
+      ask: translatedAsk.length,
+      deny: translatedDeny.length,
+      unconvertible: unconvertible.length,
+    },
+    applied_mode: appliedMode,
+    recorded_mode: recordedMode,
+    cli_settings_path: cliSettingsPath,
+    desktop_sync: {
+      native_ui_synced: false,
+      guard_staged: guardStaged,
+      guard_active: guardActive,
+      guard_hook_id: PERMISSION_GUARD_HOOK_ID,
+      enable_command: enableGuardCommand,
+    },
+    unenforced_wildcards: {
+      total: unenforcedTotal,
+      ask: unenforcedAskRules.length,
+      deny: unenforcedDenyRules.length,
+      samples: {
+        ask: unenforcedAskRules.slice(0, 5),
+        deny: unenforcedDenyRules.slice(0, 8),
+      },
+    },
+    unconvertible_deny_ask: unconvertibleDenyAsk,
+    refused_allow: refusedAllow,
+    project_allow_review_only_count: projectAllowCount,
+    managed_read_only_count: managedRuleCount,
+    critical_gaps: criticalGaps,
+  };
+}
 
 /**
  * Where a settings file's path rules resolve. Claude Code anchors `/path` at the
@@ -94,10 +230,12 @@ export function planUserHooks(ctx) {
  */
 export function planPermissions(ctx) {
   const { applyPermissions, claudeUserPluginDir, flags, guardedMcpMatchers, loadedSettings, managedSettings,
-    migratedMcpServerAliases, notesApplyPermissions, options, parity, paths, permissionMerges, resolvedRepos,
+    migratedMcpPrefixMap, migratedMcpServerAliases, notesApplyPermissions, options, parity, paths, permissionMerges, resolvedRepos,
     stageTextFile, staysBehind, unchangedItems, unreadableSources, warnings, youCheck } = ctx;
   /** @type {{ path: string, allow: string[], ask: string[], deny: string[] } | null} */
   let expectedPermissionRules = null;
+  /** @type {Record<string, any> | null} */
+  let permissionsSynopsis = null;
   const permSources = [...loadedSettings];
   if (options.includeRepos) {
     for (const repoRoot of resolvedRepos) {
@@ -221,6 +359,10 @@ export function planPermissions(ctx) {
     const translatedDeny = [];
     const seenTranslated = { allow: new Set(), ask: new Set(), deny: new Set() };
     const unconvertible = [];
+    /** @type {string[]} */
+    const unenforcedAskRules = [];
+    /** @type {string[]} */
+    const unenforcedDenyRules = [];
 
     const translateBucket = (rawList, bucketKey, outArr, opts = {}) => {
       const onlyScopes = opts.onlyScopes || null;
@@ -253,6 +395,8 @@ export function planPermissions(ctx) {
           }
         }
         if (unmatched && !quiet) {
+          if (bucketKey === 'ask') unenforcedAskRules.push(rawRule);
+          else if (bucketKey === 'deny') unenforcedDenyRules.push(rawRule);
           const item = {
             category: 'permissions_unenforced',
             target: paths.geminiCliSettingsPath,
@@ -376,11 +520,45 @@ export function planPermissions(ctx) {
       `Write human-reviewable MIGRATION_NOTES.md (${allowRules.length} allow, ${askRules.length} ask, ${denyRules.length} deny rules; apply_permissions=${notesApplyPermissions})`
     );
 
+    const guardStaged = askRules.length + denyRules.length > 0;
+    let stGuardScript = 'unchanged';
+    let stGuardRules = 'unchanged';
+    let stGuardProposal = 'unchanged';
+    if (guardStaged) {
+      const guardScriptSource = fs.readFileSync(PERMISSION_GUARD_SCRIPT_PATH, 'utf8');
+      stGuardScript = stageTextFile(
+        path.join(claudeUserPluginDir, 'permission-guard.mjs'),
+        guardScriptSource,
+        'permissions_guard_script',
+        'Copy the permission guard into claude-user'
+      );
+      const guardConfig = buildPermissionGuardConfig({
+        askRules,
+        denyRules,
+        permissionContexts,
+        serverPrefixMap: migratedMcpPrefixMap,
+        platform: process.platform,
+      });
+      stGuardRules = stageTextFile(
+        path.join(claudeUserPluginDir, 'permission-guard.json'),
+        `${JSON.stringify(guardConfig, null, 2)}\n`,
+        'permissions_guard_rules',
+        `Write permission-guard.json (${guardConfig.deny.length} deny, ${guardConfig.ask.length} ask rules)`
+      );
+      stGuardProposal = stageTextFile(
+        path.join(claudeUserPluginDir, 'permissions-hooks.proposed.json'),
+        `${JSON.stringify(buildPermissionGuardHooksDoc(), null, 2)}\n`,
+        'permissions_guard_proposal',
+        `Write disabled permissions-hooks.proposed.json for ${PERMISSION_GUARD_HOOK_ID}`
+      );
+    }
+
     const guidePath = path.join(claudeUserPluginDir, 'DESKTOP_PERMISSIONS_GUIDE.md');
     const guideContent = buildDesktopPermissionsGuideMarkdown({
       target: expectedPermissionRules,
       proposed: proposedPermissions,
       settingsPath: path.resolve(paths.geminiCliSettingsPath),
+      guardStaged,
     });
     const stGuide = stageTextFile(
       guidePath,
@@ -389,11 +567,39 @@ export function planPermissions(ctx) {
       'Write DESKTOP_PERMISSIONS_GUIDE.md with desktop copy-paste rules and the AGY settings sync diff'
     );
 
-    if (stProposed === 'unchanged' && stNotes === 'unchanged' && stGuide === 'unchanged') {
+    if (
+      stProposed === 'unchanged'
+      && stNotes === 'unchanged'
+      && stGuide === 'unchanged'
+      && stGuardScript === 'unchanged'
+      && stGuardRules === 'unchanged'
+      && stGuardProposal === 'unchanged'
+    ) {
       parity.permissions.unchanged += 1;
     } else {
       parity.permissions.planned += 1;
     }
+
+    const enableGuardCommand = `node ${shellQuote(MIGRATE_SCRIPT_PATH)} --enable-hooks ${PERMISSION_GUARD_HOOK_ID} --smoke-test`;
+    permissionsSynopsis = buildPermissionsSynopsis({
+      allowRules,
+      askRules,
+      denyRules,
+      managedRuleCount,
+      translatedAllow,
+      translatedAsk,
+      translatedDeny,
+      unconvertible,
+      unenforcedAskRules,
+      unenforcedDenyRules,
+      projectAllowCount: translatedAllowProjectOnly.length,
+      appliedMode: applyPermissions,
+      recordedMode: notesApplyPermissions,
+      cliSettingsPath: path.resolve(paths.geminiCliSettingsPath),
+      guardStaged,
+      guardActive: guardStaged && isPermissionGuardActive(claudeUserPluginDir),
+      enableGuardCommand,
+    });
 
     if (applyPermissions === 'off') {
       youCheck.push({
@@ -484,5 +690,5 @@ export function planPermissions(ctx) {
       }
     }
   }
-  return { expectedPermissionRules };
+  return { expectedPermissionRules, permissionsSynopsis };
 }

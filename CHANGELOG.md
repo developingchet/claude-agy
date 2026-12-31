@@ -1,7 +1,14 @@
-## Unreleased
+## 0.5.1
+
+### Added
+
+- Synced Desktop + CLI permission guard (`scripts/permission-guard.mjs`, `permission-guard.json`, and disabled `permissions-hooks.proposed.json` under `ONLY_GROUPS.permissions`) enforcing Claude `deny` and `ask` rules (including wildcard file globs and Windows UNC/WSL paths) across both Antigravity Desktop and CLI via `--enable-hooks claude-user-permissions --smoke-test`.
+- Structured `permissions_synopsis` in `migrate.mjs` envelopes (dry-run, apply, `--sync`, `--sync --check`), human CLI output, and `/agy:migrate` reporting so the most important permission gaps appear at a glance.
+- `agy doctor` now reports `permission_guard` health (`permission_guard_ok` in `--support`).
 
 ### Changed
 
+- Updated `DESKTOP_PERMISSIONS_GUIDE.md` to document the automatic `claude-user-permissions` guard and list bare target values grouped by the current Antigravity Desktop **Settings > Permissions** UI sections (instead of `action(target)` wrappers).
 - Migrated `claude-user` and `claude-project` plugin manifests now include `displayName` (`AGY Claude Sync` / `AGY Claude Sync (Project)`), `description`, `version`, and a bundled `assets/logo.png` icon copied from `.claude-plugin/icon.png`; migrated `claude-<slug>` plugin manifests preserve source `displayName`, `description`, and `version` or fall back to readable defaults.
 
 ### Fixed

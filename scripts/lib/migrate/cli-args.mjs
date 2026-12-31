@@ -55,6 +55,7 @@ export const ONLY_GROUPS = Object.freeze({
   permissions: [
     'permissions', 'permissions_proposed', 'permissions_notes', 'permissions_guide', 'permissions_merge', 'permissions_widening',
     'permissions_unenforced', 'permissions_project_allow', 'permissions_managed',
+    'permissions_guard_script', 'permissions_guard_rules', 'permissions_guard_proposal',
   ],
   memory: ['user_memory', 'user_memory_chunked', 'user_memory_collision', 'user_memory_symlink', 'private_auto_memory'],
   settings: ['settings', 'claude_settings', 'claude_json', 'agy_settings'],
