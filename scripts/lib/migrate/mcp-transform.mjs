@@ -42,9 +42,30 @@ function findClaudeEnvVars(value, found = new Set()) {
   return [...found];
 }
 
+const BUILTIN_AGY_MCP_VARS = new Set(['PLUGIN_ROOT', 'PLUGIN_DATA']);
+const TEMPLATE_VAR_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+
+function findTemplateVarNames(value, found = new Set()) {
+  if (typeof value === 'string') {
+    for (const match of value.matchAll(TEMPLATE_VAR_RE)) {
+      const varName = match[1];
+      if (!BUILTIN_AGY_MCP_VARS.has(varName)) found.add(varName);
+    }
+  } else if (Array.isArray(value)) {
+    for (const item of value) findTemplateVarNames(item, found);
+  } else if (value && typeof value === 'object') {
+    for (const v of Object.values(value)) findTemplateVarNames(v, found);
+  }
+  return [...found].sort();
+}
+
 export function transformMcpServer(name, rawConfig, sourceLabel, ctx, options = {}) {
   const { existingAgyServerNames, warnings, youCheck } = ctx;
-  const { rewritePluginRoot = false, destination = 'the migrated MCP configuration' } = options;
+  const {
+    rewritePluginRoot = false,
+    declareVariables = false,
+    destination = 'the migrated MCP configuration',
+  } = options;
 
   if (!rawConfig || typeof rawConfig !== 'object' || Array.isArray(rawConfig)) {
     warnings.push({
@@ -138,6 +159,51 @@ export function transformMcpServer(name, rawConfig, sourceLabel, ctx, options = 
         category: 'mcp_secrets',
         target: `${name} (${sourceLabel})`,
         message: `Review sensitive env key(s) copied into ${destination}: ${secretKeys.join(', ')}.`,
+      });
+    }
+  }
+
+  if (declareVariables) {
+    /** @type {Array<Record<string, any>>} */
+    const variables = [];
+    const seenVars = new Set();
+    if (Array.isArray(cfg.variables)) {
+      for (const entry of cfg.variables) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+        const varName = typeof entry.name === 'string' ? entry.name.trim() : '';
+        if (!varName || seenVars.has(varName)) continue;
+        seenVars.add(varName);
+        variables.push({ ...entry, name: varName });
+      }
+    }
+    const interpolatable = [
+      transformed.serverUrl,
+      transformed.headers,
+      transformed.command,
+      transformed.args,
+      transformed.env,
+      transformed.cwd,
+    ];
+    const discoveredVars = findTemplateVarNames(interpolatable);
+    const addedVars = [];
+    for (const varName of discoveredVars) {
+      if (seenVars.has(varName)) continue;
+      seenVars.add(varName);
+      addedVars.push(varName);
+      variables.push({
+        name: varName,
+        title: varName,
+        description: `Value for \${${varName}} used by migrated MCP server "${name}".`,
+      });
+    }
+    if (variables.length > 0) {
+      transformed.variables = variables;
+    }
+    if (addedVars.length > 0) {
+      youCheck.push({
+        category: 'mcp_variables',
+        target: `${name} (${sourceLabel})`,
+        message: `Declared AGY plugin variable(s) (${addedVars.join(', ')}) for MCP server "${name}" in ${destination}. Configure their values in Antigravity (Plugins UI or /plugin) so the placeholder is interpolated.`,
       });
     }
   }

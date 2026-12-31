@@ -152,6 +152,7 @@ export function planMcpServers(ctx) {
       parity.mcp_servers.discovered += 1;
       const transformed = transformMcpServer(name, serverMap[name], sourceLabel, mcpCtx, {
         rewritePluginRoot: false,
+        declareVariables: true,
         destination: path.join(claudeUserPluginDir, 'mcp_config.json'),
       });
       if (!transformed) continue;

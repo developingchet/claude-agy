@@ -580,7 +580,11 @@ export function planInstalledPlugins(ctx) {
           pluginRawMcp[srvName],
           `${plugin.fullKey}/.mcp.json`,
           mcpCtx,
-          { rewritePluginRoot: true, destination: path.join(targetPluginDir, 'mcp_config.json') }
+          {
+            rewritePluginRoot: true,
+            declareVariables: true,
+            destination: path.join(targetPluginDir, 'mcp_config.json'),
+          }
         );
         if (transformed) {
           const missing = stagePluginRootReferences(srvName, transformed);

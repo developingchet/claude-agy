@@ -506,3 +506,125 @@ test('migrate 22b: restore refuses a destination whose recorded root was replace
     assert.equal(fs.readFileSync(sentinel, 'utf8'), 'outside sentinel\n', 'restore must not write through a swapped parent');
   });
 });
+
+test('migrate 23: auto-declares AGY plugin MCP variables for template placeholders without touching workspace servers or built-ins', async () => {
+  await withTempDir(async (root) => {
+    const homeDir = path.join(root, 'home');
+    const claudeDir = path.join(homeDir, '.claude');
+    const geminiConfigDir = path.join(root, 'gemini-config');
+    const repoDir = path.join(root, 'repo-vars');
+    const pluginDir = path.join(claudeDir, 'plugins', 'cache', 'mkt-v', 'varplug', '1.0.0');
+
+    fs.mkdirSync(geminiConfigDir, { recursive: true });
+    fs.mkdirSync(path.join(repoDir, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, '.claude'), { recursive: true });
+
+    writeJson(path.join(claudeDir, 'settings.json'), {
+      enabledPlugins: { 'varplug@mkt-v': true },
+    });
+    writeJson(path.join(claudeDir, 'plugins', 'installed_plugins.json'), {
+      version: 2,
+      plugins: {
+        'varplug@mkt-v': [
+          { scope: 'user', installPath: pluginDir, version: '1.0.0' },
+        ],
+      },
+    });
+    writeJson(path.join(pluginDir, '.claude-plugin', 'plugin.json'), { name: 'varplug' });
+    writeText(path.join(pluginDir, 'server.mjs'), '// stub server\n');
+    writeJson(path.join(pluginDir, '.mcp.json'), {
+      mcpServers: {
+        'plug-srv': {
+          command: 'node',
+          args: ['${CLAUDE_PLUGIN_ROOT}/server.mjs'],
+          env: { API_KEY: '${PLUGIN_API_KEY}' },
+        },
+      },
+    });
+
+    writeJson(path.join(repoDir, '.claude', 'settings.json'), { enableAllProjectMcpServers: true });
+    writeJson(path.join(repoDir, '.mcp.json'), {
+      mcpServers: {
+        'repo-srv': {
+          type: 'http',
+          url: 'https://repo.example.com/mcp',
+          headers: { Authorization: 'Bearer ${REPO_TOKEN}' },
+        },
+      },
+    });
+
+    writeJson(path.join(homeDir, '.claude.json'), {
+      mcpServers: {
+        'http-var': {
+          type: 'http',
+          url: 'https://api.example.com/mcp',
+          headers: { Authorization: 'Bearer ${DEMO_API_TOKEN}' },
+        },
+        'stdio-var': {
+          command: 'node',
+          args: ['--endpoint', '${DEMO_ENDPOINT}', '${PLUGIN_ROOT}/cfg', '${PLUGIN_DATA}/db'],
+        },
+      },
+      projects: {
+        [repoDir]: { hasTrustDialogAccepted: true },
+      },
+    });
+
+    const args = ['--home', homeDir, '--gemini-config', geminiConfigDir, '--include-repos', '--project', repoDir];
+    const dry = runMigrateCli(args);
+    assert.equal(dry.code, 0, dry.stdout);
+    const applied = runMigrateCli([...args, '--apply', '--plan-id', dry.json.plan_id]);
+    assert.equal(applied.code, 0, applied.stdout);
+
+    // 1. User-scoped plugin MCP servers declare template placeholders, never PLUGIN_ROOT/PLUGIN_DATA
+    const userMcp = JSON.parse(
+      fs.readFileSync(path.join(geminiConfigDir, 'plugins', 'claude-user', 'mcp_config.json'), 'utf8'),
+    );
+    assert.deepEqual(
+      userMcp.mcpServers['http-var'].variables,
+      [
+        {
+          name: 'DEMO_API_TOKEN',
+          title: 'DEMO_API_TOKEN',
+          description: 'Value for ${DEMO_API_TOKEN} used by migrated MCP server "http-var".',
+        },
+      ],
+    );
+    assert.deepEqual(
+      userMcp.mcpServers['stdio-var'].variables,
+      [
+        {
+          name: 'DEMO_ENDPOINT',
+          title: 'DEMO_ENDPOINT',
+          description: 'Value for ${DEMO_ENDPOINT} used by migrated MCP server "stdio-var".',
+        },
+      ],
+    );
+    const varNotices = (applied.json?.you_check ?? []).filter((y) => y.category === 'mcp_variables');
+    assert.ok(varNotices.some((y) => y.message.includes('DEMO_API_TOKEN') && y.target.includes('http-var')));
+    assert.ok(varNotices.some((y) => y.message.includes('DEMO_ENDPOINT') && y.target.includes('stdio-var')));
+    assert.ok(varNotices.every((y) => !y.message.includes('PLUGIN_ROOT') && !y.message.includes('PLUGIN_DATA')));
+
+    // 2. Plugin-scoped MCP server declares only PLUGIN_API_KEY, not rewritten PLUGIN_ROOT
+    const plugMcp = JSON.parse(
+      fs.readFileSync(path.join(geminiConfigDir, 'plugins', 'claude-varplug-mkt-v', 'mcp_config.json'), 'utf8'),
+    );
+    assert.deepEqual(
+      plugMcp.mcpServers['plug-srv'].variables,
+      [
+        {
+          name: 'PLUGIN_API_KEY',
+          title: 'PLUGIN_API_KEY',
+          description: 'Value for ${PLUGIN_API_KEY} used by migrated MCP server "plug-srv".',
+        },
+      ],
+    );
+    assert.ok(varNotices.some((y) => y.message.includes('PLUGIN_API_KEY') && y.target.includes('plug-srv')));
+
+    // 3. Workspace-scoped MCP server does not emit plugin variables
+    const wsMcp = JSON.parse(
+      fs.readFileSync(path.join(repoDir, '.agents', 'mcp_config.json'), 'utf8'),
+    );
+    assert.equal(wsMcp.mcpServers['repo-srv'].variables, undefined);
+  });
+});

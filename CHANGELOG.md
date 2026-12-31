@@ -1,3 +1,9 @@
+## Unreleased
+
+### Added
+
+- Auto-declare Antigravity plugin `mcpServers.<server>.variables` entries for `${VAR}` placeholders (excluding `${PLUGIN_ROOT}` and `${PLUGIN_DATA}`) when migrating MCP servers into plugin `mcp_config.json` files, with a `you_check` notice to fill values in Antigravity's plugin setup UI.
+
 ## 0.5.2
 
 ### Fixed
