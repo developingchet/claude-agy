@@ -96,3 +96,43 @@ test('--enable-hooks refuses unbridged proposals and failing smoke tests', async
     assert.equal(fs.existsSync(activeHooksPath), false);
   });
 });
+
+test('--sync --check stays in sync after --enable-hooks --apply creates hooks.json', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    writeJson(path.join(fx.claudeDir, 'settings.json'), {
+      hooks: {
+        PreToolUse: [
+          { matcher: 'Bash', hooks: [{ type: 'command', command: `${JSON.stringify(process.execPath)} -e "process.exit(0)"` }] },
+        ],
+      },
+    });
+    const base = ['--home', fx.homeDir, '--gemini-config', fx.geminiConfigDir];
+    const dry = runMigrateCli(base);
+    assert.equal(dry.code, 0, dry.stdout);
+    assert.equal(runMigrateCli([...base, '--apply', '--plan-id', dry.json.plan_id]).code, 0);
+
+    const enableArgs = [...base, '--enable-hooks', 'claude-user'];
+    const planRes = runMigrateCli(enableArgs);
+    assert.equal(planRes.code, 0, planRes.stdout);
+    const applyRes = runMigrateCli([...enableArgs, '--apply', '--plan-id', planRes.json.plan_id]);
+    assert.equal(applyRes.code, 0, applyRes.stdout);
+
+    const checkRes = runMigrateCli([...base, '--sync', '--check']);
+    assert.equal(checkRes.code, 0, checkRes.stdout);
+    assert.equal(checkRes.json.in_sync, true);
+
+    const userDir = path.join(fx.geminiConfigDir, 'plugins', 'claude-user');
+    const proposedPath = path.join(userDir, 'hooks.proposed.json');
+    const proposed = readJson(proposedPath);
+    proposed['claude-user'].PreToolUse[0].hooks[0].timeout = 20;
+    writeJson(proposedPath, proposed);
+    const secondPlan = runMigrateCli(enableArgs);
+    assert.equal(secondPlan.code, 0, secondPlan.stdout);
+    const secondApply = runMigrateCli([...enableArgs, '--apply', '--plan-id', secondPlan.json.plan_id]);
+    assert.equal(secondApply.code, 0, secondApply.stdout);
+    const secondCheck = runMigrateCli([...base, '--sync', '--check']);
+    assert.equal(secondCheck.code, 0, secondCheck.stdout);
+    assert.equal(secondCheck.json.in_sync, true);
+  });
+});

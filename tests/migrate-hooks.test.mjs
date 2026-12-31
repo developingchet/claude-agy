@@ -255,3 +255,44 @@ test('--only plugins stages only plugin-scoped hook bridge files', async () => {
     assert.equal(targets.some((target) => target.includes('claude-project/hook-bridge')), false, JSON.stringify(targets));
   });
 });
+
+test('command+args hooks move args into hook-bridge.json, expand PLUGIN_ROOT, and strip non-AGY fields', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    writeJson(path.join(fx.plugMktA, 'hooks', 'hooks.json'), {
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: 'Bash',
+            hooks: [{
+              type: 'command',
+              command: process.execPath,
+              args: ['--require', '${CLAUDE_PLUGIN_ROOT}/pre.js', '${PLUGIN_ROOT}/guard.js'],
+              async: true,
+              onFailure: 'block',
+              statusMessage: 'checking command',
+              timeout: 15,
+            }],
+          },
+        ],
+      },
+    });
+    dryRunAndApply(fixtureArgs(fx));
+    const pluginDir = path.join(fx.geminiConfigDir, 'plugins', 'claude-helper-mkt-a');
+    const mapped = readJson(path.join(pluginDir, 'hooks.proposed.json'));
+    const pluginBridge = readJson(path.join(pluginDir, 'hook-bridge.json'));
+    const handler = mapped['claude-helper-mkt-a'].PreToolUse[0].hooks[0];
+    assert.equal('args' in handler, false);
+    assert.equal('async' in handler, false);
+    assert.equal('onFailure' in handler, false);
+    assert.equal('statusMessage' in handler, false);
+    assert.equal(handler.timeout, 15);
+    const entry = pluginBridge.hooks['hook-1'];
+    assert.equal(entry.command, process.execPath);
+    assert.equal(Array.isArray(entry.args), true);
+    assert.equal(entry.args.length, 3);
+    assert.equal(entry.args.some((a) => /\$\{(?:CLAUDE_)?PLUGIN_ROOT\}/.test(a)), false);
+    assert.ok(entry.args[1].endsWith('/pre.js'));
+    assert.ok(entry.args[2].endsWith('/guard.js'));
+  });
+});

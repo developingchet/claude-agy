@@ -301,7 +301,7 @@ function normalizeHandler(handler, warnings, targetLabel) {
  * original command.
  */
 export function createHookBridge() {
-  /** @type {Record<string, { event: string, command: string, matcher?: string, plugin_root?: string, timeout?: number }>} */
+  /** @type {Record<string, { event: string, command: string, args?: string[], matcher?: string, plugin_root?: string, timeout?: number }>} */
   const entries = {};
   let count = 0;
   return {
@@ -309,8 +309,11 @@ export function createHookBridge() {
     register(event, command, timeout, opts = {}) {
       count += 1;
       const id = `hook-${count}`;
-      /** @type {{ event: string, command: string, matcher?: string, plugin_root?: string, timeout?: number }} */
+      /** @type {{ event: string, command: string, args?: string[], matcher?: string, plugin_root?: string, timeout?: number }} */
       const entry = { event, command };
+      if (Array.isArray(opts.args) && opts.args.every((arg) => typeof arg === 'string')) {
+        entry.args = [...opts.args];
+      }
       if (typeof opts.matcher === 'string' && opts.matcher.trim() !== '') {
         entry.matcher = opts.matcher.trim();
       }
@@ -381,7 +384,7 @@ export function stageHookBridgeFiles({ stageTextFile, stagedBridgePaths }, targe
  * @param {Array<{ source: string, hooks: Record<string, any> }>} rawHooksSources
  * @param {object[]} warnings
  * @param {string} targetLabel
- * @param {{ hookId?: string, pluginRoot?: string, bridgeScriptRef?: string, bridge?: { register(event: string, command: string, timeout?: any, opts?: { matcher?: string, pluginRoot?: string }): string } | null }} [options]
+ * @param {{ hookId?: string, pluginRoot?: string, bridgeScriptRef?: string, bridge?: { register(event: string, command: string, timeout?: any, opts?: { args?: string[], matcher?: string, pluginRoot?: string }): string } | null }} [options]
  * @returns {{ mapped: Record<string, any> | null, unmapped: Record<string, any> | null, convertedCount: number, unmappedCount: number }}
  */
 export function convertHooksObject(rawHooksSources, warnings, targetLabel, options = {}) {
@@ -434,11 +437,31 @@ export function convertHooksObject(rawHooksSources, warnings, targetLabel, optio
             && copy.command.trim()
           ) {
             let resolvedCommand = copy.command;
+            let unresolvedRoot = false;
+            /** @type {string[] | undefined} */
+            let resolvedArgs;
             if (pluginRoot) {
               resolvedCommand = resolvedCommand
                 .replaceAll('${CLAUDE_PLUGIN_ROOT}', pluginRoot)
                 .replaceAll('${PLUGIN_ROOT}', pluginRoot);
             } else if (/\$\{(?:CLAUDE_)?PLUGIN_ROOT\}/.test(resolvedCommand)) {
+              unresolvedRoot = true;
+            }
+            if (Array.isArray(copy.args)) {
+              resolvedArgs = copy.args.map((rawArg) => {
+                const arg = String(rawArg);
+                if (pluginRoot) {
+                  return arg
+                    .replaceAll('${CLAUDE_PLUGIN_ROOT}', pluginRoot)
+                    .replaceAll('${PLUGIN_ROOT}', pluginRoot);
+                }
+                if (/\$\{(?:CLAUDE_)?PLUGIN_ROOT\}/.test(arg)) {
+                  unresolvedRoot = true;
+                }
+                return arg;
+              });
+            }
+            if (unresolvedRoot) {
               warn(
                 warnings,
                 'hooks_plugin_root_unresolved',
@@ -448,10 +471,15 @@ export function convertHooksObject(rawHooksSources, warnings, targetLabel, optio
               );
             }
             const id = bridge.register(eventName, resolvedCommand, copy.timeout, {
+              args: resolvedArgs,
               matcher: rawMatcher,
               pluginRoot,
             });
             copy.command = `node ${bridgeScriptRef} --config ./hook-bridge.json --id ${id}`;
+            delete copy.args;
+            delete copy.async;
+            delete copy.onFailure;
+            delete copy.statusMessage;
           }
           return copy;
         });

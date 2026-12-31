@@ -29,6 +29,7 @@ const SCRUB_ENV_KEYS = new Set([
 ]);
 const BRIDGE_LIMIT_REASON = 'hook-bridge: ';
 const MAX_MATCHER_CHARS = 4096;
+const MAX_ARGS = 128;
 const MAX_SERVER_PREFIXES = 128;
 const MAX_SERVER_PREFIX_CHARS = 128;
 const SERVER_PREFIX_KEY_RE = /^[A-Za-z0-9_-]+_$/;
@@ -120,9 +121,28 @@ export function mapAgyToolCall(toolCall, options = {}) {
   }
   if (name === 'edit_file') {
     const file = requireString(args.Path, 'edit_file.Path');
+    if (!file.ok) return file;
+    if (args.Edits !== undefined) {
+      if (args.Target !== undefined || args.Replacement !== undefined || !Array.isArray(args.Edits) || args.Edits.length === 0) {
+        return { ok: false, reason: 'unmapped AGY parameter edit_file.Edits' };
+      }
+      /** @type {Array<{ old_string: string, new_string: string }>} */
+      const edits = [];
+      for (const item of args.Edits) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)
+          || typeof item.Target !== 'string' || typeof item.Replacement !== 'string') {
+          return { ok: false, reason: 'unmapped AGY parameter edit_file.Edits' };
+        }
+        edits.push({ old_string: item.Target, new_string: item.Replacement });
+      }
+      return {
+        ok: true,
+        toolName: 'MultiEdit',
+        toolInput: { file_path: file.value, edits },
+      };
+    }
     const oldString = requireString(args.Target, 'edit_file.Target');
     const newString = requireString(args.Replacement, 'edit_file.Replacement');
-    if (!file.ok) return file;
     if (!oldString.ok) return oldString;
     if (!newString.ok) return newString;
     return {
@@ -439,6 +459,20 @@ function clampTimeoutSeconds(value) {
  * @param {{ cwd: string, timeoutMs: number, entry?: Record<string, any> | null }} options
  */
 function runCommandWithInput(command, stdinText, { cwd, timeoutMs, entry = null }) {
+  const safeCwd = cwd && fs.existsSync(cwd) ? cwd : process.cwd();
+  const baseOpts = {
+    cwd: safeCwd,
+    env: scrubbedEnv(cwd, entry),
+    input: stdinText,
+    encoding: /** @type {const} */ ('utf8'),
+    timeout: timeoutMs,
+    maxBuffer: MAX_STDOUT_BYTES,
+    shell: false,
+    windowsHide: true,
+  };
+  if (entry && Array.isArray(entry.args)) {
+    return spawnSync(command, entry.args, baseOpts);
+  }
   const shell = shellFor();
   const win = process.platform === 'win32';
   // cmd.exe receives the command as one verbatim argument wrapped in quotes;
@@ -446,14 +480,7 @@ function runCommandWithInput(command, stdinText, { cwd, timeoutMs, entry = null 
   // which cmd.exe does not parse.
   const args = win ? [...shell.prefix, `"${command}"`] : [...shell.prefix, command];
   return spawnSync(shell.executable, args, {
-    cwd: cwd && fs.existsSync(cwd) ? cwd : process.cwd(),
-    env: scrubbedEnv(cwd, entry),
-    input: stdinText,
-    encoding: 'utf8',
-    timeout: timeoutMs,
-    maxBuffer: MAX_STDOUT_BYTES,
-    shell: false,
-    windowsHide: true,
+    ...baseOpts,
     windowsVerbatimArguments: win,
   });
 }
@@ -488,6 +515,13 @@ function validateConfigDoc(value) {
     if (!CLAUDE_EVENTS.includes(entry.event)) return `hook ${id} has unsupported event ${String(entry.event)}`;
     if (typeof entry.command !== 'string' || !entry.command.trim()) return `hook ${id} has no command`;
     if (/[\r\n]/.test(entry.command)) return `hook ${id} command must not contain line breaks`;
+    if (entry.args !== undefined) {
+      if (!Array.isArray(entry.args)) return `hook ${id} args must be an array of strings`;
+      if (entry.args.length > MAX_ARGS) return `hook ${id} args exceeds maximum length (${MAX_ARGS})`;
+      if (entry.args.some((arg) => typeof arg !== 'string' || /[\r\n\0]/.test(arg))) {
+        return `hook ${id} args must contain strings without line breaks or NUL bytes`;
+      }
+    }
     if (entry.timeout !== undefined && !Number.isFinite(Number(entry.timeout))) return `hook ${id} has an invalid timeout`;
     if (entry.matcher !== undefined) {
       if (typeof entry.matcher !== 'string') return `hook ${id} matcher must be a string`;
@@ -613,6 +647,12 @@ export function selfTest() {
       const mapped = mapAgyToolCall({ name: 'edit_file', args: { Path: 'a', Target: 'b', Replacement: 'c' } });
       return mapped.ok && mapped.toolName === 'Edit' && mapped.toolInput.old_string === 'b';
     },
+    () => {
+      const mapped = mapAgyToolCall({ name: 'edit_file', args: { Path: 'a', Edits: [{ Target: 'b', Replacement: 'c' }] } });
+      return mapped.ok && mapped.toolName === 'MultiEdit' && mapped.toolInput.file_path === 'a'
+        && Array.isArray(mapped.toolInput.edits) && mapped.toolInput.edits[0].old_string === 'b'
+        && mapped.toolInput.edits[0].new_string === 'c';
+    },
     () => mapAgyToolCall({ name: 'unknown_tool', args: {} }).ok === false,
     () => {
       const t = translateAgyToClaude({ hookEventName: 'PreToolUse', conversationId: 'c', cwd: '/w', toolCall: { id: 't1', name: 'read_file', args: { Path: 'x' } } }, 'PreToolUse');
@@ -652,6 +692,22 @@ export function selfTest() {
         const res = runCommandWithInput(`"${process.execPath}" "${script}"`, '', {
           cwd: dir,
           timeoutMs: 10000,
+        });
+        const out = translateClaudeResult('PreToolUse', { status: res.status, stdout: res.stdout, stderr: res.stderr, error: res.error || null });
+        return out.decision === undefined;
+      } finally {
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+      }
+    },
+    () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-agy-bridge-args-selftest-'));
+      try {
+        const script = path.join(dir, 'hook.mjs');
+        fs.writeFileSync(script, "process.stdout.write(JSON.stringify({decision:'approve'}));\n");
+        const res = runCommandWithInput(process.execPath, '', {
+          cwd: dir,
+          timeoutMs: 10000,
+          entry: { args: [script] },
         });
         const out = translateClaudeResult('PreToolUse', { status: res.status, stdout: res.stdout, stderr: res.stderr, error: res.error || null });
         return out.decision === undefined;

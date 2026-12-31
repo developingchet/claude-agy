@@ -15,6 +15,7 @@ import {
   atomicWriteFileSync,
   computePlanId,
   isRegularFile,
+  normalizePathForCompare,
   sha256Hex,
 } from './fs-utils.mjs';
 import {
@@ -289,10 +290,14 @@ export function applyEnableHooksPlan(options = {}) {
   }
 
   atomicWriteFileSync(plan.active_hooks_path, plan.content, { mode: 0o600 });
-  if (plan.action === 'create') {
-    recordCreatedFile(manifest, plan.active_hooks_path, plan.new_sha256);
+  const targetNorm = normalizePathForCompare(plan.active_hooks_path);
+  const inCreated = (manifest.created_files || []).some(
+    (rec) => rec && typeof rec.path === 'string' && normalizePathForCompare(rec.path) === targetNorm,
+  );
+  if (plan.action === 'create' || inCreated) {
+    recordCreatedFile(manifest, plan.active_hooks_path, plan.new_sha256, null, 'enabled_hooks');
   } else {
-    recordModifiedFile(manifest, plan.active_hooks_path, plan.new_sha256, 'overwritten');
+    recordModifiedFile(manifest, plan.active_hooks_path, plan.new_sha256, 'overwritten', null, 'enabled_hooks');
   }
   manifest.last_plan_id = plan.plan_id;
   saveManifest(plan.paths.manifestPath, manifest);
