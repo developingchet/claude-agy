@@ -11,7 +11,11 @@ import {
   convertCustomAgentMarkdown,
   convertRuleToAgyReference,
 } from './asset-convert.mjs';
-import { AGY_RULE_MAX_BYTES } from './constants.mjs';
+import {
+  AGY_RULE_MAX_BYTES,
+  CLAUDE_PROJECT_PLUGIN_DESCRIPTION,
+  CLAUDE_PROJECT_PLUGIN_DISPLAY_NAME,
+} from './constants.mjs';
 import { isBroadDirectory, linkBelowRoot, unsafeDestinationReason } from './destination-guard.mjs';
 import {
   allocateUniqueSlug,
@@ -42,6 +46,7 @@ import {
   resolveContainedRealpath,
   validateCliPath,
 } from './path-guard.mjs';
+import { stageAgyPluginManifest } from './plugin-manifest.mjs';
 import { walkSafeContainedDirectory } from './plugin-discovery.mjs';
 import { isIgnoredByGit } from './workspace-mcp.mjs';
 
@@ -961,12 +966,16 @@ export function planProjectAssets(ctx) {
       }
 
       if (needsRepoProjectPlugin) {
-        stageTextFile(
-          path.join(repoProjectPluginDir, 'plugin.json'),
-          `${JSON.stringify({ name: 'claude-project' }, null, 2)}\n`,
-          'claude_project_plugin',
-          `Create isolated repo-scoped claude-project plugin manifest in ${repoRoot}`
-        );
+        stageAgyPluginManifest(ctx, {
+          pluginDir: repoProjectPluginDir,
+          name: 'claude-project',
+          displayName: CLAUDE_PROJECT_PLUGIN_DISPLAY_NAME,
+          description: CLAUDE_PROJECT_PLUGIN_DESCRIPTION,
+          version: '1.0.0',
+          category: 'claude_project_plugin',
+          detail: `Create isolated repo-scoped claude-project plugin manifest in ${repoRoot}`,
+          includeLogo: true,
+        });
       }
     }
   }

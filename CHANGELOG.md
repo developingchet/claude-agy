@@ -1,3 +1,9 @@
+## Unreleased
+
+### Changed
+
+- Migrated `claude-user` and `claude-project` plugin manifests now include `displayName` (`AGY Claude Sync` / `AGY Claude Sync (Project)`), `description`, `version`, and a bundled `assets/logo.png` icon copied from `.claude-plugin/icon.png`; migrated `claude-<slug>` plugin manifests preserve source `displayName`, `description`, and `version` or fall back to readable defaults.
+
 ## 0.5.0
 
 ### Added

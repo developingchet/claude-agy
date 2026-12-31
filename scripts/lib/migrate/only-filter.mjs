@@ -132,8 +132,10 @@ export function filterPlanByOnly({
     .filter((item) => onlyCategories.has(item.category) && !MARKER_CATEGORIES.has(item.category))
     .map((item) => item.target || item.path)
     .filter(Boolean);
-  const markers = [...filesToWrite, ...unchangedItems].filter((item) => MARKER_CATEGORIES.has(item.category)
-    && selectedArtifacts.some((file) => isInsideRoot(path.dirname(item.path || item.target), file)));
+  const markerDir = (item) => item.plugin_dir || path.dirname(item.path || item.target);
+  const markers = [...filesToWrite, ...copiedPluginFiles, ...unchangedItems, ...unchangedFiles]
+    .filter((item) => MARKER_CATEGORIES.has(item.category)
+      && selectedArtifacts.some((file) => isInsideRoot(markerDir(item), file)));
   const requiredMarkers = new Set(markers.filter((item) => item.action !== 'update'));
   const differingMarkers = markers
     .filter((item) => item.action === 'update' && !onlyCategories.has(item.category))

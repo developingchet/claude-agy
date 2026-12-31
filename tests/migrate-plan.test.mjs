@@ -233,7 +233,8 @@ test('migrate 21: --only filters categories and specific flags imply their inclu
     ];
     for (const file of skillOps) {
       if (['claude_user_plugin', 'claude_plugin'].includes(file.category)) {
-        assert.ok(skillOps.some((artifact) => artifact.target?.startsWith(path.dirname(file.path) + path.sep)));
+        const markerRoot = file.plugin_dir || path.dirname(file.path || file.target);
+        assert.ok(skillOps.some((artifact) => artifact.target?.startsWith(markerRoot + path.sep)));
       } else {
         assert.ok(skillCategories.has(file.category), `--only skills emitted ${file.category}`);
       }

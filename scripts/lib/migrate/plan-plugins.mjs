@@ -36,6 +36,7 @@ import {
 import { transformMcpServer } from './mcp-transform.mjs';
 import { collectMcpPreToolUseMatchers } from '../policy/compile-agy.mjs';
 import { isDeniedName, isInsideRoot, resolveContainedDestination, resolveContainedRealpath } from './path-guard.mjs';
+import { nonEmptyManifestString, stageAgyPluginManifest } from './plugin-manifest.mjs';
 import {
   computePluginTreeSha256,
   discoverInstalledPlugins,
@@ -724,13 +725,17 @@ export function planInstalledPlugins(ctx) {
     }
 
     if (pluginArtifactCount > 0) {
-      const st = stageTextFile(
-        path.join(targetPluginDir, 'plugin.json'),
-        `${JSON.stringify({ name: agyPluginName }, null, 2)}\n`,
-        'claude_plugin',
-        `Create isolated AGY plugin manifest for ${plugin.fullKey} (${agyPluginName})`
-      );
-      if (st !== 'unchanged' || pluginPlannedCount > 0) {
+      const { manifestStatus, logoChanged } = stageAgyPluginManifest(ctx, {
+        pluginDir: targetPluginDir,
+        name: agyPluginName,
+        displayName: nonEmptyManifestString(pluginManifest?.displayName, `AGY Claude Sync: ${plugin.pluginName}`),
+        description: nonEmptyManifestString(pluginManifest?.description, `Migrated from Claude Code plugin ${plugin.fullKey} by claude-agy.`),
+        version: nonEmptyManifestString(pluginManifest?.version, '1.0.0'),
+        category: 'claude_plugin',
+        detail: `Create isolated AGY plugin manifest for ${plugin.fullKey} (${agyPluginName})`,
+        includeLogo: false,
+      });
+      if (manifestStatus !== 'unchanged' || logoChanged || pluginPlannedCount > 0) {
         parity.plugins.planned += 1;
       } else {
         parity.plugins.unchanged += 1;
