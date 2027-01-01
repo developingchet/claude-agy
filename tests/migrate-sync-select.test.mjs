@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
+import { sha256Hex } from '../scripts/lib/migrate/fs-utils.mjs';
 import { loadManifest, saveManifest } from '../scripts/lib/migrate/manifest.mjs';
 import { resolveRuntimePaths } from '../scripts/lib/migrate/path-guard.mjs';
 import {
@@ -464,5 +465,204 @@ test('sync selection excludes hook bridge files and plugin hooks when hooks are 
     assert.equal(onlyPlugins.code, 0, onlyPlugins.stdout);
     const onlyTargets = onlyPlugins.json.planned_changes.map((c) => String(c.target).replace(/\\/g, '/'));
     assert.equal(onlyTargets.some((t) => t.includes('hook-bridge') || t.includes('hooks.proposed.json')), false);
+  });
+});
+
+test('sync infers legacy categories for category-less manifest records under partial selection', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    const dupContent = '---\nname: dup-skill\ndescription: Native duplicate skill.\n---\n';
+    const keepContent = '---\nname: keep\ndescription: Third-party plugin skill.\n---\n';
+
+    // Run a baseline migration first so the manifest is HMAC-signed and complete.
+    migrate(fx);
+
+    // Place a duplicate skill natively in ~/.agents/skills AND inside claude-user/skills,
+    // plus an unrelated claude-other-mkt plugin skill, and record both WITHOUT `category`.
+    const nativeDupDir = path.join(fx.homeDir, '.agents', 'skills', 'dup-skill');
+    const claudeDupDir = path.join(fx.claudeDir, 'skills', 'dup-skill');
+    const migratedDupDir = path.join(fx.geminiConfigDir, 'plugins', 'claude-user', 'skills', 'dup-skill');
+    const migratedDupFile = path.join(migratedDupDir, 'SKILL.md');
+    const keepPluginDir = path.join(fx.geminiConfigDir, 'plugins', 'claude-other-mkt', 'skills', 'keep');
+    const keepPluginFile = path.join(keepPluginDir, 'SKILL.md');
+    writeText(path.join(nativeDupDir, 'SKILL.md'), dupContent);
+    writeText(path.join(claudeDupDir, 'SKILL.md'), dupContent);
+    writeText(migratedDupFile, dupContent);
+    writeText(keepPluginFile, keepContent);
+
+    const paths = resolveRuntimePaths({ home: fx.homeDir, geminiConfig: fx.geminiConfigDir });
+    const manifest = loadManifest(paths);
+    manifest.created_dirs.push(migratedDupDir, keepPluginDir);
+    manifest.created_files.push(
+      { path: migratedDupFile, sha256: sha256Hex(Buffer.from(dupContent, 'utf8')) },
+      { path: keepPluginFile, sha256: sha256Hex(Buffer.from(keepContent, 'utf8')) },
+    );
+    saveManifest(paths.manifestPath, manifest);
+
+    const dry = sync(fx, ['--sync-exclude', 'plugins']);
+    assert.equal(dry.code, 0, dry.stdout);
+    const removedTargets = (dry.json.sync.removed || []).map((r) => String(r.target).replace(/\\/g, '/'));
+    const skippedTargets = (dry.json.sync.skipped_by_selection || []).map((r) => String(r.target).replace(/\\/g, '/'));
+    assert.ok(removedTargets.some((t) => t.endsWith('plugins/claude-user/skills/dup-skill/SKILL.md')), JSON.stringify(removedTargets));
+    assert.equal(removedTargets.some((t) => t.includes('claude-other-mkt')), false, JSON.stringify(removedTargets));
+    assert.ok(skippedTargets.some((t) => t.endsWith('plugins/claude-other-mkt/skills/keep/SKILL.md')), JSON.stringify(skippedTargets));
+
+    const applied = syncApply(fx, dry.json.plan_id, ['--sync-exclude', 'plugins']);
+    assert.equal(applied.code, 0, applied.stdout);
+    assert.equal(fs.existsSync(migratedDupFile), false);
+    assert.equal(fs.existsSync(migratedDupDir), false);
+    assert.equal(fs.existsSync(keepPluginFile), true);
+  });
+});
+
+test('sync keeps active plugin markers and selected enabled_hooks out of skipped_by_selection', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    migrate(fx);
+
+    const paths = resolveRuntimePaths({ home: fx.homeDir, geminiConfig: fx.geminiConfigDir });
+    const manifest = loadManifest(paths);
+    const hooksJsonPath = userPlugin(fx, 'hooks.json');
+    const hooksJsonText = JSON.stringify({ 'claude-user': { enabled: true } }, null, 2);
+    writeText(hooksJsonPath, hooksJsonText);
+
+    const otherPluginDir = path.join(fx.geminiConfigDir, 'plugins', 'claude-other-mkt', 'skills', 'keep');
+    const otherPluginFile = path.join(otherPluginDir, 'SKILL.md');
+    const otherContent = '---\nname: keep\ndescription: Third-party plugin skill.\n---\n';
+    writeText(otherPluginFile, otherContent);
+
+    manifest.created_dirs.push(otherPluginDir);
+    manifest.created_files.push(
+      { path: hooksJsonPath, sha256: sha256Hex(Buffer.from(hooksJsonText, 'utf8')), category: 'enabled_hooks' },
+      { path: otherPluginFile, sha256: sha256Hex(Buffer.from(otherContent, 'utf8')), category: 'claude_plugin' },
+    );
+    saveManifest(paths.manifestPath, manifest);
+
+    const excludePlugins = sync(fx, ['--sync-exclude', 'plugins']);
+    assert.equal(excludePlugins.code, 0, excludePlugins.stdout);
+    const skippedExPlugins = (excludePlugins.json.sync.skipped_by_selection || []).map((r) => String(r.target).replace(/\\/g, '/'));
+    const removedExPlugins = (excludePlugins.json.sync.removed || []).map((r) => String(r.target).replace(/\\/g, '/'));
+    assert.equal(skippedExPlugins.some((t) => t.endsWith('plugins/claude-user/plugin.json')), false, JSON.stringify(skippedExPlugins));
+    assert.equal(skippedExPlugins.some((t) => t.endsWith('plugins/claude-user/assets/logo.png')), false, JSON.stringify(skippedExPlugins));
+    assert.equal(skippedExPlugins.some((t) => t.endsWith('plugins/claude-user/hooks.json')), false, JSON.stringify(skippedExPlugins));
+    assert.equal(removedExPlugins.some((t) => t.endsWith('plugins/claude-user/hooks.json')), false, JSON.stringify(removedExPlugins));
+    assert.ok(skippedExPlugins.some((t) => t.endsWith('plugins/claude-other-mkt/skills/keep/SKILL.md')), JSON.stringify(skippedExPlugins));
+
+    const excludeHooks = sync(fx, ['--sync-exclude', 'hooks']);
+    assert.equal(excludeHooks.code, 0, excludeHooks.stdout);
+    const skippedExHooks = (excludeHooks.json.sync.skipped_by_selection || []).map((r) => String(r.target).replace(/\\/g, '/'));
+    assert.ok(skippedExHooks.some((t) => t.endsWith('plugins/claude-user/hooks.json')), JSON.stringify(skippedExHooks));
+
+    const onlySettings = sync(fx, ['--sync-only', 'settings']);
+    assert.equal(onlySettings.code, 0, onlySettings.stdout);
+    const skippedSettings = (onlySettings.json.sync.skipped_by_selection || []).map((r) => String(r.target).replace(/\\/g, '/'));
+    assert.ok(skippedSettings.some((t) => t.endsWith('plugins/claude-user/plugin.json')), JSON.stringify(skippedSettings));
+    assert.equal(fs.existsSync(userPlugin(fx, 'plugin.json')), true);
+  });
+});
+
+test('sync prunes verified native skill duplicates under mixed or edited manifests and keeps diverged, non-duplicate, and unverified records', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    migrate(fx, ['--include-repos']);
+
+    const dupContent = '---\nname: dup-skill\ndescription: Native duplicate skill.\n---\n';
+    const driftedOldContent = '---\nname: dup-skill\ndescription: Earlier copy.\n---\n';
+    const extraContent = 'Diverged extra content.\n';
+    const nonDupContent = '---\nname: non-dup\ndescription: Migrated only.\n---\n';
+    const projDupContent = '---\nname: proj-dup\ndescription: Project duplicate skill.\n---\n';
+
+    const nativeDupDir = path.join(fx.homeDir, '.agents', 'skills', 'dup-skill');
+    const migratedDupDir = userPlugin(fx, 'skills', 'dup-skill');
+    const migratedDupFile = path.join(migratedDupDir, 'SKILL.md');
+    const migratedExtraFile = path.join(migratedDupDir, 'extra.md');
+    const nonDupDir = userPlugin(fx, 'skills', 'non-dup');
+    const nonDupFile = path.join(nonDupDir, 'SKILL.md');
+
+    const projNativeDupDir = path.join(fx.repoNormal, '.agents', 'skills', 'proj-dup');
+    const projMigratedDupDir = path.join(fx.repoNormal, '.agents', 'plugins', 'claude-project', 'skills', 'proj-dup');
+    const projMigratedDupFile = path.join(projMigratedDupDir, 'SKILL.md');
+
+    writeText(path.join(nativeDupDir, 'SKILL.md'), dupContent);
+    writeText(migratedDupFile, dupContent);
+    writeText(migratedExtraFile, extraContent);
+    writeText(nonDupFile, nonDupContent);
+    writeText(path.join(projNativeDupDir, 'SKILL.md'), projDupContent);
+    writeText(projMigratedDupFile, projDupContent);
+
+    const paths = resolveRuntimePaths({ home: fx.homeDir, geminiConfig: fx.geminiConfigDir });
+    const manifest = loadManifest(paths);
+    manifest.migration_options_mixed = true;
+    manifest.created_dirs.push(migratedDupDir, nonDupDir, projMigratedDupDir);
+    manifest.created_files.push(
+      // Recorded hash intentionally differs from disk to simulate an edited/drifted copy
+      // that matches ~/.agents/skills byte-for-byte.
+      { path: migratedDupFile, sha256: sha256Hex(Buffer.from(driftedOldContent, 'utf8')), category: 'standalone_skill' },
+      { path: migratedExtraFile, sha256: sha256Hex(Buffer.from(extraContent, 'utf8')), category: 'standalone_skill' },
+      { path: nonDupFile, sha256: sha256Hex(Buffer.from(nonDupContent, 'utf8')), category: 'standalone_skill' },
+      { path: projMigratedDupFile, sha256: sha256Hex(Buffer.from(projDupContent, 'utf8')), category: 'project_skill' },
+    );
+    saveManifest(paths.manifestPath, manifest);
+
+    const dry = sync(fx);
+    assert.equal(dry.code, 0, dry.stdout);
+    const removed = dry.json.sync.removed || [];
+    const kept = (dry.json.sync.source_removed_kept || []).map((r) => String(r.target).replace(/\\/g, '/'));
+
+    const globalDupRemoval = removed.find((r) => samePath(r.target, migratedDupFile));
+    assert.ok(globalDupRemoval, JSON.stringify(removed));
+    assert.equal(globalDupRemoval.duplicate_native_skill, '~/.agents/skills');
+
+    const projDupRemoval = removed.find((r) => samePath(r.target, projMigratedDupFile));
+    assert.ok(projDupRemoval, JSON.stringify(removed));
+    assert.equal(projDupRemoval.duplicate_native_skill, '.agents/skills');
+
+    assert.equal(removed.some((r) => samePath(r.target, migratedExtraFile)), false, JSON.stringify(removed));
+    assert.equal(removed.some((r) => samePath(r.target, nonDupFile)), false, JSON.stringify(removed));
+    assert.ok(kept.some((t) => samePath(t, migratedExtraFile)), JSON.stringify(kept));
+    assert.ok(kept.some((t) => samePath(t, nonDupFile)), JSON.stringify(kept));
+
+    const applied = syncApply(fx, dry.json.plan_id);
+    assert.equal(applied.code, 0, applied.stdout);
+    assert.ok(applied.json.backup_dir && fs.existsSync(applied.json.backup_dir));
+    assert.equal(fs.existsSync(migratedDupFile), false);
+    assert.equal(fs.existsSync(projMigratedDupFile), false);
+    assert.equal(fs.existsSync(projMigratedDupDir), false);
+    assert.equal(fs.existsSync(migratedExtraFile), true);
+    assert.equal(fs.existsSync(nonDupFile), true);
+  });
+});
+
+test('sync refuses to remove even a byte-for-byte native skill duplicate when the manifest record is unverified', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    migrate(fx);
+
+    const dupContent = '---\nname: unverified-dup\ndescription: Native duplicate skill.\n---\n';
+    const nativeDupDir = path.join(fx.homeDir, '.agents', 'skills', 'unverified-dup');
+    const migratedDupDir = userPlugin(fx, 'skills', 'unverified-dup');
+    const migratedDupFile = path.join(migratedDupDir, 'SKILL.md');
+    writeText(path.join(nativeDupDir, 'SKILL.md'), dupContent);
+    writeText(migratedDupFile, dupContent);
+
+    const paths = resolveRuntimePaths({ home: fx.homeDir, geminiConfig: fx.geminiConfigDir });
+    const manifest = loadManifest(paths);
+    manifest.created_dirs.push(migratedDupDir);
+    manifest.created_files.push({
+      path: migratedDupFile,
+      sha256: sha256Hex(Buffer.from(dupContent, 'utf8')),
+      category: 'standalone_skill',
+      unverified: true,
+    });
+    // Tamper the manifest MAC directly so records are untrusted.
+    const raw = JSON.parse(JSON.stringify(manifest));
+    raw.mac = '0'.repeat(64);
+    fs.writeFileSync(paths.manifestPath, `${JSON.stringify(raw, null, 2)}\n`, 'utf8');
+
+    const dry = sync(fx);
+    assert.equal(dry.code, 0, dry.stdout);
+    assert.equal((dry.json.sync.removed || []).some((r) => samePath(r.target, migratedDupFile)), false, JSON.stringify(dry.json.sync.removed));
+    assert.ok((dry.json.sync.source_removed_kept || []).some((r) => samePath(r.target, migratedDupFile)), JSON.stringify(dry.json.sync.source_removed_kept));
+    assert.equal(fs.existsSync(migratedDupFile), true);
   });
 });

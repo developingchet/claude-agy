@@ -23,11 +23,78 @@ import {
   classifyRemovals,
   destinationState,
   filterEntryOperations,
+  relativeSegmentsUnder,
   stateFingerprint,
 } from './sync-classify.mjs';
 import { indexManifestFiles } from './sync-manifest.mjs';
 import { planSyncPruning } from './sync-prune.mjs';
 import { ASSET_GROUPS, buildSyncSelectionReport, resolveSyncSelection } from './sync-selection.mjs';
+
+/**
+ * Infer a migration category for legacy manifest file records that lack a
+ * `category` field, based solely on their location inside migration-owned
+ * plugin directories. Unknown locations return null (kept skipped).
+ * @param {string} filePath
+ * @param {any} paths
+ * @returns {string | null}
+ */
+function inferLegacyRecordCategory(filePath, paths) {
+  const segments = paths?.pluginsDir ? relativeSegmentsUnder(paths.pluginsDir, filePath) : null;
+  if (segments && segments.length >= 2) {
+    const plug = segments[0];
+    const sub = segments[1];
+    if (plug === 'claude-user') {
+      if (sub === 'skills') return 'standalone_skill';
+      if (sub === 'commands') return 'standalone_command';
+      if (sub === 'agents') return 'custom_agent';
+      if (sub === 'rules') {
+        const ruleName = segments[2] || '';
+        if (/^claude-user-memory\.md$/i.test(ruleName)) return 'user_claude_md';
+        if (/^claude-user-memory-/i.test(ruleName)) return 'user_memory';
+        return 'user_claude_rule';
+      }
+      if (sub === 'mcp_config.json') return 'mcp';
+      if (sub === 'mcp-hidden.mjs') return 'mcp_launcher';
+      if (sub === 'hooks.json') return 'enabled_hooks';
+      if (sub === 'hooks.proposed.json') return 'user_hooks';
+      if (sub === 'hooks.unmapped.proposed.json') return 'user_hooks_unmapped';
+      if (sub === 'hook-bridge.mjs') return 'hook_bridge';
+      if (sub === 'hook-bridge.json') return 'hook_bridge_config';
+      if (sub === 'permission-guard.mjs') return 'permissions_guard_script';
+      if (sub === 'permission-guard.json') return 'permissions_guard_rules';
+      if (sub === 'permissions-hooks.proposed.json') return 'permissions_guard_proposal';
+      if (sub === 'proposed-permissions.json') return 'permissions_proposed';
+      if (sub === 'MIGRATION_NOTES.md') return 'permissions_notes';
+      if (sub === 'DESKTOP_PERMISSIONS_GUIDE.md') return 'permissions_guide';
+      if (sub === 'plugin.json' || sub === 'assets') return 'claude_user_plugin';
+      return null;
+    }
+    if (plug.startsWith('claude-')) return 'claude_plugin';
+  }
+
+  const posix = normalizePathForCompare(filePath).replace(/\\/g, '/');
+  const projMatch = /\/\.agents\/plugins\/(claude-[^/]+)\/(.+)$/.exec(posix);
+  if (projMatch) {
+    const plug = projMatch[1];
+    const parts = projMatch[2].split('/').filter(Boolean);
+    const sub = parts[0] || '';
+    if (plug === 'claude-project') {
+      if (sub === 'skills') return 'project_skill';
+      if (sub === 'commands') return 'project_command';
+      if (sub === 'agents') return 'project_agent';
+      if (sub === 'rules') return 'project_claude_rule';
+      if (sub === 'hooks.proposed.json') return 'project_hooks';
+      if (sub === 'hooks.unmapped.proposed.json') return 'project_hooks_unmapped';
+      if (sub === 'hook-bridge.mjs') return 'project_hook_bridge';
+      if (sub === 'hook-bridge.json') return 'project_hook_bridge_config';
+      if (sub === 'hooks.json') return 'enabled_hooks';
+      if (sub === 'plugin.json' || sub === 'assets') return 'claude_project_plugin';
+      return null;
+    }
+    return 'claude_plugin';
+  }
+  return null;
+}
 
 /** @param {string} error */
 function refuse(error) {
@@ -250,7 +317,7 @@ function plannedChanges(operations) {
       type: a.create_if_missing ? 'create_agents_md' : 'append_agents_md', target: a.path, sync_status: 'added', lines: a.lines, detail: a.detail,
     })),
     ...operations.removals.map((r) => ({
-      type: 'remove_file', target: r.path, sync_status: 'removed', current_sha256: r.sha256, detail: `Remove unmodified file whose Claude Code source is gone (backed up first; current ${shortHash(r.sha256)})`,
+      type: 'remove_file', target: r.path, sync_status: 'removed', current_sha256: r.sha256, detail: `${r.detail || 'Remove unmodified file whose Claude Code source is gone'} (backed up first; current ${shortHash(r.sha256)})`,
     })),
     ...operations.forgotten.map((f) => ({
       type: 'drop_manifest_record', target: f.path, sync_status: 'forgotten', detail: 'Drop the manifest record of a file that is gone along with its source',
@@ -411,22 +478,47 @@ export function buildSyncPlan(options = {}) {
   const unsafeEntry = unsafeEntryTarget(entries, base.paths, pruneOps);
   if (unsafeEntry) return refuse(`--sync would write outside the migration destinations: ${unsafeEntry}`);
 
+  const produced = producedTargets(base);
   const skippedBySelection = [];
-  const allowedRecord = (rec) => {
+  const resolveRecordCategory = (rec) => (
+    typeof rec.category === 'string'
+      ? rec.category
+      : inferLegacyRecordCategory(rec.path, base.paths)
+  );
+  const allowedRecord = (rec, category) => {
     if (allSelected) return true;
-    if (typeof rec.category === 'string') return selectedCategories.has(rec.category);
+    if (category === 'claude_user_plugin' || category === 'claude_project_plugin') {
+      return produced.has(normalizePathForCompare(rec.path));
+    }
+    if (category === 'enabled_hooks') {
+      if (!selection.selectedGroups.includes('hooks')) return false;
+      const inferred = inferLegacyRecordCategory(rec.path, base.paths);
+      if (inferred === 'claude_plugin') return selection.selectedGroups.includes('plugins');
+      return true;
+    }
+    if (typeof category === 'string') return selectedCategories.has(category);
     return false;
   };
-  const createdForRemoval = index.created.filter((rec) => {
-    if (allowedRecord(rec)) return true;
-    skippedBySelection.push({ target: rec.path, reason: 'asset group is excluded from this --sync selection' });
-    return false;
-  });
-  const modifiedForRemoval = index.modified.filter((rec) => allowedRecord(rec));
+  const createdForRemoval = [];
+  for (const rec of index.created) {
+    const category = resolveRecordCategory(rec);
+    if (allowedRecord(rec, category)) {
+      createdForRemoval.push(typeof rec.category === 'string' ? rec : { ...rec, category });
+    } else {
+      skippedBySelection.push({ target: rec.path, reason: 'asset group is excluded from this --sync selection' });
+    }
+  }
+  const modifiedForRemoval = [];
+  for (const rec of index.modified) {
+    const category = resolveRecordCategory(rec);
+    if (allowedRecord(rec, category)) {
+      modifiedForRemoval.push(typeof rec.category === 'string' ? rec : { ...rec, category });
+    }
+  }
   const removed = classifyRemovals({
     created: createdForRemoval,
     modified: modifiedForRemoval,
-    produced: producedTargets(base),
+    produced,
     paths: base.paths,
     planRepos: base.resolved_repos || [],
     mixed: manifest.migration_options_mixed === true,

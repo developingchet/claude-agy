@@ -15,8 +15,119 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { removableNamespaceRoot, unsafeDestinationReason } from './destination-guard.mjs';
-import { executeBits, normalizePathForCompare, sha256Hex } from './fs-utils.mjs';
+import {
+  executeBits,
+  isDirectory,
+  isRegularFile,
+  normalizePathForCompare,
+  safeRealpath,
+  sha256Hex,
+} from './fs-utils.mjs';
 import { shellQuote } from './output.mjs';
+import { isInsideRoot } from './path-guard.mjs';
+
+/**
+ * Return POSIX path segments when `targetPath` lies strictly inside `rootDir`,
+ * or null otherwise. Uses `normalizePathForCompare` so Windows casing and
+ * separator differences compare consistently. Rejects `.` and `..` segments.
+ * @param {string} rootDir
+ * @param {string} targetPath
+ * @returns {string[] | null}
+ */
+export function relativeSegmentsUnder(rootDir, targetPath) {
+  const base = normalizePathForCompare(rootDir).replace(/\\/g, '/').replace(/\/+$/, '');
+  const full = normalizePathForCompare(targetPath).replace(/\\/g, '/');
+  if (!base || !full.startsWith(`${base}/`)) return null;
+  const rel = full.slice(base.length + 1);
+  if (!rel) return null;
+  const segments = rel.split('/').filter(Boolean);
+  if (segments.length === 0 || segments.some((seg) => seg === '.' || seg === '..')) return null;
+  return segments;
+}
+
+/**
+ * Check whether `relSegments` points to a regular file matching `sha256` inside
+ * a valid native AGY skill directory under `nativeRoot`, without matching
+ * `target` itself or resolving back into `excludedPluginDir`.
+ * @param {string} nativeRoot
+ * @param {string} label
+ * @param {string[]} relSegments
+ * @param {string} target
+ * @param {string} sha256
+ * @param {string | null} excludedPluginDir
+ * @returns {string | null}
+ */
+function matchesNativeRoot(nativeRoot, label, relSegments, target, sha256, excludedPluginDir) {
+  if (relSegments.length < 2 || !isDirectory(nativeRoot)) return null;
+  const skillMd = path.join(nativeRoot, relSegments[0], 'SKILL.md');
+  const candidate = path.join(nativeRoot, ...relSegments);
+  if (!isRegularFile(skillMd) || !isRegularFile(candidate)) return null;
+  if (normalizePathForCompare(candidate) === normalizePathForCompare(target)) return null;
+  const candidateReal = safeRealpath(candidate);
+  if (normalizePathForCompare(candidateReal) === normalizePathForCompare(safeRealpath(target))) return null;
+  if (excludedPluginDir && isInsideRoot(safeRealpath(excludedPluginDir), candidateReal)) return null;
+  try {
+    return sha256Hex(fs.readFileSync(candidate)) === sha256 ? label : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * When a migrated skill file under `claude-user/skills/` or
+ * `<repo>/.agents/plugins/claude-project/skills/` matches a native AGY skill
+ * file byte-for-byte, return the native location label so `--sync` can prune
+ * the duplicate copy safely even under mixed or edited manifests.
+ * @param {string} target
+ * @param {string | null} sha256
+ * @param {any} paths
+ * @param {string[]} planRepos
+ * @returns {string | null}
+ */
+function nativeSkillDuplicateLocation(target, sha256, paths, planRepos) {
+  if (!sha256 || !paths) return null;
+  if (paths.pluginsDir) {
+    const claudeUserDir = path.join(paths.pluginsDir, 'claude-user');
+    const rel = relativeSegmentsUnder(path.join(claudeUserDir, 'skills'), target)
+      || relativeSegmentsUnder(path.join(safeRealpath(claudeUserDir), 'skills'), safeRealpath(target));
+    if (rel && rel.length >= 2) {
+      /** @type {Array<[string, string]>} */
+      const roots = [
+        [path.join(paths.homeDir, '.agents', 'skills'), '~/.agents/skills'],
+        [path.join(paths.geminiConfigDir, 'skills'), '~/.gemini/config/skills'],
+        [path.join(paths.homeDir, '.gemini', 'antigravity', 'skills'), '~/.gemini/antigravity/skills'],
+      ];
+      if (isDirectory(paths.pluginsDir)) {
+        let pluginEntries = [];
+        try {
+          pluginEntries = fs.readdirSync(paths.pluginsDir).sort();
+        } catch {
+          pluginEntries = [];
+        }
+        for (const pluginName of pluginEntries) {
+          if (pluginName.toLowerCase().startsWith('claude-')) continue;
+          roots.push([path.join(paths.pluginsDir, pluginName, 'skills'), `plugin:${pluginName}`]);
+        }
+      }
+      for (const [rootDir, label] of roots) {
+        const hit = matchesNativeRoot(rootDir, label, rel, target, sha256, claudeUserDir);
+        if (hit) return hit;
+      }
+    }
+  }
+  for (const repo of planRepos || []) {
+    const repoRoot = safeRealpath(repo);
+    const projPluginDir = path.join(repoRoot, '.agents', 'plugins', 'claude-project');
+    const rel = relativeSegmentsUnder(path.join(projPluginDir, 'skills'), target)
+      || relativeSegmentsUnder(path.join(projPluginDir, 'skills'), safeRealpath(target))
+      || relativeSegmentsUnder(path.join(path.resolve(repo), '.agents', 'plugins', 'claude-project', 'skills'), target);
+    if (rel && rel.length >= 2) {
+      const hit = matchesNativeRoot(path.join(repoRoot, '.agents', 'skills'), '.agents/skills', rel, target, sha256, projPluginDir);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
 
 /**
  * @typedef {{ kind: 'missing' | 'file' | 'other', sha256: string | null }} DestinationState
@@ -320,13 +431,20 @@ export function classifyRemovals({ created, modified, produced, paths, planRepos
       keep(target, 'its source is gone, but the manifest could not be verified, so the file cannot be shown to be as migration wrote it; remove it by hand if it is no longer wanted');
     } else if (state.kind === 'other') {
       keep(target, 'its source is gone, but the destination is no longer a regular file');
-    } else if (state.sha256 !== rec.sha256) {
-      keep(target, 'its source is gone, but the file was edited after migration');
-    } else if (mixed) {
-      keep(target, 'its source is gone from this plan, but the manifest holds migrations applied with different flags, so the file may belong to another one; remove it by hand if it is no longer wanted');
     } else {
-      removals.push({ path: target, sha256: state.sha256, containment_root: namespace });
-      report.removed.push({ target, current_sha256: state.sha256, detail: 'Remove unmodified file whose Claude Code source is gone' });
+      const nativeDup = nativeSkillDuplicateLocation(target, state.sha256, paths, planRepos);
+      if (nativeDup) {
+        const detail = `Remove duplicate migrated skill copy identical to native AGY skill in ${nativeDup}`;
+        removals.push({ path: target, sha256: state.sha256, containment_root: namespace, detail });
+        report.removed.push({ target, current_sha256: state.sha256, detail, duplicate_native_skill: nativeDup });
+      } else if (state.sha256 !== rec.sha256) {
+        keep(target, 'its source is gone, but the file was edited after migration');
+      } else if (mixed) {
+        keep(target, 'its source is gone from this plan, but the manifest holds migrations applied with different flags, so the file may belong to another one; remove it by hand if it is no longer wanted');
+      } else {
+        removals.push({ path: target, sha256: state.sha256, containment_root: namespace });
+        report.removed.push({ target, current_sha256: state.sha256, detail: 'Remove unmodified file whose Claude Code source is gone' });
+      }
     }
   }
 

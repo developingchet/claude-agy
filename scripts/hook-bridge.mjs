@@ -151,6 +151,19 @@ export function mapAgyToolCall(toolCall, options = {}) {
       toolInput: { file_path: file.value, old_string: oldString.value, new_string: newString.value },
     };
   }
+  if (name === 'notebook_edit') {
+    const file = requireString(args.Path ?? args.NotebookPath ?? args.notebook_path ?? args.file_path, 'notebook_edit.Path');
+    if (!file.ok) return file;
+    /** @type {Record<string, any>} */
+    const toolInput = { notebook_path: file.value };
+    const newSource = args.NewSource ?? args.new_source;
+    if (typeof newSource === 'string') toolInput.new_source = newSource;
+    const cellId = args.CellId ?? args.cell_id;
+    if (typeof cellId === 'string') toolInput.cell_id = cellId;
+    const editMode = args.EditMode ?? args.edit_mode;
+    if (typeof editMode === 'string') toolInput.edit_mode = editMode;
+    return { ok: true, toolName: 'NotebookEdit', toolInput };
+  }
   if (name === 'search_web') {
     const query = requireString(args.query ?? args.Query, 'search_web.query');
     if (!query.ok) return query;

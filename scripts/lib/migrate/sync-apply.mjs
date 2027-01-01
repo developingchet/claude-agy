@@ -10,9 +10,9 @@ import { executeMigrationPlan, verifyPlanId } from './apply.mjs';
 import { removableNamespaceRoot } from './destination-guard.mjs';
 import {
   deepEqual,
-  isDirectory,
   normalizePathForCompare,
   rmdirWithRetrySync,
+  safeRealpath,
   unlinkWithRetrySync,
 } from './fs-utils.mjs';
 import { loadManifest, reverifyRecord, saveManifest } from './manifest.mjs';
@@ -43,19 +43,36 @@ function changedSincePlan(expected) {
   return changed;
 }
 
+function dirKeys(dirPath) {
+  return [normalizePathForCompare(dirPath), normalizePathForCompare(safeRealpath(dirPath))];
+}
+
+function isRealDirectory(dirPath) {
+  try {
+    return fs.lstatSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 // Remove the now-empty directories migration created above a removed file,
 // stopping at the first directory that is not empty, not migration-created or
 // outside the file's migration-owned namespace (created_dirs comes from the
 // manifest and is not trusted to bound the walk).
 function removeEmptyCreatedDirs(filePath, namespace, manifest, appliedChanges) {
-  let createdDirs = new Set(manifest.created_dirs.map((d) => normalizePathForCompare(d)));
+  const namespaceReal = safeRealpath(namespace);
+  let createdDirs = new Set(manifest.created_dirs.flatMap((d) => dirKeys(d)));
   let cursor = path.dirname(filePath);
-  while (isInsideRoot(namespace, cursor) && createdDirs.has(normalizePathForCompare(cursor)) && isDirectory(cursor)) {
+  while (
+    isInsideRoot(namespaceReal, safeRealpath(cursor))
+    && dirKeys(cursor).some((key) => createdDirs.has(key))
+    && isRealDirectory(cursor)
+  ) {
     if (fs.readdirSync(cursor).length > 0) return;
+    const removedKeys = new Set(dirKeys(cursor));
     rmdirWithRetrySync(cursor);
-    const removed = normalizePathForCompare(cursor);
-    manifest.created_dirs = manifest.created_dirs.filter((d) => normalizePathForCompare(d) !== removed);
-    createdDirs = new Set(manifest.created_dirs.map((d) => normalizePathForCompare(d)));
+    manifest.created_dirs = manifest.created_dirs.filter((d) => !dirKeys(d).some((key) => removedKeys.has(key)));
+    createdDirs = new Set(manifest.created_dirs.flatMap((d) => dirKeys(d)));
     appliedChanges.push({ type: 'remove_dir', target: cursor });
     const parent = path.dirname(cursor);
     if (parent === cursor) return;

@@ -93,7 +93,6 @@ export const AGENT_TOOL_DROP_REASONS = Object.freeze({
   TaskStop: 'Claude background-task stop tool has no AGY subagent tool equivalent.',
   AskUserQuestion: 'Claude interactive question tool has no AGY subagent tool equivalent.',
   Workflow: 'Claude workflow runner tool has no AGY subagent tool equivalent.',
-  NotebookEdit: 'Claude notebook editing tool has no AGY subagent tool equivalent.',
   Monitor: 'Claude background monitor tool has no AGY subagent tool equivalent.',
   EnterWorktree: 'Claude git worktree tool has no AGY subagent tool equivalent.',
   ExitWorktree: 'Claude git worktree tool has no AGY subagent tool equivalent.',

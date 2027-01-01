@@ -1,3 +1,12 @@
+## 0.5.4
+
+### Fixed
+
+- Infer categories for legacy category-less manifest file records inside `claude-user`, `claude-project`, and `claude-*` plugin directories during `--sync` so duplicate `claude-user/skills/` copies are pruned under partial selections (such as `--sync-exclude plugins`) while keeping excluded third-party plugin files untouched.
+- Prune migrated skill files under `claude-user/skills/` and `<repo>/.agents/plugins/claude-project/skills/` during `--sync` when a verified manifest record matches a byte-for-byte identical native AGY skill copy (`~/.agents/skills/`, `~/.gemini/config/skills/`, `~/.gemini/antigravity/skills/`, non-`claude-*` plugin skills, or `<repo>/.agents/skills/`), even under mixed or edited manifests. Diverged, non-duplicate, and unverified records remain kept.
+- Stop listing active `claude-user` / `claude-project` plugin markers (`plugin.json`, `assets/logo.png`) and selected `enabled_hooks` (`hooks.json`) in `sync.skipped_by_selection` under partial `--sync` selections (such as `--sync-exclude plugins`).
+- Map `NotebookEdit` to `notebook_edit` in `scripts/lib/agy-schema.mjs`, `scripts/hook-bridge.mjs`, `scripts/permission-guard.mjs`, and `scripts/lib/migrate/constants.mjs` so translated hook matchers, permission checks, and agent tool lists handle notebooks cleanly.
+
 ## 0.5.3
 
 ### Added

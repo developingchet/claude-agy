@@ -39,6 +39,7 @@ test('hook-bridge maps every built-in AGY tool listed in agy-schema', () => {
     read_file: { Path: '/tmp/a.txt' },
     write_file: { Path: '/tmp/a.txt', Content: 'hi' },
     edit_file: { Path: '/tmp/a.txt', Target: 'a', Replacement: 'b' },
+    notebook_edit: { Path: '/tmp/a.ipynb' },
     search_web: { query: 'node test' },
     invoke_subagent: { Prompt: 'Check tests' },
     grep_search: { Query: 'TODO' },
