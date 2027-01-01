@@ -88,7 +88,8 @@ function nativeSkillDuplicateLocation(target, sha256, paths, planRepos) {
   if (!sha256 || !paths) return null;
   if (paths.pluginsDir) {
     const claudeUserDir = path.join(paths.pluginsDir, 'claude-user');
-    const rel = relativeSegmentsUnder(path.join(claudeUserDir, 'skills'), target);
+    const rel = relativeSegmentsUnder(path.join(claudeUserDir, 'skills'), target)
+      || relativeSegmentsUnder(path.join(safeRealpath(claudeUserDir), 'skills'), safeRealpath(target));
     if (rel && rel.length >= 2) {
       /** @type {Array<[string, string]>} */
       const roots = [
@@ -118,6 +119,7 @@ function nativeSkillDuplicateLocation(target, sha256, paths, planRepos) {
     const repoRoot = safeRealpath(repo);
     const projPluginDir = path.join(repoRoot, '.agents', 'plugins', 'claude-project');
     const rel = relativeSegmentsUnder(path.join(projPluginDir, 'skills'), target)
+      || relativeSegmentsUnder(path.join(projPluginDir, 'skills'), safeRealpath(target))
       || relativeSegmentsUnder(path.join(path.resolve(repo), '.agents', 'plugins', 'claude-project', 'skills'), target);
     if (rel && rel.length >= 2) {
       const hit = matchesNativeRoot(path.join(repoRoot, '.agents', 'skills'), '.agents/skills', rel, target, sha256, projPluginDir);
