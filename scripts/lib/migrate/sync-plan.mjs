@@ -23,27 +23,12 @@ import {
   classifyRemovals,
   destinationState,
   filterEntryOperations,
+  relativeSegmentsUnder,
   stateFingerprint,
 } from './sync-classify.mjs';
 import { indexManifestFiles } from './sync-manifest.mjs';
 import { planSyncPruning } from './sync-prune.mjs';
 import { ASSET_GROUPS, buildSyncSelectionReport, resolveSyncSelection } from './sync-selection.mjs';
-
-/**
- * Return POSIX path segments when `targetPath` lies strictly inside `rootDir`,
- * or null otherwise. Uses `normalizePathForCompare` so Windows casing and
- * separator differences compare consistently.
- * @param {string} rootDir
- * @param {string} targetPath
- * @returns {string[] | null}
- */
-function relativeSegmentsUnder(rootDir, targetPath) {
-  const base = normalizePathForCompare(rootDir).replace(/\\/g, '/').replace(/\/+$/, '');
-  const full = normalizePathForCompare(targetPath).replace(/\\/g, '/');
-  if (!base || !full.startsWith(`${base}/`)) return null;
-  const rel = full.slice(base.length + 1);
-  return rel ? rel.split('/').filter(Boolean) : null;
-}
 
 /**
  * Infer a migration category for legacy manifest file records that lack a
@@ -332,7 +317,7 @@ function plannedChanges(operations) {
       type: a.create_if_missing ? 'create_agents_md' : 'append_agents_md', target: a.path, sync_status: 'added', lines: a.lines, detail: a.detail,
     })),
     ...operations.removals.map((r) => ({
-      type: 'remove_file', target: r.path, sync_status: 'removed', current_sha256: r.sha256, detail: `Remove unmodified file whose Claude Code source is gone (backed up first; current ${shortHash(r.sha256)})`,
+      type: 'remove_file', target: r.path, sync_status: 'removed', current_sha256: r.sha256, detail: `${r.detail || 'Remove unmodified file whose Claude Code source is gone'} (backed up first; current ${shortHash(r.sha256)})`,
     })),
     ...operations.forgotten.map((f) => ({
       type: 'drop_manifest_record', target: f.path, sync_status: 'forgotten', detail: 'Drop the manifest record of a file that is gone along with its source',
@@ -493,25 +478,47 @@ export function buildSyncPlan(options = {}) {
   const unsafeEntry = unsafeEntryTarget(entries, base.paths, pruneOps);
   if (unsafeEntry) return refuse(`--sync would write outside the migration destinations: ${unsafeEntry}`);
 
+  const produced = producedTargets(base);
   const skippedBySelection = [];
-  const allowedRecord = (rec) => {
-    if (allSelected) return true;
-    const category = typeof rec.category === 'string'
+  const resolveRecordCategory = (rec) => (
+    typeof rec.category === 'string'
       ? rec.category
-      : inferLegacyRecordCategory(rec.path, base.paths);
+      : inferLegacyRecordCategory(rec.path, base.paths)
+  );
+  const allowedRecord = (rec, category) => {
+    if (allSelected) return true;
+    if (category === 'claude_user_plugin' || category === 'claude_project_plugin') {
+      return produced.has(normalizePathForCompare(rec.path));
+    }
+    if (category === 'enabled_hooks') {
+      if (!selection.selectedGroups.includes('hooks')) return false;
+      const inferred = inferLegacyRecordCategory(rec.path, base.paths);
+      if (inferred === 'claude_plugin') return selection.selectedGroups.includes('plugins');
+      return true;
+    }
     if (typeof category === 'string') return selectedCategories.has(category);
     return false;
   };
-  const createdForRemoval = index.created.filter((rec) => {
-    if (allowedRecord(rec)) return true;
-    skippedBySelection.push({ target: rec.path, reason: 'asset group is excluded from this --sync selection' });
-    return false;
-  });
-  const modifiedForRemoval = index.modified.filter((rec) => allowedRecord(rec));
+  const createdForRemoval = [];
+  for (const rec of index.created) {
+    const category = resolveRecordCategory(rec);
+    if (allowedRecord(rec, category)) {
+      createdForRemoval.push(typeof rec.category === 'string' ? rec : { ...rec, category });
+    } else {
+      skippedBySelection.push({ target: rec.path, reason: 'asset group is excluded from this --sync selection' });
+    }
+  }
+  const modifiedForRemoval = [];
+  for (const rec of index.modified) {
+    const category = resolveRecordCategory(rec);
+    if (allowedRecord(rec, category)) {
+      modifiedForRemoval.push(typeof rec.category === 'string' ? rec : { ...rec, category });
+    }
+  }
   const removed = classifyRemovals({
     created: createdForRemoval,
     modified: modifiedForRemoval,
-    produced: producedTargets(base),
+    produced,
     paths: base.paths,
     planRepos: base.resolved_repos || [],
     mixed: manifest.migration_options_mixed === true,
