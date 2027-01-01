@@ -29,6 +29,88 @@ import { indexManifestFiles } from './sync-manifest.mjs';
 import { planSyncPruning } from './sync-prune.mjs';
 import { ASSET_GROUPS, buildSyncSelectionReport, resolveSyncSelection } from './sync-selection.mjs';
 
+/**
+ * Return POSIX path segments when `targetPath` lies strictly inside `rootDir`,
+ * or null otherwise. Uses `normalizePathForCompare` so Windows casing and
+ * separator differences compare consistently.
+ * @param {string} rootDir
+ * @param {string} targetPath
+ * @returns {string[] | null}
+ */
+function relativeSegmentsUnder(rootDir, targetPath) {
+  const base = normalizePathForCompare(rootDir).replace(/\\/g, '/').replace(/\/+$/, '');
+  const full = normalizePathForCompare(targetPath).replace(/\\/g, '/');
+  if (!base || !full.startsWith(`${base}/`)) return null;
+  const rel = full.slice(base.length + 1);
+  return rel ? rel.split('/').filter(Boolean) : null;
+}
+
+/**
+ * Infer a migration category for legacy manifest file records that lack a
+ * `category` field, based solely on their location inside migration-owned
+ * plugin directories. Unknown locations return null (kept skipped).
+ * @param {string} filePath
+ * @param {any} paths
+ * @returns {string | null}
+ */
+function inferLegacyRecordCategory(filePath, paths) {
+  const segments = paths?.pluginsDir ? relativeSegmentsUnder(paths.pluginsDir, filePath) : null;
+  if (segments && segments.length >= 2) {
+    const plug = segments[0];
+    const sub = segments[1];
+    if (plug === 'claude-user') {
+      if (sub === 'skills') return 'standalone_skill';
+      if (sub === 'commands') return 'standalone_command';
+      if (sub === 'agents') return 'custom_agent';
+      if (sub === 'rules') {
+        const ruleName = segments[2] || '';
+        if (/^claude-user-memory\.md$/i.test(ruleName)) return 'user_claude_md';
+        if (/^claude-user-memory-/i.test(ruleName)) return 'user_memory';
+        return 'user_claude_rule';
+      }
+      if (sub === 'mcp_config.json') return 'mcp';
+      if (sub === 'mcp-hidden.mjs') return 'mcp_launcher';
+      if (sub === 'hooks.json') return 'enabled_hooks';
+      if (sub === 'hooks.proposed.json') return 'user_hooks';
+      if (sub === 'hooks.unmapped.proposed.json') return 'user_hooks_unmapped';
+      if (sub === 'hook-bridge.mjs') return 'hook_bridge';
+      if (sub === 'hook-bridge.json') return 'hook_bridge_config';
+      if (sub === 'permission-guard.mjs') return 'permissions_guard_script';
+      if (sub === 'permission-guard.json') return 'permissions_guard_rules';
+      if (sub === 'permissions-hooks.proposed.json') return 'permissions_guard_proposal';
+      if (sub === 'proposed-permissions.json') return 'permissions_proposed';
+      if (sub === 'MIGRATION_NOTES.md') return 'permissions_notes';
+      if (sub === 'DESKTOP_PERMISSIONS_GUIDE.md') return 'permissions_guide';
+      if (sub === 'plugin.json' || sub === 'assets') return 'claude_user_plugin';
+      return null;
+    }
+    if (plug.startsWith('claude-')) return 'claude_plugin';
+  }
+
+  const posix = normalizePathForCompare(filePath).replace(/\\/g, '/');
+  const projMatch = /\/\.agents\/plugins\/(claude-[^/]+)\/(.+)$/.exec(posix);
+  if (projMatch) {
+    const plug = projMatch[1];
+    const parts = projMatch[2].split('/').filter(Boolean);
+    const sub = parts[0] || '';
+    if (plug === 'claude-project') {
+      if (sub === 'skills') return 'project_skill';
+      if (sub === 'commands') return 'project_command';
+      if (sub === 'agents') return 'project_agent';
+      if (sub === 'rules') return 'project_claude_rule';
+      if (sub === 'hooks.proposed.json') return 'project_hooks';
+      if (sub === 'hooks.unmapped.proposed.json') return 'project_hooks_unmapped';
+      if (sub === 'hook-bridge.mjs') return 'project_hook_bridge';
+      if (sub === 'hook-bridge.json') return 'project_hook_bridge_config';
+      if (sub === 'hooks.json') return 'enabled_hooks';
+      if (sub === 'plugin.json' || sub === 'assets') return 'claude_project_plugin';
+      return null;
+    }
+    return 'claude_plugin';
+  }
+  return null;
+}
+
 /** @param {string} error */
 function refuse(error) {
   return { ok: /** @type {const} */ (false), exitCode: 1, error };
@@ -414,7 +496,10 @@ export function buildSyncPlan(options = {}) {
   const skippedBySelection = [];
   const allowedRecord = (rec) => {
     if (allSelected) return true;
-    if (typeof rec.category === 'string') return selectedCategories.has(rec.category);
+    const category = typeof rec.category === 'string'
+      ? rec.category
+      : inferLegacyRecordCategory(rec.path, base.paths);
+    if (typeof category === 'string') return selectedCategories.has(category);
     return false;
   };
   const createdForRemoval = index.created.filter((rec) => {

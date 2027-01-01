@@ -72,6 +72,8 @@ test('permission-guard self-test passes and evaluates paths, UNC/WSL globs, comm
     evalCall('edit_file', { Path: 'C:\\Users\\demo\\.aws\\config', Edits: [{ Target: 'a', Replacement: 'b' }] }).output.decision,
     'deny'
   );
+  assert.equal(evalCall('notebook_edit', { Path: 'C:\\Users\\demo\\.aws\\nb.ipynb' }).output.decision, 'deny');
+  assert.equal(evalCall('notebook_edit', { Path: 'C:\\repo\\scope.json' }).output.decision, 'ask');
 
   // Windows UNC / WSL glob variants.
   for (const p of [

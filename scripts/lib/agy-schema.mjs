@@ -39,6 +39,7 @@ export const CLAUDE_TO_AGY_TOOL_MAP = Object.freeze({
   Write: 'write_file',
   Edit: 'edit_file',
   MultiEdit: 'edit_file',
+  NotebookEdit: 'notebook_edit',
   Bash: 'run_command',
   PowerShell: 'run_command',
   Grep: 'grep_search',
@@ -62,6 +63,7 @@ export const AGY_TO_CLAUDE_TOOL_MAP = Object.freeze({
   find_by_name: 'Glob',
   list_dir: 'LS',
   read_url_content: 'WebFetch',
+  notebook_edit: 'NotebookEdit',
   call_mcp_tool: 'mcp',
 });
 

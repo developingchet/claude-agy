@@ -60,14 +60,22 @@ test('hook matchers translate to AGY tool names and warn about MCP and regex for
   );
   assert.ok(warnings.some((w) => w.category === 'hooks_matcher_mcp'));
 
+  warnings = [];
+  assert.equal(translateHookMatcher('Read|NotebookEdit', warnings, 't'), 'read_file|notebook_edit');
+  assert.equal(warnings.some((w) => w.category === 'hooks_matcher_unknown'), false);
+
+  warnings = [];
+  assert.equal(translateHookMatcher('NotebookEdit', warnings, 't'), 'notebook_edit');
+  assert.equal(warnings.some((w) => w.category === 'hooks_matcher_unknown'), false);
+
   // An unknown tool name stays as written, so the translated matcher cannot
   // collapse to an empty regex that matches every tool.
   warnings = [];
-  assert.equal(translateHookMatcher('Read|NotebookEdit', warnings, 't'), 'read_file|NotebookEdit');
-  assert.ok(warnings.some((w) => w.category === 'hooks_matcher_unknown' && /NotebookEdit/.test(w.message)));
+  assert.equal(translateHookMatcher('Read|Monitor', warnings, 't'), 'read_file|Monitor');
+  assert.ok(warnings.some((w) => w.category === 'hooks_matcher_unknown' && /Monitor/.test(w.message)));
 
   warnings = [];
-  assert.equal(translateHookMatcher('NotebookEdit', warnings, 't'), 'NotebookEdit');
+  assert.equal(translateHookMatcher('Monitor', warnings, 't'), 'Monitor');
   assert.ok(warnings.some((w) => w.category === 'hooks_matcher_unknown'));
 
   warnings = [];

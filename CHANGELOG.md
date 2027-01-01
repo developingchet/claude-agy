@@ -1,3 +1,10 @@
+## Unreleased
+
+### Fixed
+
+- Infer categories for legacy category-less manifest file records inside `claude-user`, `claude-project`, and `claude-*` plugin directories during `--sync` so duplicate `claude-user/skills/` copies are pruned under partial selections (such as `--sync-exclude plugins`) while keeping excluded third-party plugin files untouched.
+- Map `NotebookEdit` to `notebook_edit` in `scripts/lib/agy-schema.mjs`, `scripts/hook-bridge.mjs`, `scripts/permission-guard.mjs`, and `scripts/lib/migrate/constants.mjs` so translated hook matchers, permission checks, and agent tool lists handle notebooks cleanly.
+
 ## 0.5.3
 
 ### Added

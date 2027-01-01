@@ -17,6 +17,7 @@ export const GUARD_AGY_TOOLS = Object.freeze([
   'read_file',
   'write_file',
   'edit_file',
+  'notebook_edit',
   'grep_search',
   'find_by_name',
   'list_dir',
@@ -552,6 +553,14 @@ function mapToolCall(toolCall, cwd, serverPrefixMap) {
       ok: true,
       req: { kind: 'path', fileTool: 'Edit', tool: args.Edits !== undefined ? 'MultiEdit' : 'Edit', path: args.Path },
     };
+  }
+  if (name === 'notebook_edit') {
+    const p = typeof args.Path === 'string' ? args.Path
+      : (typeof args.NotebookPath === 'string' ? args.NotebookPath
+        : (typeof args.notebook_path === 'string' ? args.notebook_path
+          : (typeof args.file_path === 'string' ? args.file_path : '')));
+    if (!p) return { ok: false, error: 'missing notebook_edit.Path' };
+    return { ok: true, req: { kind: 'path', fileTool: 'Edit', tool: 'NotebookEdit', path: p } };
   }
   if (name === 'grep_search') {
     const p = typeof args.SearchPath === 'string' ? args.SearchPath

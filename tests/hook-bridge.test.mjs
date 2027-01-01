@@ -666,3 +666,24 @@ test('hook-bridge executes command + args directly with shell:false and validate
     assert.match(preflight(nonArrayCfg).error, /args must be an array/);
   });
 });
+
+test('hook-bridge maps notebook_edit to NotebookEdit and fails closed when path is missing', () => {
+  const mapped = mapAgyToolCall({
+    name: 'notebook_edit',
+    args: { Path: '/work/analysis.ipynb', NewSource: 'print(1)', CellId: 'c1', EditMode: 'replace' },
+  });
+  assert.deepEqual(mapped, {
+    ok: true,
+    toolName: 'NotebookEdit',
+    toolInput: {
+      notebook_path: '/work/analysis.ipynb',
+      new_source: 'print(1)',
+      cell_id: 'c1',
+      edit_mode: 'replace',
+    },
+  });
+
+  const missing = mapAgyToolCall({ name: 'notebook_edit', args: { NewSource: 'x' } });
+  assert.equal(missing.ok, false);
+  assert.match(missing.reason, /notebook_edit\.Path/);
+});

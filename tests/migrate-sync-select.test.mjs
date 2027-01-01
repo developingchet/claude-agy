@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
+import { sha256Hex } from '../scripts/lib/migrate/fs-utils.mjs';
 import { loadManifest, saveManifest } from '../scripts/lib/migrate/manifest.mjs';
 import { resolveRuntimePaths } from '../scripts/lib/migrate/path-guard.mjs';
 import {
@@ -464,5 +465,52 @@ test('sync selection excludes hook bridge files and plugin hooks when hooks are 
     assert.equal(onlyPlugins.code, 0, onlyPlugins.stdout);
     const onlyTargets = onlyPlugins.json.planned_changes.map((c) => String(c.target).replace(/\\/g, '/'));
     assert.equal(onlyTargets.some((t) => t.includes('hook-bridge') || t.includes('hooks.proposed.json')), false);
+  });
+});
+
+test('sync infers legacy categories for category-less manifest records under partial selection', async () => {
+  await withTempDir(async (root) => {
+    const fx = buildSyntheticFixture(root);
+    const dupContent = '---\nname: dup-skill\ndescription: Native duplicate skill.\n---\n';
+    const keepContent = '---\nname: keep\ndescription: Third-party plugin skill.\n---\n';
+
+    // Run a baseline migration first so the manifest is HMAC-signed and complete.
+    migrate(fx);
+
+    // Place a duplicate skill natively in ~/.agents/skills AND inside claude-user/skills,
+    // plus an unrelated claude-other-mkt plugin skill, and record both WITHOUT `category`.
+    const nativeDupDir = path.join(fx.homeDir, '.agents', 'skills', 'dup-skill');
+    const claudeDupDir = path.join(fx.claudeDir, 'skills', 'dup-skill');
+    const migratedDupDir = path.join(fx.geminiConfigDir, 'plugins', 'claude-user', 'skills', 'dup-skill');
+    const migratedDupFile = path.join(migratedDupDir, 'SKILL.md');
+    const keepPluginDir = path.join(fx.geminiConfigDir, 'plugins', 'claude-other-mkt', 'skills', 'keep');
+    const keepPluginFile = path.join(keepPluginDir, 'SKILL.md');
+    writeText(path.join(nativeDupDir, 'SKILL.md'), dupContent);
+    writeText(path.join(claudeDupDir, 'SKILL.md'), dupContent);
+    writeText(migratedDupFile, dupContent);
+    writeText(keepPluginFile, keepContent);
+
+    const paths = resolveRuntimePaths({ home: fx.homeDir, geminiConfig: fx.geminiConfigDir });
+    const manifest = loadManifest(paths);
+    manifest.created_dirs.push(migratedDupDir, keepPluginDir);
+    manifest.created_files.push(
+      { path: migratedDupFile, sha256: sha256Hex(Buffer.from(dupContent, 'utf8')) },
+      { path: keepPluginFile, sha256: sha256Hex(Buffer.from(keepContent, 'utf8')) },
+    );
+    saveManifest(paths.manifestPath, manifest);
+
+    const dry = sync(fx, ['--sync-exclude', 'plugins']);
+    assert.equal(dry.code, 0, dry.stdout);
+    const removedTargets = (dry.json.sync.removed || []).map((r) => String(r.target).replace(/\\/g, '/'));
+    const skippedTargets = (dry.json.sync.skipped_by_selection || []).map((r) => String(r.target).replace(/\\/g, '/'));
+    assert.ok(removedTargets.some((t) => t.endsWith('plugins/claude-user/skills/dup-skill/SKILL.md')), JSON.stringify(removedTargets));
+    assert.equal(removedTargets.some((t) => t.includes('claude-other-mkt')), false, JSON.stringify(removedTargets));
+    assert.ok(skippedTargets.some((t) => t.endsWith('plugins/claude-other-mkt/skills/keep/SKILL.md')), JSON.stringify(skippedTargets));
+
+    const applied = syncApply(fx, dry.json.plan_id, ['--sync-exclude', 'plugins']);
+    assert.equal(applied.code, 0, applied.stdout);
+    assert.equal(fs.existsSync(migratedDupFile), false);
+    assert.equal(fs.existsSync(migratedDupDir), false);
+    assert.equal(fs.existsSync(keepPluginFile), true);
   });
 });
